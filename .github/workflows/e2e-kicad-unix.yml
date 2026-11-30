@@ -90,12 +90,26 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          sudo add-apt-repository -y ppa:kicad/kicad-10.0-releases
-          sudo apt-get update
+          # Launchpad's PPA returns transient 503s, so retry downloads and each step.
+          apt_opts=(-o Acquire::Retries=5 -o Acquire::http::Timeout=60)
+          for attempt in 1 2 3; do
+            if sudo add-apt-repository -y ppa:kicad/kicad-10.0-releases \
+              && sudo apt-get "${apt_opts[@]}" update; then
+              break
+            fi
+            test "$attempt" -lt 3 || exit 1
+            sleep $((attempt * 30))
+          done
           version=10.0.8~ubuntu24.04.1
-          sudo apt-get install -y --no-install-recommends \
-            "kicad=$version" "kicad-demos=$version" "kicad-symbols=$version" \
-            "kicad-footprints=$version" "kicad-templates=$version" xvfb xauth
+          for attempt in 1 2 3; do
+            if sudo apt-get "${apt_opts[@]}" install -y --no-install-recommends \
+              "kicad=$version" "kicad-demos=$version" "kicad-symbols=$version" \
+              "kicad-footprints=$version" "kicad-templates=$version" xvfb xauth; then
+              break
+            fi
+            test "$attempt" -lt 3 || exit 1
+            sleep $((attempt * 30))
+          done
           echo "KICAD_CLI=/usr/bin/kicad-cli" >> "$GITHUB_ENV"
           echo "KICAD_DEMOS=/usr/share/kicad/demos" >> "$GITHUB_ENV"
 
