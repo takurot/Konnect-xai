@@ -140,7 +140,10 @@ mod tests {
         let error = export_with(&archive, &destination).await.unwrap_err();
 
         assert!(format!("{error:#}").contains("matrix/matrix"), "{error:#}");
-        assert_eq!(std::fs::read(&destination).unwrap(), b"previous good archive");
+        assert_eq!(
+            std::fs::read(&destination).unwrap(),
+            b"previous good archive"
+        );
         assert_eq!(staging_leftovers(out.path()), Vec::<String>::new());
     }
 
@@ -189,8 +192,14 @@ mod tests {
 
             let error = export_with(&archive, &destination).await.unwrap_err();
 
-            assert!(format!("{error:#}").contains(missing), "{members:?}: {error:#}");
-            assert_eq!(std::fs::read(&destination).unwrap(), b"previous good archive");
+            assert!(
+                format!("{error:#}").contains(missing),
+                "{members:?}: {error:#}"
+            );
+            assert_eq!(
+                std::fs::read(&destination).unwrap(),
+                b"previous good archive"
+            );
         }
     }
 
@@ -203,7 +212,10 @@ mod tests {
 
         let error = export_with(&archive, &destination).await.unwrap_err();
 
-        assert!(format!("{error:#}").contains("not a readable ZIP"), "{error:#}");
+        assert!(
+            format!("{error:#}").contains("not a readable ZIP"),
+            "{error:#}"
+        );
         assert!(!destination.exists());
     }
 

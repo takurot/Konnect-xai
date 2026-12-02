@@ -397,6 +397,7 @@ async fn run_cli(cli: &str, args: &[&str], timeout_dur: Duration) -> Result<Stri
 struct OwnedCliChild {
     child: Option<tokio::process::Child>,
     work: Option<super::blocking_work::BlockingWorkGuard>,
+    temp: Option<tempfile::TempDir>,
 }
 
 impl OwnedCliChild {
@@ -410,9 +411,38 @@ impl OwnedCliChild {
         Ok(())
     }
 
+    /// Call only after the child was waited: the temp dir goes with it.
     fn disarm(&mut self) {
         self.child.take();
+        release_cli_temp_dir(self.temp.take());
         self.work.take();
+    }
+}
+
+/// kicad-cli builds native trees such as `<TMPDIR>/kicad/odb` under its temp
+/// dir, so concurrent runs that share one corrupt each other's output while
+/// still exiting 0 (#153). Each run gets its own, removed after it is reaped.
+fn private_cli_temp_dir() -> Result<tempfile::TempDir> {
+    tempfile::Builder::new()
+        .prefix("konnect-cli-")
+        .tempdir()
+        .context("failed to create a private temp dir for kicad-cli")
+}
+
+/// `TMPDIR` is what KiCad reads on macOS and Linux; Windows `GetTempPath`
+/// reads `TMP`, then `TEMP`.
+fn isolate_cli_temp_dir(cmd: &mut Command, temp: &Path) {
+    for variable in ["TMPDIR", "TMP", "TEMP"] {
+        cmd.env(variable, temp);
+    }
+}
+
+fn release_cli_temp_dir(temp: Option<tempfile::TempDir>) {
+    if let Some(temp) = temp {
+        let path = temp.path().to_path_buf();
+        if let Err(error) = temp.close() {
+            warn!(%error, path = %path.display(), "failed to remove kicad-cli temp dir");
+        }
     }
 }
 
@@ -422,6 +452,7 @@ impl Drop for OwnedCliChild {
             return;
         };
         let work = self.work.take();
+        let temp = self.temp.take();
         let _ = child.start_kill();
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             // The guard was captured before spawning the child. The request
@@ -431,6 +462,7 @@ impl Drop for OwnedCliChild {
                 if let Err(error) = child.wait().await {
                     warn!(%error, "failed to reap cancelled kicad-cli child");
                 }
+                release_cli_temp_dir(temp);
             });
         }
         // Without a live runtime, Child's kill_on_drop remains the fallback.
@@ -442,12 +474,14 @@ async fn run_cli_captured(cli: &str, args: &[&str], timeout_dur: Duration) -> Re
     info!("[BETA] kicad-cli {} {}", cli, args.join(" "));
 
     let exe = resolve_cli_executable(cli);
+    let temp = private_cli_temp_dir()?;
     let mut cmd = Command::new(&exe);
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    isolate_cli_temp_dir(&mut cmd, temp.path());
 
     let work = super::blocking_work::track_current_work();
     #[cfg(test)]
@@ -461,6 +495,7 @@ async fn run_cli_captured(cli: &str, args: &[&str], timeout_dur: Duration) -> Re
     let mut owned = OwnedCliChild {
         child: Some(child),
         work,
+        temp: Some(temp),
     };
     let child = owned.child.as_mut().expect("new child is owned");
     let mut stdout = child
@@ -2348,6 +2383,14 @@ pub async fn export_odb(
     ];
     run_cli(cli, &args, LONG_TIMEOUT).await?;
     if let Some((staging, staged)) = staged {
+        if compression == "zip" {
+            let archive = staged.clone();
+            super::blocking_work::spawn_tracked_blocking(move || {
+                super::odb_archive::verify_odb_zip(&archive)
+            })
+            .await
+            .context("ODB++ archive verification worker failed")??;
+        }
         publish_verified_file(&staged, output, "ODB++ archive", &staging).await?;
     }
     Ok(())
@@ -4454,9 +4497,8 @@ mod cancellation_tests {
             let wait = if cancel { 60_000 } else { 500 };
             let (_dir, pid_path, task, tracker) = start_cli(Duration::from_millis(wait)).await;
             let pid = wait_for_pid(&pid_path).await;
-            let temp = PathBuf::from(
-                std::fs::read_to_string(pid_path.with_extension("tmpdir")).unwrap(),
-            );
+            let temp =
+                PathBuf::from(std::fs::read_to_string(pid_path.with_extension("tmpdir")).unwrap());
             assert!(temp.is_dir(), "{} missing while running", temp.display());
             if cancel {
                 task.abort();

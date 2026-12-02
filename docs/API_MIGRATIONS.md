@@ -3,6 +3,28 @@
 Konnect's tool schemas are public API. This file records intentional argument
 removals and the supported replacement workflow.
 
+## Unreleased: ODB++ ZIP archives are read back before publishing (#153)
+
+`export_odb` with `compression: "zip"` (the default) now opens the archive
+kicad-cli wrote and requires a non-empty `matrix/matrix` and at least one
+non-empty `steps/<step>/profile` at the archive root, the layout KiCad 10
+writes. An archive without them, or one that is not a readable ZIP, returns
+`isError: true` even when kicad-cli exited 0, and the archive is not
+published, so an earlier file at `output` stays as it was. Callers that
+treated a successful response as proof of an archive need no change; callers
+that received empty archives before now get an error instead.
+
+`compression: "tgz"` and `compression: "none"` are not read back yet. The
+`tgz` archive is still checked only for being a non-empty file, and `none`
+writes its tree straight into the output directory.
+
+Every kicad-cli run made by a Konnect tool now gets its own temporary
+directory, passed as `TMPDIR`, `TMP` and `TEMP` and removed after the process
+exits. Concurrent runs that shared one temp dir overwrote each other's native
+ODB++ tree and produced truncated or empty archives with exit code 0. A
+kicad-cli launched inside a sandbox with a private `/tmp` (Flatpak, or the
+Snap wrapper) may not see that directory; this setup has not been tested.
+
 ## Unreleased: one outcome for schematic batch tools (#133)
 
 These tools now return the shared `outcome` block that `batch_place_components`
