@@ -404,14 +404,7 @@ fn recover_journals(
     let journals = active_journal_paths(root)?;
     let mut outcomes = Vec::with_capacity(journals.len());
     for path in journals {
-        match recover_journal(root, &path, steps) {
-            Ok(outcome) => outcomes.push(outcome),
-            // An earlier journal already completed files during this call.
-            Err(error) if outcomes.iter().any(|done| done.completed_files > 0) => {
-                return Err(later_journal_failed(&path, &outcomes, error))
-            }
-            Err(error) => return Err(error),
-        }
+        outcomes.push(recover_journal(root, &path, steps)?);
     }
     Ok(outcomes)
 }
@@ -662,28 +655,6 @@ fn journaled_failure(journal_path: &Path, path: &Path, error: SexpError) -> Sexp
             path: path.to_path_buf(),
             reason: format!("transaction failed after its journal was persisted: {other}; {hint}"),
         },
-    }
-}
-
-/// Earlier journals in this recovery already completed files, so a later
-/// journal's failure leaves the call's outcome uncertain.
-fn later_journal_failed(
-    journal_path: &Path,
-    done: &[RecoveryOutcome],
-    error: SexpError,
-) -> SexpError {
-    let completed = done
-        .iter()
-        .filter(|outcome| outcome.completed_files > 0)
-        .map(|outcome| format!("{} ({} file(s))", outcome.id, outcome.completed_files))
-        .collect::<Vec<_>>()
-        .join(", ");
-    SexpError::MutationOutcomeUncertain {
-        path: journal_path.to_path_buf(),
-        reason: format!(
-            "recovery completed earlier transaction(s) {completed}, then failed: {error}; {}",
-            recovery_hint(journal_path)
-        ),
     }
 }
 
@@ -1832,7 +1803,7 @@ mod post_journal_failure_tests {
     }
 
     #[test]
-    fn a_later_journal_refused_after_an_earlier_one_wrote_is_uncertain() {
+    fn a_later_journal_refused_after_an_earlier_one_completed_stays_plain() {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().canonicalize().unwrap();
         let (first, second, _) = two_targets(&root);
@@ -1860,9 +1831,10 @@ mod post_journal_failure_tests {
 
         let error = recover_journals(&root, &mut JournalSteps::real(&mut lock_second)).unwrap_err();
 
-        let (_, reason) = uncertain(error);
-        assert!(reason.contains("b-later"), "{reason}");
-        assert!(reason.contains("a-earlier (1 file(s))"), "{reason}");
+        assert!(
+            matches!(error, SexpError::KiCadEditorLocked { .. }),
+            "{error:?}"
+        );
         assert_eq!(std::fs::read_to_string(&first).unwrap(), "a after");
         assert_eq!(std::fs::read_to_string(&second).unwrap(), "b before");
     }

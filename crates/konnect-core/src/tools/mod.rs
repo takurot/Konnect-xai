@@ -970,7 +970,7 @@ pub(crate) fn mutation_outcome_uncertain(
     operation: &str,
     reason: impl Into<String>,
 ) -> CallToolResult {
-    let path = path.display().to_string();
+    let path = konnect_sexp::paths::display_path(path).into_owned();
     let reason = reason.into();
     CallToolResult::error_kind(
         crate::mcp::error::ToolErrorKind::MutationOutcomeUncertain {
@@ -993,7 +993,7 @@ pub(crate) fn saved_file_uncertain(
 ) -> CallToolResult {
     crate::outcome::uncertain_saved_file(
         mutation_outcome_uncertain(path, operation, reason),
-        path.display().to_string(),
+        konnect_sexp::paths::display_path(path),
     )
 }
 

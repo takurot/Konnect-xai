@@ -27,13 +27,12 @@ return it without that block. The affected paths:
   written and verified.
 - Recovery at the start of a transaction may finish an earlier interrupted
   transaction. A recovery that fails after writing makes the new request
-  uncertain, although its own targets were not written. A recovery that
-  completes is verified, so a later refusal of the new request stays plain. The reason says it was an earlier
-  transaction. A recovery failure that leaves every file as the call found
-  it stays plain: one refused before its first write, or one that only
-  retires an already-applied journal. Several earlier journals count as one
-  call, so once one of them has completed a file, a later journal's failure
-  is uncertain too.
+  uncertain, although its own targets were not written; the reason says it
+  was an earlier transaction. A failure that leaves every file as the call
+  found it stays plain: a journal refused before its first write, or one
+  that only retires an already-applied journal. A recovery that completes is
+  verified, so a later failure, whether another journal's refusal or the
+  new request's own, stays plain too.
 - A transaction now checks each replacement's coordinates before it persists
   the journal. Before, an invalid replacement was refused only while being
   applied, which left a journal that could never be completed.
