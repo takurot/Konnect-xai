@@ -1614,6 +1614,34 @@ mod new_export_format_tests {
     }
 
     #[tokio::test]
+    async fn export_odb_reports_an_empty_archive_as_an_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let empty = dir.path().join("empty.zip");
+        std::fs::write(&empty, b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0").unwrap();
+        let cli = crate::tools::cli::test_support::write_script(
+            dir.path(),
+            "empty-odb-cli",
+            &format!("#!/bin/sh\ncp \"{}\" \"$5\"\nexit 0\n", empty.display()),
+            &format!(
+                "@echo off\r\ncopy /Y \"{}\" \"%~5\" >nul\r\nexit /b 0\r\n",
+                empty.display()
+            ),
+        );
+        let mut ctx = test_ctx();
+        ctx.config.kicad_cli = cli.to_str().unwrap().into();
+        let output = dir.path().join("board-odb.zip");
+        let args = json!({
+            "board": dir.path().join("board.kicad_pcb").to_str().unwrap(),
+            "output": output.to_str().unwrap(),
+        });
+
+        let error = handle_export_odb(&args, &ctx).await.unwrap_err();
+
+        assert!(format!("{error:#}").contains("matrix/matrix"), "{error:#}");
+        assert!(!output.exists());
+    }
+
+    #[tokio::test]
     async fn export_odb_fails_gracefully_without_kicad_cli() {
         let dir = tempfile::tempdir().expect("tempdir");
         let ctx = test_ctx();

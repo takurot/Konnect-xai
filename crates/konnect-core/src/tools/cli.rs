@@ -4278,6 +4278,59 @@ mod cli_discovery_tests {
     }
 }
 
+#[cfg(test)]
+mod private_temp_dir_tests {
+    use super::*;
+
+    fn temp_env_cli(dir: &Path) -> PathBuf {
+        test_support::write_script(
+            dir,
+            "temp-env-cli",
+            "#!/bin/sh\nif [ -d \"$TMPDIR\" ]; then live=live; else live=missing; fi\nprintf '%s\\n%s\\n%s\\n%s\\n' \"$TMPDIR\" \"$TMP\" \"$TEMP\" \"$live\" > \"$1\"\nexit 0\n",
+            "@echo off\r\nset live=missing\r\nif exist \"%TMPDIR%\\\" set live=live\r\n(echo %TMPDIR%& echo %TMP%& echo %TEMP%& echo %live%)> \"%~1\"\r\nexit /b 0\r\n",
+        )
+    }
+
+    fn recorded(path: &Path) -> Vec<String> {
+        std::fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(|line| line.trim_end().to_string())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn concurrent_invocations_get_private_temp_dirs_that_are_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let cli = temp_env_cli(dir.path());
+        let cli = cli.to_str().unwrap();
+        let first = dir.path().join("first.txt");
+        let second = dir.path().join("second.txt");
+
+        let first_args = [first.to_str().unwrap()];
+        let second_args = [second.to_str().unwrap()];
+        let (a, b) = tokio::join!(
+            run_cli(cli, &first_args, Duration::from_secs(30)),
+            run_cli(cli, &second_args, Duration::from_secs(30)),
+        );
+        a.unwrap();
+        b.unwrap();
+
+        let server_temp = std::env::temp_dir();
+        let runs = [recorded(&first), recorded(&second)];
+        for run in &runs {
+            let [tmpdir, tmp, temp, live] = run.as_slice() else {
+                panic!("unexpected record {run:?}");
+            };
+            assert_eq!((tmp, temp), (tmpdir, tmpdir), "{run:?}");
+            assert_eq!(live, "live", "{run:?}");
+            assert_ne!(Path::new(tmpdir), server_temp.as_path(), "{run:?}");
+            assert!(!Path::new(tmpdir).exists(), "{tmpdir} was left behind");
+        }
+        assert_ne!(runs[0][0], runs[1][0]);
+    }
+}
+
 #[cfg(all(test, unix))]
 mod cancellation_tests {
     use super::*;
@@ -4335,7 +4388,7 @@ mod cancellation_tests {
         let cli = test_support::write_script(
             dir.path(),
             "slow-cli",
-            "#!/bin/sh\nprintf '%s' \"$$\" > \"$1\"\nexec sleep 60\n",
+            "#!/bin/sh\nprintf '%s' \"$TMPDIR\" > \"$1.tmpdir\"\nprintf '%s' \"$$\" > \"$1\"\nexec sleep 60\n",
             "",
         );
         let pid_path = dir.path().join("pid");
@@ -4393,6 +4446,30 @@ mod cancellation_tests {
             tracked_while_running,
             "an owned CLI child must retain the request's work guard"
         );
+    }
+
+    #[tokio::test]
+    async fn cancelled_and_timed_out_clis_remove_their_temp_dir_after_reaping() {
+        for cancel in [true, false] {
+            let wait = if cancel { 60_000 } else { 500 };
+            let (_dir, pid_path, task, tracker) = start_cli(Duration::from_millis(wait)).await;
+            let pid = wait_for_pid(&pid_path).await;
+            let temp = PathBuf::from(
+                std::fs::read_to_string(pid_path.with_extension("tmpdir")).unwrap(),
+            );
+            assert!(temp.is_dir(), "{} missing while running", temp.display());
+            if cancel {
+                task.abort();
+                let _ = task.await;
+            } else {
+                assert!(task.await.unwrap().is_err());
+            }
+            timeout(Duration::from_secs(3), tracker.wait_idle())
+                .await
+                .unwrap();
+            assert_terminated(&pid).await;
+            assert!(!temp.exists(), "{} left behind", temp.display());
+        }
     }
 }
 
