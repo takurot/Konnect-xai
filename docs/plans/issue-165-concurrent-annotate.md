@@ -103,10 +103,20 @@ journal remains. Annotation maps only that error to the not-written conflict.
 Known pessimistic cases stay uncertain: a target changed between read and
 commit (two sessions on the same sheet) raises `TransactionConflict` before
 the journal is written, and an unrelated stuck journal in the project blocks
-the commit until it is resolved. A dependency deleted or renamed between plan
-and commit fails canonicalization with an I/O error before any lock or journal,
-and also stays uncertain. Both were uncertain or unaffected before; the
-stuck journal is new for annotation and its message names the journal.
+the commit until it is resolved. Both were uncertain or unaffected before;
+the stuck journal is new for annotation and its message names the journal.
+
+Two transaction fixes keep the retryable result honest under contention (found
+in PR review):
+
+- Recovery reads a journal, then waits for its target locks. If the journal's
+  own commit finishes meanwhile, it removes the journal before releasing the
+  locks. Recovery now treats a journal that is gone, before or after the wait,
+  as already finished. Before, the losing session failed with an I/O error and
+  reported an uncertain outcome although nothing was written.
+- A dependency deleted or renamed between plan and commit used to fail
+  canonicalization with an I/O error. Its parent is now canonicalized instead,
+  so the content check reports it as a conflict.
 
 `.kicad_pro` is a dependency, and KiCad rewrites it while the project is open.
 That can produce a retryable conflict while KiCad saves settings, which is the
@@ -118,8 +128,11 @@ Dry runs and calls with nothing to assign do not write and are unchanged.
 
 - `crates/konnect-core/src/tools/sch_annotate.rs`: annotation commit and
   result mapping.
+- `crates/konnect-sexp/src/transaction.rs`: the two fixes above, with tests.
+  This also covers the placement inventory in `sch_references.rs`, which
+  commits the same way.
 - No change to `crates/konnect-sexp/src/writer.rs` (#182 edits it in
-  parallel) or to `transaction.rs`.
+  parallel).
 - `docs/API_MIGRATIONS.md`: the new conflict result.
 
 Out of scope: project-wide annotation (#463), duplicates that already exist

@@ -23,7 +23,7 @@ use crate::mcp::{error::ToolErrorKind, protocol::CallToolResult};
 use crate::outcome::{self, OutcomeStatus};
 use konnect_sexp::{
     parse_sexp,
-    schematic::parse_subsymbol_unit,
+    schematic::{has_schematic_root, parse_subsymbol_unit},
     transaction::{commit_file_transaction_with_dependencies, FileTransition},
     writer::{apply_edits, find_enclosing_block, read_consistent, SexpEdit},
     SexpError, SexpNode,
@@ -991,6 +991,7 @@ struct SheetSurvey {
     unannotated: Vec<OtherSheet>,
     trees: BTreeMap<PathBuf, SexpNode>,
     sources: BTreeMap<PathBuf, String>,
+    displays: BTreeMap<PathBuf, String>,
     offer_recovery: bool,
 }
 
@@ -1105,14 +1106,15 @@ fn inspect_sheets(roots: &[SheetRoot], path: &Path, project: &str) -> SheetSurve
                             unannotated_instances,
                         });
                     }
-                    survey.consulted.push(display);
+                    survey.consulted.push(display.clone());
                 }
                 Err(_) => {
-                    survey.unreadable.insert(display);
+                    survey.unreadable.insert(display.clone());
                 }
             }
         }
         survey.sources.insert(canonical.clone(), source);
+        survey.displays.insert(canonical.clone(), display);
         survey.trees.insert(canonical, tree);
     }
     survey
@@ -1558,6 +1560,11 @@ struct AnnotationCommit {
 /// still hold that text. The target's own revision check cannot see
 /// another session numbering a different sheet of the same project.
 fn commit_annotation(commit: AnnotationCommit) -> Result<(), SexpError> {
+    if !has_schematic_root(commit.expected.as_bytes())?
+        || !has_schematic_root(commit.replacement.as_bytes())?
+    {
+        return Err(SexpError::MissingNode("kicad_sch".into()));
+    }
     commit_file_transaction_with_dependencies(
         &commit.journal_root,
         vec![FileTransition::replace(
@@ -1715,7 +1722,12 @@ fn annotate_file_with_persistence(
         // The transaction raises Conflict only from its dependency check,
         // before its journal or the target is written.
         Err(SexpError::Conflict { path: changed }) if changed != canonical_target => {
-            return planned_from_changed_sheet(path, &changed, requested);
+            let changed = survey
+                .displays
+                .get(&changed)
+                .cloned()
+                .unwrap_or_else(|| changed.display().to_string());
+            return planned_from_changed_sheet(path, changed, requested);
         }
         Err(error) => {
             // Any other error can follow a replacement or a persisted
@@ -1825,8 +1837,7 @@ fn annotate_file_with_persistence(
 }
 
 /// Another write changed a file this plan read; this annotation was not written.
-fn planned_from_changed_sheet(path: &Path, changed: &Path, requested: usize) -> CallToolResult {
-    let changed = changed.display().to_string();
+fn planned_from_changed_sheet(path: &Path, changed: String, requested: usize) -> CallToolResult {
     let result = CallToolResult::error_kind(
         ToolErrorKind::Conflict {
             paths: vec![changed.clone()],
@@ -3045,7 +3056,11 @@ mod tests {
         assert_eq!(body["outcome"]["retry"]["safe"], true, "{body}");
         assert_eq!(extract_error_kind(&result).as_deref(), Some("conflict"));
         assert!(text_of(&result).contains("annotate_schematic"), "{body}");
-        assert!(text_of(&result).contains("b.kicad_sch"), "{body}");
+        assert_eq!(
+            body["error"]["paths"],
+            json!([b.display().to_string()]),
+            "the caller's spelling of the changed sheet: {body}"
+        );
         assert_eq!(std::fs::read_to_string(&a).unwrap(), a_before);
 
         let rerun = response_json(&annotate_file(&a, AnnotateOptions::default()));

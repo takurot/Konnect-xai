@@ -16,8 +16,10 @@ was not written; run `annotate_schematic` again with the same arguments.
 
 Successful responses are unchanged. Other persistence failures still return
 `mutation_outcome_uncertain` with `inspect_before_retry`. Annotation now also
-completes or refuses on an interrupted Konnect transaction journal in the
-project directory before it writes.
+completes or refuses on an interrupted Konnect transaction journal before it
+writes. The journal lives in the project directory, or in the schematic's own
+directory for a loose schematic or a sheet stored outside the project
+directory.
 
 ## Unreleased: one outcome for schematic batch tools (#133)
 

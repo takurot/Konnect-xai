@@ -300,7 +300,7 @@ pub fn commit_file_transaction_with_dependencies(
     let entries = normalize_transitions(&root, transitions)?;
     let dependencies = dependencies
         .into_iter()
-        .map(|(path, expected)| Ok((root.join(path).canonicalize()?, expected)))
+        .map(|(path, expected)| Ok((canonical_dependency(&root.join(path))?, expected)))
         .collect::<Result<Vec<_>, SexpError>>()?;
     let id = uuid::Uuid::new_v4().to_string();
     let journal = Journal {
@@ -355,7 +355,7 @@ pub fn recover_file_transactions(
 
     let mut outcomes = Vec::with_capacity(journals.len());
     for path in journals {
-        outcomes.push(recover_journal(&root, &path)?);
+        outcomes.extend(recover_journal(&root, &path)?);
     }
     Ok(outcomes)
 }
@@ -396,13 +396,16 @@ pub fn recover_file_transaction(
     let root = canonical_directory(journal_directory.as_ref())?;
     validate_transaction_id(id)?;
     let path = journal_path(&root, id);
-    if !path.is_file() {
-        return Err(SexpError::InvalidValue(format!(
+    let not_found = || {
+        SexpError::InvalidValue(format!(
             "transaction journal '{id}' was not found in {}",
             root.display()
-        )));
+        ))
+    };
+    if !path.is_file() {
+        return Err(not_found());
     }
-    recover_journal(&root, &path)
+    recover_journal(&root, &path)?.ok_or_else(not_found)
 }
 
 /// Make one unrecoverable journal inactive without modifying any target file.
@@ -469,9 +472,20 @@ pub fn abandon_file_transaction(
     })
 }
 
-fn recover_journal(root: &Path, journal_path: &Path) -> Result<RecoveryOutcome, SexpError> {
-    let journal = read_validated_journal(root, journal_path)?;
+/// `None` when the journal's own commit or another recovery finished it first:
+/// a commit removes its journal before releasing the locks this waits on.
+fn recover_journal(root: &Path, journal_path: &Path) -> Result<Option<RecoveryOutcome>, SexpError> {
+    let journal = match read_validated_journal(root, journal_path) {
+        Ok(journal) => journal,
+        Err(SexpError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(None)
+        }
+        Err(error) => return Err(error),
+    };
     let _locks = lock_entries(root, &journal.entries)?;
+    if current_content(journal_path)?.is_none() {
+        return Ok(None);
+    }
     ensure_entries_are_closed(root, &journal.entries)?;
     let mut pending = Vec::new();
     for entry in &journal.entries {
@@ -493,10 +507,10 @@ fn recover_journal(root: &Path, journal_path: &Path) -> Result<RecoveryOutcome, 
     }
     verify_after_images(root, journal_path, &journal.entries)?;
     remove_journal(journal_path)?;
-    Ok(RecoveryOutcome {
+    Ok(Some(RecoveryOutcome {
         id: journal.id,
         completed_files: pending.len(),
-    })
+    }))
 }
 
 fn active_journal_paths(root: &Path) -> Result<Vec<PathBuf>, SexpError> {
@@ -765,6 +779,22 @@ fn persist_journal(path: &Path, journal: &Journal) -> Result<(), SexpError> {
     // A journal holds complete before and after images of the project, so it
     // is created owner-only rather than at the ordinary create mode.
     write_new_atomic_unlocked_private(path, &source)
+}
+
+/// A dependency deleted since it was read must still reach the content check,
+/// which reports it as a conflict instead of an I/O failure.
+fn canonical_dependency(path: &Path) -> Result<PathBuf, SexpError> {
+    match path.canonicalize() {
+        Ok(path) => Ok(path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let parent = path.parent().unwrap_or_else(|| Path::new("."));
+            let name = path.file_name().ok_or_else(|| {
+                SexpError::InvalidValue(format!("dependency has no file name: {}", path.display()))
+            })?;
+            Ok(parent.canonicalize()?.join(name))
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn remove_journal(path: &Path) -> Result<(), SexpError> {
@@ -1063,6 +1093,63 @@ mod tests {
         assert_eq!(std::fs::read_to_string(parent).unwrap(), "after");
         assert_eq!(std::fs::read_to_string(history).unwrap(), replacement);
         assert!(!active_journal.exists());
+    }
+
+    #[test]
+    fn recovery_skips_a_journal_its_commit_finished_while_recovery_waited() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let root = directory.path().canonicalize().unwrap();
+        let target = root.join("a.kicad_sch");
+        std::fs::write(&target, "a after").expect("write applied target");
+        let journal = Journal {
+            version: JOURNAL_VERSION,
+            id: "finishing-commit".to_owned(),
+            entries: vec![JournalEntry {
+                path: PathBuf::from("a.kicad_sch"),
+                expected: Some("a before".to_owned()),
+                replacement: "a after".to_owned(),
+            }],
+        };
+        let journal_path = journal_path(&root, &journal.id);
+        persist_journal(&journal_path, &journal).expect("persist in-flight journal");
+        let held = lock_paths(std::iter::once(target.clone())).expect("commit holds its lock");
+
+        let recovery = std::thread::spawn({
+            let root = root.clone();
+            move || recover_file_transactions(&root)
+        });
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        remove_journal(&journal_path).expect("commit removes its journal");
+        drop(held);
+
+        let outcomes = recovery
+            .join()
+            .unwrap()
+            .expect("a finished journal is not an error");
+        assert!(outcomes.is_empty(), "{outcomes:?}");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "a after");
+    }
+
+    #[test]
+    fn a_deleted_dependency_is_a_conflict_and_writes_nothing() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let root = directory.path().canonicalize().unwrap();
+        let target = root.join("a.kicad_sch");
+        std::fs::write(&target, "a before").expect("write target");
+
+        let error = commit_file_transaction_with_dependencies(
+            &root,
+            vec![FileTransition::replace(&target, "a before", "a after")],
+            vec![(root.join("b.kicad_sch"), "b before".to_owned())],
+        )
+        .expect_err("the planned dependency is gone");
+
+        assert!(
+            matches!(&error, SexpError::Conflict { path } if path.ends_with("b.kicad_sch")),
+            "{error:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "a before");
+        assert!(active_journal_paths(&root).unwrap().is_empty());
     }
 
     #[test]
