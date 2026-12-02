@@ -2389,7 +2389,10 @@ pub async fn export_odb(
     if let Some((staging, staged)) = staged {
         if compression == "zip" {
             let archive = staged.clone();
+            let retained = staging.clone();
             super::blocking_work::spawn_tracked_blocking(move || {
+                // A cancelled caller must not delete the staging dir mid-read.
+                let _staging = retained;
                 super::odb_archive::verify_odb_zip(&archive)
             })
             .await
