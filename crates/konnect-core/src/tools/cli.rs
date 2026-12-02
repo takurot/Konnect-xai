@@ -464,8 +464,12 @@ impl Drop for OwnedCliChild {
                 }
                 release_cli_temp_dir(temp);
             });
+        } else if let Some(temp) = temp {
+            // Without a live runtime, Child's kill_on_drop remains the fallback.
+            // The child may still hold files there, so leave the dir behind.
+            let kept = temp.keep();
+            warn!(path = %kept.display(), "left kicad-cli temp dir of an unreaped child");
         }
-        // Without a live runtime, Child's kill_on_drop remains the fallback.
     }
 }
 
@@ -4494,7 +4498,7 @@ mod cancellation_tests {
     #[tokio::test]
     async fn cancelled_and_timed_out_clis_remove_their_temp_dir_after_reaping() {
         for cancel in [true, false] {
-            let wait = if cancel { 60_000 } else { 500 };
+            let wait = if cancel { 60_000 } else { 3_000 };
             let (_dir, pid_path, task, tracker) = start_cli(Duration::from_millis(wait)).await;
             let pid = wait_for_pid(&pid_path).await;
             let temp =

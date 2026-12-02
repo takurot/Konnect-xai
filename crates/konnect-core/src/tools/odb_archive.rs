@@ -220,6 +220,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_matrix_failing_its_crc_is_refused() {
+        let source = tempfile::tempdir().unwrap();
+        let archive = source.path().join("native.zip");
+        let matrix = b"STEP { NAME=PCB }\n";
+        let mut writer = zip::ZipWriter::new(std::fs::File::create(&archive).unwrap());
+        let stored = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        writer.start_file("matrix/matrix", stored).unwrap();
+        writer.write_all(matrix).unwrap();
+        writer.start_file("steps/pcb/profile", stored).unwrap();
+        writer.write_all(b"S P 0\n").unwrap();
+        writer.finish().unwrap();
+        let mut bytes = std::fs::read(&archive).unwrap();
+        let at = bytes
+            .windows(matrix.len())
+            .position(|window| window == matrix)
+            .unwrap();
+        bytes[at] ^= 0xff;
+        std::fs::write(&archive, bytes).unwrap();
+        let destination = source.path().join("out").join("board-odb.zip");
+
+        let error = export_with(&archive, &destination).await.unwrap_err();
+
+        assert!(format!("{error:#}").contains("is corrupt"), "{error:#}");
+        assert!(!destination.exists());
+    }
+
+    #[tokio::test]
     async fn an_archive_with_matrix_and_profile_is_published() {
         let source = tempfile::tempdir().unwrap();
         let archive = source.path().join("native.zip");
