@@ -95,10 +95,13 @@ target rename stays unserialized between them.
   `mutation_outcome_uncertain` result with `inspect_before_retry`, because it
   can happen after the journal or the target was written.
 
-The transaction raises `SexpError::Conflict` only from its dependency check,
-which runs before the journal is persisted. Its test
-`a_changed_project_input_blocks_every_write` pins that: no file changes and no
-journal remains. Annotation maps only that error to the not-written conflict.
+The transaction raises `SexpError::Conflict` only before its journal is
+persisted: from the dependency check, from a dependency whose directory is
+gone, and from the interrupted-journal check below. Its tests
+`a_changed_project_input_blocks_every_write`,
+`a_dependency_whose_directory_is_gone_is_a_conflict` and
+`a_journal_interrupted_after_the_recovery_scan_blocks_a_commit_that_reads_its_file`
+pin that: no file changes and no journal of this call remains. Annotation maps only that error to the not-written conflict.
 
 Known pessimistic cases stay uncertain: a target changed between read and
 commit (two sessions on the same sheet) raises `TransactionConflict` before
@@ -124,8 +127,17 @@ in PR review):
   and the next recovery would replay the sibling's write over a plan made
   without it, which is the same duplicate. With the locks held, the commit now
   refuses with a conflict when any active journal names a file it locked. No
-  live commit can own such a journal at that point, and the rerun's recovery
-  completes it first.
+  live commit can own such a journal at that point. Annotation surveys the
+  sheets before its commit runs recovery, so the first rerun still plans from
+  the sibling's before image, completes the sibling's journal, and returns the
+  conflict again. The run after that plans from the completed state. The
+  conflict message says a transaction may be pending and to repeat while the
+  conflict is returned. Annotation does not recover before its survey because
+  a dry run must not write.
+  The annotation-level path is covered by the interleaving test's identical
+  `Conflict` shape. A tool-level test of a pending sibling journal is not
+  added: konnect-core cannot create one without the journal's private
+  format. The reference rename's own journal root is tracked in #197.
 
 `.kicad_pro` is a dependency, and KiCad rewrites it while the project is open.
 That can produce a retryable conflict while KiCad saves settings, which is the
@@ -137,7 +149,7 @@ Dry runs and calls with nothing to assign do not write and are unchanged.
 
 - `crates/konnect-core/src/tools/sch_annotate.rs`: annotation commit and
   result mapping.
-- `crates/konnect-sexp/src/transaction.rs`: the two fixes above, with tests.
+- `crates/konnect-sexp/src/transaction.rs`: the three fixes above, with tests.
   This also covers the placement inventory in `sch_references.rs`, which
   commits the same way.
 - No change to `crates/konnect-sexp/src/writer.rs` (#182 edits it in

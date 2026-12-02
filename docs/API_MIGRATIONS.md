@@ -12,7 +12,7 @@ the same reference. When another write changed one of those files after the
 call planned, the call returns `isError: true` with `error_kind: "conflict"`,
 the changed file in `paths`, `outcome.status: "failed"`, and
 `outcome.retry = {safe: true, scope: "whole_request", ...}`. That annotation
-was not written; run `annotate_schematic` again with the same arguments.
+was not written; run `annotate_schematic` again with the same arguments, and repeat while it returns this conflict (a pending interrupted transaction takes one extra run).
 
 Successful responses are unchanged. Other persistence failures still return
 `mutation_outcome_uncertain` with `inspect_before_retry`. Annotation now also

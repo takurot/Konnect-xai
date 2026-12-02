@@ -1724,8 +1724,9 @@ fn annotate_file_with_persistence(
     };
     match persist(commit) {
         Ok(()) => {}
-        // The transaction raises Conflict only from its dependency check,
-        // before its journal or the target is written.
+        // The transaction raises Conflict only before it persists its journal:
+        // a changed or vanished dependency, or an interrupted journal naming
+        // a file it locked.
         Err(SexpError::Conflict { path: changed }) if changed != canonical_target => {
             let changed = survey
                 .displays
@@ -1848,8 +1849,10 @@ fn planned_from_changed_sheet(path: &Path, changed: String, requested: usize) ->
             paths: vec![changed.clone()],
         },
         format!(
-            "{changed} changed after this call planned its references, so this annotation of {} \
-             was not written. Run annotate_schematic again; it reads every sheet before numbering.",
+            "{changed} changed after this call planned its references, or an interrupted Konnect \
+             transaction is pending on it, so this annotation of {} was not written. Run \
+             annotate_schematic again; each run completes pending transactions and reads every \
+             sheet before numbering.",
             path.display()
         ),
     );
@@ -1866,7 +1869,8 @@ fn planned_from_changed_sheet(path: &Path, changed: String, requested: usize) ->
                 "safe": true,
                 "scope": "whole_request",
                 "instruction": "run annotate_schematic again with the same arguments; \
-                                it plans from the sheets as they are now"
+                                it plans from the sheets as they are now. Repeat while it \
+                                returns this retryable conflict"
             })),
         ),
     )
