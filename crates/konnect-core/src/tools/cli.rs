@@ -2393,7 +2393,13 @@ pub async fn export_odb(
                 super::odb_archive::verify_odb_zip(&archive)
             })
             .await
-            .context("ODB++ archive verification worker failed")??;
+            .context("ODB++ archive verification worker failed")?
+            .with_context(|| {
+                format!(
+                    "ODB++ archive was not published to {}; any earlier file there is unchanged",
+                    output.display()
+                )
+            })?;
         }
         publish_verified_file(&staged, output, "ODB++ archive", &staging).await?;
     }

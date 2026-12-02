@@ -14,17 +14,18 @@ use anyhow::{Context, Result};
 pub(crate) fn verify_odb_zip(path: &Path) -> Result<()> {
     let file = std::fs::File::open(path)
         .with_context(|| format!("cannot open ODB++ archive {}", path.display()))?;
-    let mut archive = zip::ZipArchive::new(file).with_context(|| {
-        format!(
-            "ODB++ export produced {}, which is not a readable ZIP archive",
-            path.display()
-        )
-    })?;
+    let mut archive = zip::ZipArchive::new(file)
+        .context("ODB++ export produced a file that is not a readable ZIP archive")?;
     let mut matrix = false;
     let mut profile = false;
     for index in 0..archive.len() {
-        let mut entry = archive.by_index(index)?;
-        let name = entry.name()?.to_string();
+        let mut entry = archive
+            .by_index(index)
+            .with_context(|| format!("ODB++ archive member {index} is unreadable"))?;
+        let name = entry
+            .name()
+            .with_context(|| format!("ODB++ archive member {index} has an unreadable name"))?
+            .to_string();
         if !entry.is_file() || entry.size() == 0 {
             continue;
         }
@@ -41,9 +42,8 @@ pub(crate) fn verify_odb_zip(path: &Path) -> Result<()> {
         .collect();
     anyhow::ensure!(
         missing.is_empty(),
-        "ODB++ export exited successfully but {} holds no manufacturing data: missing non-empty {} \
-         ({} members). The archive was not published.",
-        path.display(),
+        "ODB++ export exited successfully but the archive holds no manufacturing data: \
+         missing non-empty {} ({} members)",
         missing.join(" and "),
         archive.len()
     );
@@ -139,7 +139,13 @@ mod tests {
 
         let error = export_with(&archive, &destination).await.unwrap_err();
 
-        assert!(format!("{error:#}").contains("matrix/matrix"), "{error:#}");
+        let message = format!("{error:#}");
+        assert!(message.contains("matrix/matrix"), "{message}");
+        assert!(
+            message.contains(&destination.display().to_string()),
+            "{message}"
+        );
+        assert!(!message.contains(".konnect-export-"), "{message}");
         assert_eq!(
             std::fs::read(&destination).unwrap(),
             b"previous good archive"
