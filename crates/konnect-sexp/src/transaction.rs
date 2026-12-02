@@ -306,6 +306,8 @@ pub fn commit_file_transaction_with_dependencies(
 /// The journal steps of a transaction, replaceable so a test can fail one at
 /// a chosen point after the journal exists.
 struct JournalSteps<'a> {
+    // Tests replace `persist` and `remove` with non-capturing closures, so plain
+    // function pointers suffice; only `before_apply` captures test state.
     before_apply: &'a mut dyn FnMut(&Path),
     persist: fn(&Path, &Journal) -> Result<(), SexpError>,
     remove: fn(&Path) -> Result<(), SexpError>,
@@ -406,7 +408,7 @@ fn recover_journals(
             Ok(outcome) => outcomes.push(outcome),
             // An earlier journal already completed files during this call.
             Err(error) if outcomes.iter().any(|done| done.completed_files > 0) => {
-                return Err(journaled_failure(&path, &path, error))
+                return Err(later_journal_failed(&path, &outcomes, error))
             }
             Err(error) => return Err(error),
         }
@@ -596,13 +598,13 @@ fn finish_journaled<'a>(
     // An earlier journal this call found already applied is retired without a
     // write; failing that leaves everything as this call found it.
     let untouched = origin == Journaled::Earlier && applied == 0;
-    verify_after_images(root, journal_path, entries).map_err(|(path, error)| {
-        if untouched {
+    if let Some((path, error)) = unproven_after_image(root, journal_path, entries) {
+        return Err(if untouched {
             error
         } else {
             journaled(&path, error)
-        }
-    })?;
+        });
+    }
     (steps.remove)(journal_path).map_err(|error| {
         if untouched {
             error
@@ -660,6 +662,28 @@ fn journaled_failure(journal_path: &Path, path: &Path, error: SexpError) -> Sexp
             path: path.to_path_buf(),
             reason: format!("transaction failed after its journal was persisted: {other}; {hint}"),
         },
+    }
+}
+
+/// Earlier journals in this recovery already completed files, so a later
+/// journal's failure leaves the call's outcome uncertain.
+fn later_journal_failed(
+    journal_path: &Path,
+    done: &[RecoveryOutcome],
+    error: SexpError,
+) -> SexpError {
+    let completed = done
+        .iter()
+        .filter(|outcome| outcome.completed_files > 0)
+        .map(|outcome| format!("{} ({} file(s))", outcome.id, outcome.completed_files))
+        .collect::<Vec<_>>()
+        .join(", ");
+    SexpError::MutationOutcomeUncertain {
+        path: journal_path.to_path_buf(),
+        reason: format!(
+            "recovery completed earlier transaction(s) {completed}, then failed: {error}; {}",
+            recovery_hint(journal_path)
+        ),
     }
 }
 
@@ -917,25 +941,24 @@ fn verify_before_images(
     Ok(())
 }
 
-/// On failure, also names the target whose after-image could not be proven.
-fn verify_after_images(
+/// The first target whose after-image cannot be proven, with the reason.
+fn unproven_after_image(
     root: &Path,
     journal: &Path,
     entries: &[JournalEntry],
-) -> Result<(), (PathBuf, SexpError)> {
-    for entry in entries {
+) -> Option<(PathBuf, SexpError)> {
+    entries.iter().find_map(|entry| {
         let path = root.join(&entry.path);
-        let current = match current_content(&path) {
-            Ok(current) => current,
-            Err(error) => return Err((path, error)),
-        };
-        if current.as_deref() != Some(entry.replacement.as_str()) {
-            let conflict =
-                transaction_conflict(journal, &path, "replacement did not remain durable");
-            return Err((path, conflict));
+        match current_content(&path) {
+            Ok(current) if current.as_deref() == Some(entry.replacement.as_str()) => None,
+            Ok(_) => {
+                let conflict =
+                    transaction_conflict(journal, &path, "replacement did not remain durable");
+                Some((path, conflict))
+            }
+            Err(error) => Some((path, error)),
         }
-    }
-    Ok(())
+    })
 }
 
 fn apply_entry(root: &Path, entry: &JournalEntry) -> Result<(), SexpError> {
@@ -1839,6 +1862,7 @@ mod post_journal_failure_tests {
 
         let (_, reason) = uncertain(error);
         assert!(reason.contains("b-later"), "{reason}");
+        assert!(reason.contains("a-earlier (1 file(s))"), "{reason}");
         assert_eq!(std::fs::read_to_string(&first).unwrap(), "a after");
         assert_eq!(std::fs::read_to_string(&second).unwrap(), "b before");
     }

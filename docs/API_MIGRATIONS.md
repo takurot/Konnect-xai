@@ -26,9 +26,9 @@ return it without that block. The affected paths:
   When only the journal's removal failed, the reason says every target was
   written and verified.
 - Recovery at the start of a transaction may finish an earlier interrupted
-  transaction. If that recovery fails after writing, the new request is
-  reported as uncertain although its own targets were not written, because
-  files changed during the call. The reason says it was an earlier
+  transaction. A recovery that fails after writing makes the new request
+  uncertain, although its own targets were not written. A recovery that
+  completes is verified, so a later refusal of the new request stays plain. The reason says it was an earlier
   transaction. A recovery failure that leaves every file as the call found
   it stays plain: one refused before its first write, or one that only
   retires an already-applied journal. Several earlier journals count as one

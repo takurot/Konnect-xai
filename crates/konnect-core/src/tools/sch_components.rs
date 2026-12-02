@@ -11107,6 +11107,11 @@ mod deletion_commit_outcome_tests {
             Some("mutation_outcome_uncertain")
         );
         assert_eq!(body(&result)["outcome"]["status"], "uncertain");
+        assert_ne!(
+            std::fs::read_to_string(&path).unwrap(),
+            CONNECTIVITY,
+            "the deletion was already written"
+        );
     }
 
     #[test]
