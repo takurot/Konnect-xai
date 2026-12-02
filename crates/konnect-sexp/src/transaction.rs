@@ -472,6 +472,12 @@ pub fn abandon_file_transaction(
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    static AFTER_JOURNAL_READ: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// `None` when the journal's own commit or another recovery finished it first:
 /// a commit removes its journal before releasing the locks this waits on.
 fn recover_journal(root: &Path, journal_path: &Path) -> Result<Option<RecoveryOutcome>, SexpError> {
@@ -482,6 +488,12 @@ fn recover_journal(root: &Path, journal_path: &Path) -> Result<Option<RecoveryOu
         }
         Err(error) => return Err(error),
     };
+    #[cfg(test)]
+    AFTER_JOURNAL_READ.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().as_mut() {
+            hook();
+        }
+    });
     let _locks = lock_entries(root, &journal.entries)?;
     if current_content(journal_path)?.is_none() {
         return Ok(None);
@@ -791,7 +803,15 @@ fn canonical_dependency(path: &Path) -> Result<PathBuf, SexpError> {
             let name = path.file_name().ok_or_else(|| {
                 SexpError::InvalidValue(format!("dependency has no file name: {}", path.display()))
             })?;
-            Ok(parent.canonicalize()?.join(name))
+            match parent.canonicalize() {
+                Ok(parent) => Ok(parent.join(name)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    Err(SexpError::Conflict {
+                        path: path.to_path_buf(),
+                    })
+                }
+                Err(error) => Err(error.into()),
+            }
         }
         Err(error) => Err(error.into()),
     }
@@ -1114,11 +1134,17 @@ mod tests {
         persist_journal(&journal_path, &journal).expect("persist in-flight journal");
         let held = lock_paths(std::iter::once(target.clone())).expect("commit holds its lock");
 
+        let (read, journal_was_read) = std::sync::mpsc::channel();
         let recovery = std::thread::spawn({
             let root = root.clone();
-            move || recover_file_transactions(&root)
+            move || {
+                AFTER_JOURNAL_READ.with(|hook| {
+                    *hook.borrow_mut() = Some(Box::new(move || read.send(()).unwrap()));
+                });
+                recover_file_transactions(&root)
+            }
         });
-        std::thread::sleep(std::time::Duration::from_millis(200));
+        journal_was_read.recv().expect("recovery read the journal");
         remove_journal(&journal_path).expect("commit removes its journal");
         drop(held);
 
@@ -1128,6 +1154,40 @@ mod tests {
             .expect("a finished journal is not an error");
         assert!(outcomes.is_empty(), "{outcomes:?}");
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "a after");
+    }
+
+    #[test]
+    fn recovery_skips_a_journal_removed_before_it_was_read() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let root = directory.path().canonicalize().unwrap();
+
+        let outcome = recover_journal(&root, &journal_path(&root, "already-finished"))
+            .expect("a finished journal is not an error");
+
+        assert_eq!(outcome, None);
+    }
+
+    #[test]
+    fn a_dependency_whose_directory_is_gone_is_a_conflict() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let root = directory.path().canonicalize().unwrap();
+        let target = root.join("a.kicad_sch");
+        std::fs::write(&target, "a before").expect("write target");
+        let gone = root.join("sub").join("b.kicad_sch");
+
+        let error = commit_file_transaction_with_dependencies(
+            &root,
+            vec![FileTransition::replace(&target, "a before", "a after")],
+            vec![(gone.clone(), "b before".to_owned())],
+        )
+        .expect_err("the planned dependency's directory is gone");
+
+        assert!(
+            matches!(&error, SexpError::Conflict { path } if path == &gone),
+            "{error:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "a before");
+        assert!(active_journal_paths(&root).unwrap().is_empty());
     }
 
     #[test]

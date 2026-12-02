@@ -116,7 +116,8 @@ in PR review):
   reported an uncertain outcome although nothing was written.
 - A dependency deleted or renamed between plan and commit used to fail
   canonicalization with an I/O error. Its parent is now canonicalized instead,
-  so the content check reports it as a conflict.
+  so the content check reports it as a conflict. When the parent directory is
+  gone too, the dependency is reported as a conflict directly.
 
 `.kicad_pro` is a dependency, and KiCad rewrites it while the project is open.
 That can produce a retryable conflict while KiCad saves settings, which is the

@@ -1633,6 +1633,11 @@ fn annotate_file_with_persistence(
         Err(error) => return error,
     };
     let mut survey = inspect_sheets(&roots, path, &project);
+    if let (Some(file), Some((canonical, _))) = (project_file.as_deref(), &project_input) {
+        survey
+            .displays
+            .insert(canonical.clone(), file.display().to_string());
+    }
     let placement = placement_order(&roots, path, &project, &before, &survey);
     let plan = plan_annotation_reserving(
         &before,
@@ -3066,6 +3071,30 @@ mod tests {
         let rerun = response_json(&annotate_file(&a, AnnotateOptions::default()));
         assert_eq!(rerun["outcome"]["status"], "complete", "{rerun}");
         assert_eq!(project_references(dir.path()), ["R2", "R1"]);
+    }
+
+    #[test]
+    fn a_project_file_changed_mid_call_is_a_retryable_conflict_named_as_given() {
+        let dir = concurrent_project();
+        let a = dir.path().join("a.kicad_sch");
+        let project = dir.path().join("ordering.kicad_pro");
+        let a_before = std::fs::read_to_string(&a).unwrap();
+
+        let result = annotate_file_with_persistence(&a, AnnotateOptions::default(), |commit| {
+            let saved = std::fs::read_to_string(&project).unwrap();
+            std::fs::write(&project, format!("{saved}\n")).unwrap();
+            commit_annotation(commit)
+        });
+
+        let body = response_json(&result);
+        assert_eq!(body["outcome"]["status"], "failed", "{body}");
+        assert_eq!(body["outcome"]["retry"]["safe"], true, "{body}");
+        assert_eq!(
+            body["error"]["paths"],
+            json!([project.display().to_string()]),
+            "{body}"
+        );
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), a_before);
     }
 
     #[test]
