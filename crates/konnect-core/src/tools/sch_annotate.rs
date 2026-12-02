@@ -21,10 +21,10 @@
 
 use crate::mcp::{error::ToolErrorKind, protocol::CallToolResult};
 use crate::outcome::{self, OutcomeStatus};
-use konnect_sexp::schematic::write_schematic_if_unchanged;
 use konnect_sexp::{
     parse_sexp,
     schematic::parse_subsymbol_unit,
+    transaction::{commit_file_transaction_with_dependencies, FileTransition},
     writer::{apply_edits, find_enclosing_block, read_consistent, SexpEdit},
     SexpError, SexpNode,
 };
@@ -1542,16 +1542,49 @@ pub(crate) fn rename_instance_reference(
 
 /// Annotate the schematic at `path` and report exactly what happened.
 pub(crate) fn annotate_file(path: &Path, options: AnnotateOptions) -> CallToolResult {
-    annotate_file_with_persistence(path, options, write_schematic_if_unchanged)
+    annotate_file_with_persistence(path, options, commit_annotation)
 }
 
-/// Keep persistence injectable so tests can exercise failures after an actual
-/// replacement without racing an external editor. Production uses the shared
-/// conditional atomic writer above.
+/// The annotated target and every other file its numbers were planned from.
+struct AnnotationCommit {
+    journal_root: PathBuf,
+    target: PathBuf,
+    expected: String,
+    replacement: String,
+    dependencies: Vec<(PathBuf, String)>,
+}
+
+/// Write the target only while every sheet and the project file the plan read
+/// still hold that text. The target's own revision check cannot see
+/// another session numbering a different sheet of the same project.
+fn commit_annotation(commit: AnnotationCommit) -> Result<(), SexpError> {
+    commit_file_transaction_with_dependencies(
+        &commit.journal_root,
+        vec![FileTransition::replace(
+            &commit.target,
+            commit.expected,
+            commit.replacement,
+        )],
+        commit.dependencies,
+    )
+    .map(|_| ())
+}
+
+/// One journal root per project, so a later annotation of any sheet first
+/// completes an interrupted one and then sees that sheet changed.
+fn journal_root(target: &Path, project_file: Option<&Path>) -> Option<PathBuf> {
+    project_file
+        .and_then(|file| canonical_file(file).parent().map(Path::to_path_buf))
+        .filter(|directory| target.starts_with(directory))
+        .or_else(|| target.parent().map(Path::to_path_buf))
+}
+
+/// Keep persistence injectable so tests can interleave another session or
+/// exercise failures after an actual replacement.
 fn annotate_file_with_persistence(
     path: &Path,
     options: AnnotateOptions,
-    persist: impl FnOnce(&Path, &str, &str) -> Result<(), SexpError>,
+    persist: impl FnOnce(AnnotationCommit) -> Result<(), SexpError>,
 ) -> CallToolResult {
     let content = match read_consistent(path) {
         Ok(content) => content,
@@ -1588,7 +1621,7 @@ fn annotate_file_with_persistence(
             Ok(selected) => selected,
             Err(refusal) => return refusal,
         };
-    let (roots, _) = match saved_roots(path, project_file.as_deref()) {
+    let (roots, project_input) = match saved_roots(path, project_file.as_deref()) {
         Ok(roots) => roots,
         Err(error) => return error,
     };
@@ -1654,12 +1687,39 @@ fn annotate_file_with_persistence(
         Err(reason) => return refused(path, &plan, &options, reason),
     }
 
-    match persist(path, &content, &prospective) {
+    let canonical_target = canonical_file(path);
+    let Some(journal_root) = journal_root(&canonical_target, project_file.as_deref()) else {
+        return refused(
+            path,
+            &plan,
+            &options,
+            "the schematic has no directory".into(),
+        );
+    };
+    let dependencies = survey
+        .sources
+        .iter()
+        .filter(|(file, _)| **file != canonical_target)
+        .map(|(file, source)| (file.clone(), source.clone()))
+        .chain(project_input)
+        .collect();
+    let commit = AnnotationCommit {
+        journal_root,
+        target: canonical_target.clone(),
+        expected: content,
+        replacement: prospective,
+        dependencies,
+    };
+    match persist(commit) {
         Ok(()) => {}
+        // The transaction raises Conflict only from its dependency check,
+        // before its journal or the target is written.
+        Err(SexpError::Conflict { path: changed }) if changed != canonical_target => {
+            return planned_from_changed_sheet(path, &changed, requested);
+        }
         Err(error) => {
-            // The shared writer can return Conflict before replacement OR
-            // after replacement when its readback differs. Without timing
-            // evidence, no persistence error proves that nothing was applied.
+            // Any other error can follow a replacement or a persisted
+            // journal, so it does not prove nothing was applied.
             let result = crate::tools::mutation_outcome_uncertain(
                 path,
                 OPERATION,
@@ -1764,6 +1824,38 @@ fn annotate_file_with_persistence(
     )
 }
 
+/// Another write changed a file this plan read; this annotation was not written.
+fn planned_from_changed_sheet(path: &Path, changed: &Path, requested: usize) -> CallToolResult {
+    let changed = changed.display().to_string();
+    let result = CallToolResult::error_kind(
+        ToolErrorKind::Conflict {
+            paths: vec![changed.clone()],
+        },
+        format!(
+            "{changed} changed after this call planned its references, so this annotation of {} \
+             was not written. Run annotate_schematic again; it reads every sheet before numbering.",
+            path.display()
+        ),
+    );
+    outcome::attach(
+        result,
+        outcome::summary(
+            OutcomeStatus::Failed,
+            path.display().to_string(),
+            "saved_file",
+            requested,
+            0,
+            requested,
+            Some(json!({
+                "safe": true,
+                "scope": "whole_request",
+                "instruction": "run annotate_schematic again with the same arguments; \
+                                it plans from the sheets as they are now"
+            })),
+        ),
+    )
+}
+
 /// A refusal before any write: the prospective text did not prove the plan.
 fn refused(
     path: &Path,
@@ -1809,20 +1901,16 @@ mod tests {
     fn persistence_conflicts_require_inspection_before_retry() {
         for after_replacement in [true, false] {
             let (_dir, path) = write_fixture(BEFORE);
-            let result = annotate_file_with_persistence(
-                &path,
-                AnnotateOptions::default(),
-                |target, expected, prospective| {
+            let result =
+                annotate_file_with_persistence(&path, AnnotateOptions::default(), |commit| {
+                    let target = commit.target.clone();
                     if after_replacement {
-                        // Execute the real conditional atomic replacement, then
-                        // simulate the writer's post-write readback conflict.
-                        write_schematic_if_unchanged(target, expected, prospective).unwrap();
+                        // Execute the real replacement, then simulate a
+                        // post-write conflict that names the target.
+                        commit_annotation(commit).unwrap();
                     }
-                    Err(SexpError::Conflict {
-                        path: target.to_path_buf(),
-                    })
-                },
-            );
+                    Err(SexpError::Conflict { path: target })
+                });
             let saved = std::fs::read_to_string(&path).unwrap();
             if after_replacement {
                 assert_eq!(designators(&saved), designators(KICAD_KEEP));
@@ -2939,15 +3027,11 @@ mod tests {
         let b = dir.path().join("b.kicad_sch");
         let a_before = std::fs::read_to_string(&a).unwrap();
 
-        let result = annotate_file_with_persistence(
-            &a,
-            AnnotateOptions::default(),
-            |target, expected, prospective| {
-                let other = response_json(&annotate_file(&b, AnnotateOptions::default()));
-                assert_eq!(other["outcome"]["status"], "complete", "{other}");
-                write_schematic_if_unchanged(target, expected, prospective)
-            },
-        );
+        let result = annotate_file_with_persistence(&a, AnnotateOptions::default(), |commit| {
+            let other = response_json(&annotate_file(&b, AnnotateOptions::default()));
+            assert_eq!(other["outcome"]["status"], "complete", "{other}");
+            commit_annotation(commit)
+        });
 
         let references = project_references(dir.path());
         let distinct: BTreeSet<_> = references.iter().collect();
@@ -2961,11 +3045,73 @@ mod tests {
         assert_eq!(body["outcome"]["retry"]["safe"], true, "{body}");
         assert_eq!(extract_error_kind(&result).as_deref(), Some("conflict"));
         assert!(text_of(&result).contains("annotate_schematic"), "{body}");
+        assert!(text_of(&result).contains("b.kicad_sch"), "{body}");
         assert_eq!(std::fs::read_to_string(&a).unwrap(), a_before);
 
         let rerun = response_json(&annotate_file(&a, AnnotateOptions::default()));
         assert_eq!(rerun["outcome"]["status"], "complete", "{rerun}");
         assert_eq!(project_references(dir.path()), ["R2", "R1"]);
+    }
+
+    #[test]
+    fn one_project_shares_one_journal_root_unless_the_sheet_lives_outside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("p");
+        std::fs::create_dir_all(project.join("sub")).unwrap();
+        std::fs::create_dir_all(dir.path().join("shared")).unwrap();
+        let file = project.join("p.kicad_pro");
+        std::fs::write(&file, "{}").unwrap();
+        let root = canonical_file(&project);
+        let nested = root.join("sub").join("a.kicad_sch");
+        let outside = canonical_file(&dir.path().join("shared")).join("x.kicad_sch");
+
+        assert_eq!(journal_root(&nested, Some(&file)), Some(root.clone()));
+        assert_eq!(
+            journal_root(&outside, Some(&file)),
+            outside.parent().map(Path::to_path_buf)
+        );
+        assert_eq!(journal_root(&nested, None), Some(root.join("sub")));
+    }
+
+    /// Data rows of a kicad-cli BOM; the header is translated by KiCad.
+    fn bom_rows(csv: &str) -> BTreeSet<String> {
+        csv.lines().skip(1).map(str::to_owned).collect()
+    }
+
+    #[test]
+    #[ignore = "needs a real kicad-cli; set KICAD_CLI"]
+    fn kicad_lists_both_parts_after_concurrent_annotation_and_rerun() {
+        let dir = concurrent_project();
+        let a = dir.path().join("a.kicad_sch");
+        let b = dir.path().join("b.kicad_sch");
+        let first = annotate_file_with_persistence(&a, AnnotateOptions::default(), |commit| {
+            annotate_file(&b, AnnotateOptions::default());
+            commit_annotation(commit)
+        });
+        assert_eq!(response_json(&first)["outcome"]["status"], "failed");
+        annotate_file(&a, AnnotateOptions::default());
+
+        let bom = dir.path().join("bom.csv");
+        let config = dir.path().join("kicad-config");
+        let status = std::process::Command::new(
+            std::env::var("KICAD_CLI").unwrap_or_else(|_| "kicad-cli".to_string()),
+        )
+        .args(["sch", "export", "bom", "--output"])
+        .arg(&bom)
+        .arg(dir.path().join("ordering.kicad_sch"))
+        .env("KICAD_CONFIG_HOME", &config)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap();
+        assert!(status.success(), "kicad-cli exited {status}");
+        assert_eq!(
+            bom_rows(&std::fs::read_to_string(&bom).unwrap()),
+            bom_rows(include_str!(
+                "../../tests/fixtures/concurrent_annotate/distinct.bom.csv"
+            )),
+        );
     }
 }
 

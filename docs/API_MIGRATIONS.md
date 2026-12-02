@@ -3,6 +3,22 @@
 Konnect's tool schemas are public API. This file records intentional argument
 removals and the supported replacement workflow.
 
+## Unreleased: concurrent annotation conflicts (#165)
+
+`annotate_schematic` now writes only while every sheet and the `.kicad_pro`
+it read to plan its numbers still hold the same text. Two sessions that
+annotate different sheets of one project at the same time no longer both save
+the same reference. When another write changed one of those files after the
+call planned, the call returns `isError: true` with `error_kind: "conflict"`,
+the changed file in `paths`, `outcome.status: "failed"`, and
+`outcome.retry = {safe: true, scope: "whole_request", ...}`. That annotation
+was not written; run `annotate_schematic` again with the same arguments.
+
+Successful responses are unchanged. Other persistence failures still return
+`mutation_outcome_uncertain` with `inspect_before_retry`. Annotation now also
+completes or refuses on an interrupted Konnect transaction journal in the
+project directory before it writes.
+
 ## Unreleased: one outcome for schematic batch tools (#133)
 
 These tools now return the shared `outcome` block that `batch_place_components`

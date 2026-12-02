@@ -87,9 +87,10 @@ target rename stays unserialized between them.
   the current sheets. The message says this annotation was not written. It does
   not say nothing changed, because the transaction first completes any
   interrupted earlier transaction in the project.
-- Only a `Conflict` whose path is not the target maps to this result. A
-  `Conflict` naming the target can come from the single-file writer after it
-  replaced the file, so it stays uncertain.
+- Only a `Conflict` whose path is a dependency maps to this result. The
+  transaction never raises one naming the target. Any other `Conflict` stays
+  uncertain, in case an injected or future writer raises it after replacing
+  the file.
 - Any other persistence error, including the editor lock, keeps the existing
   `mutation_outcome_uncertain` result with `inspect_before_retry`, because it
   can happen after the journal or the target was written.
@@ -102,7 +103,9 @@ journal remains. Annotation maps only that error to the not-written conflict.
 Known pessimistic cases stay uncertain: a target changed between read and
 commit (two sessions on the same sheet) raises `TransactionConflict` before
 the journal is written, and an unrelated stuck journal in the project blocks
-the commit until it is resolved. Both were uncertain or unaffected before; the
+the commit until it is resolved. A dependency deleted or renamed between plan
+and commit fails canonicalization with an I/O error before any lock or journal,
+and also stays uncertain. Both were uncertain or unaffected before; the
 stuck journal is new for annotation and its message names the journal.
 
 `.kicad_pro` is a dependency, and KiCad rewrites it while the project is open.
@@ -123,7 +126,8 @@ Out of scope: project-wide annotation (#463), duplicates that already exist
 across sheets before the call, and sheets the survey cannot read. Annotation
 already writes with a `partial` outcome and `other_sheets_unreadable` when a
 sheet cannot be read, so their numbers are not reserved. That predates this
-issue and changes the tool contract, so it gets its own issue.
+issue and changes the tool contract, so it is tracked in
+[#189](https://github.com/takurot/Konnect-xai/issues/189).
 
 ## Acceptance and tests
 
@@ -145,6 +149,8 @@ issue and changes the tool contract, so it gets its own issue.
    call is sent, annotate the two sheets at the same moment, repeated over
    many rounds. Every round, after any rerun the responses ask for, ends with
    distinct references in both files, and `kicad-cli sch export bom` on the
-   root lists two rows. The pre-fix binary is driven the same way to show the
-   duplicate and the one-row BOM.
+   root lists two rows. The pre-fix binary is driven the same way as
+   supporting evidence; the race is nondeterministic, so the report records
+   how many rounds showed the duplicate. Test 1 is the deterministic
+   before/after proof.
 5. The uncertain path keeps its test.
