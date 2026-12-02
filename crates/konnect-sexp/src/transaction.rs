@@ -306,8 +306,9 @@ pub fn commit_file_transaction_with_dependencies(
 /// The journal steps of a transaction, replaceable so a test can fail one at
 /// a chosen point after the journal exists.
 struct JournalSteps<'a> {
-    // Tests replace `persist` and `remove` with non-capturing closures, so plain
-    // function pointers suffice; only `before_apply` captures test state.
+    // `before_apply` only observes each target before it is applied; `persist`
+    // and `remove` replace their whole step. Tests replace the steps with
+    // non-capturing closures, so plain function pointers suffice there.
     before_apply: &'a mut dyn FnMut(&Path),
     persist: fn(&Path, &Journal) -> Result<(), SexpError>,
     remove: fn(&Path) -> Result<(), SexpError>,
@@ -1753,6 +1754,23 @@ mod post_journal_failure_tests {
         assert_eq!(active_journal_paths(&root).unwrap().len(), 1);
         recover_file_transactions(&root).unwrap();
         assert_eq!(std::fs::read_to_string(&second).unwrap(), "b after");
+    }
+
+    #[test]
+    fn a_journal_that_was_never_created_stays_a_plain_error() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let (first, _second, transitions) = two_targets(&root);
+        let mut ignore = |_: &Path| {};
+        let mut steps = JournalSteps::real(&mut ignore);
+        steps.persist = |_, _| Err(std::io::Error::other("injected create failure").into());
+
+        let error =
+            commit_file_transaction_with(&root, transitions, Vec::new(), &mut steps).unwrap_err();
+
+        assert!(matches!(error, SexpError::Io(_)), "{error:?}");
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "a before");
+        assert!(active_journal_paths(&root).unwrap().is_empty());
     }
 
     #[test]
