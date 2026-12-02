@@ -24,7 +24,10 @@ own temporary directory, passed as `TMPDIR`, `TMP` and `TEMP` and removed
 after the process is reaped. If no async runtime is left to reap a cancelled
 process, the directory is kept and a warning is logged. The schematic viewer's
 own SVG renders and the kicad-cli version probe still inherit the server's
-temp directory. Concurrent runs that shared one temp dir overwrote each other's native
+temp directory. Because the runner creates that directory inside the server's
+own temp directory before starting kicad-cli, every runner-backed tool (exports,
+ERC, DRC) now fails with "failed to create a private temp dir for kicad-cli"
+when the server's temp directory is missing, read-only or full. Concurrent runs that shared one temp dir overwrote each other's native
 ODB++ tree and produced truncated or empty archives with exit code 0. A
 kicad-cli launched inside a sandbox with a private `/tmp` (Flatpak, or the
 Snap wrapper) may not see that directory; this setup has not been tested.
