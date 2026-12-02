@@ -297,6 +297,12 @@ pub fn commit_file_transaction_with_dependencies(
 ) -> Result<TransactionCommit, SexpError> {
     let root = canonical_directory(journal_directory.as_ref())?;
     recover_file_transactions(&root)?;
+    #[cfg(test)]
+    AFTER_RECOVERY_SCAN.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().as_mut() {
+            hook();
+        }
+    });
     let entries = normalize_transitions(&root, transitions)?;
     let dependencies = dependencies
         .into_iter()
@@ -309,13 +315,14 @@ pub fn commit_file_transaction_with_dependencies(
         entries,
     };
     let journal_path = journal_path(&root, &id);
-    let _locks = lock_paths(
-        journal
-            .entries
-            .iter()
-            .map(|entry| root.join(&entry.path))
-            .chain(dependencies.iter().map(|(path, _)| path.clone())),
-    )?;
+    let locked: std::collections::BTreeSet<PathBuf> = journal
+        .entries
+        .iter()
+        .map(|entry| root.join(&entry.path))
+        .chain(dependencies.iter().map(|(path, _)| path.clone()))
+        .collect();
+    let _locks = lock_paths(locked.iter().cloned())?;
+    ensure_no_interrupted_journal_names(&root, &locked)?;
     ensure_entries_are_closed(&root, &journal.entries)?;
     verify_before_images(&root, &journal_path, &journal.entries)?;
     for (path, expected) in dependencies {
@@ -475,6 +482,8 @@ pub fn abandon_file_transaction(
 #[cfg(test)]
 thread_local! {
     static AFTER_JOURNAL_READ: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+    static AFTER_RECOVERY_SCAN: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -791,6 +800,31 @@ fn persist_journal(path: &Path, journal: &Journal) -> Result<(), SexpError> {
     // A journal holds complete before and after images of the project, so it
     // is created owner-only rather than at the ordinary create mode.
     write_new_atomic_unlocked_private(path, &source)
+}
+
+/// A commit that persisted its journal after this call's recovery scan and then
+/// failed leaves a journal recovery would replay later, over a result planned
+/// without it. While the locks are held no live commit can own such a journal.
+fn ensure_no_interrupted_journal_names(
+    root: &Path,
+    locked: &std::collections::BTreeSet<PathBuf>,
+) -> Result<(), SexpError> {
+    for journal_path in active_journal_paths(root)? {
+        let journal = match read_validated_journal(root, &journal_path) {
+            Ok(journal) => journal,
+            Err(SexpError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        if let Some(path) = journal
+            .entries
+            .iter()
+            .map(|entry| root.join(&entry.path))
+            .find(|path| locked.contains(path))
+        {
+            return Err(SexpError::Conflict { path });
+        }
+    }
+    Ok(())
 }
 
 /// A dependency deleted since it was read must still reach the content check,
@@ -1165,6 +1199,51 @@ mod tests {
             .expect("a finished journal is not an error");
 
         assert_eq!(outcome, None);
+    }
+
+    #[test]
+    fn a_journal_interrupted_after_the_recovery_scan_blocks_a_commit_that_reads_its_file() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let root = directory.path().canonicalize().unwrap();
+        let a = root.join("a.kicad_sch");
+        let b = root.join("b.kicad_sch");
+        std::fs::write(&a, "a before").expect("write a");
+        std::fs::write(&b, "b before").expect("write b");
+        let interrupted = Journal {
+            version: JOURNAL_VERSION,
+            id: "interrupted-sibling".to_owned(),
+            entries: vec![JournalEntry {
+                path: PathBuf::from("b.kicad_sch"),
+                expected: Some("b before".to_owned()),
+                replacement: "b after".to_owned(),
+            }],
+        };
+        let interrupted_path = journal_path(&root, &interrupted.id);
+        AFTER_RECOVERY_SCAN.with(|hook| {
+            let path = interrupted_path.clone();
+            *hook.borrow_mut() = Some(Box::new(move || {
+                persist_journal(&path, &interrupted).expect("sibling persists, then fails");
+            }));
+        });
+
+        let error = commit_file_transaction_with_dependencies(
+            &root,
+            vec![FileTransition::replace(&a, "a before", "a after")],
+            vec![(b.clone(), "b before".to_owned())],
+        )
+        .expect_err("the interrupted sibling would later change b");
+        AFTER_RECOVERY_SCAN.with(|hook| hook.borrow_mut().take());
+
+        assert!(
+            matches!(&error, SexpError::Conflict { path } if path == &b),
+            "{error:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "a before");
+        assert_eq!(
+            active_journal_paths(&root).unwrap(),
+            vec![interrupted_path],
+            "only the sibling's journal remains, for the next recovery"
+        );
     }
 
     #[test]

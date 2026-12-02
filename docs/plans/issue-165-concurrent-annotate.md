@@ -106,7 +106,7 @@ the journal is written, and an unrelated stuck journal in the project blocks
 the commit until it is resolved. Both were uncertain or unaffected before;
 the stuck journal is new for annotation and its message names the journal.
 
-Two transaction fixes keep the retryable result honest under contention (found
+Three transaction fixes keep the retryable result honest under contention (found
 in PR review):
 
 - Recovery reads a journal, then waits for its target locks. If the journal's
@@ -118,6 +118,14 @@ in PR review):
   canonicalization with an I/O error. Its parent is now canonicalized instead,
   so the content check reports it as a conflict. When the parent directory is
   gone too, the dependency is reported as a conflict directly.
+- Recovery scans for journals before the locks are taken. A sibling commit can
+  persist its journal after that scan and then fail before replacing its
+  file, leaving the file at its before image. The dependency check would pass,
+  and the next recovery would replay the sibling's write over a plan made
+  without it, which is the same duplicate. With the locks held, the commit now
+  refuses with a conflict when any active journal names a file it locked. No
+  live commit can own such a journal at that point, and the rerun's recovery
+  completes it first.
 
 `.kicad_pro` is a dependency, and KiCad rewrites it while the project is open.
 That can produce a retryable conflict while KiCad saves settings, which is the
