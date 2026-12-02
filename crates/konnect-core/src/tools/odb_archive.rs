@@ -253,6 +253,24 @@ mod tests {
         assert!(!destination.exists());
     }
 
+    #[test]
+    fn a_matrix_over_the_read_limit_is_refused() {
+        let source = tempfile::tempdir().unwrap();
+        let archive = source.path().join("native.zip");
+        let oversized = vec![b'\n'; usize::try_from(MATRIX_READ_LIMIT).unwrap() + 1];
+        zip_with(
+            &archive,
+            &[
+                ("matrix/matrix", &oversized),
+                ("steps/pcb/profile", b"S P 0\n"),
+            ],
+        );
+
+        let error = verify_odb_zip(&archive).unwrap_err();
+
+        assert!(format!("{error:#}").contains("-byte limit"), "{error:#}");
+    }
+
     #[tokio::test]
     async fn an_archive_with_matrix_and_profile_is_published() {
         let source = tempfile::tempdir().unwrap();

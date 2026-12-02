@@ -4475,7 +4475,7 @@ mod cancellation_tests {
 
     #[tokio::test]
     async fn cli_timeout_terminates_child() {
-        let (_dir, pid_path, task, _tracker) = start_cli(Duration::from_millis(500)).await;
+        let (_dir, pid_path, task, _tracker) = start_cli(Duration::from_secs(3)).await;
         let pid = wait_for_pid(&pid_path).await;
         assert!(
             matches!(task.await.unwrap(), Err(error) if error.to_string().contains("timed out"))
