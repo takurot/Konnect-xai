@@ -2055,6 +2055,16 @@ impl ComponentDeleteTargetError {
         Self::stale(path, error.to_string())
     }
 
+    fn reason(&self) -> String {
+        match self {
+            Self::Ambiguous { candidates, .. } => format!(
+                "more than one schematic item identifies the target: {}",
+                candidates.join(", ")
+            ),
+            Self::Stale { reason, .. } => reason.clone(),
+        }
+    }
+
     pub(crate) fn into_result(self) -> CallToolResult {
         match self {
             Self::Ambiguous { target, candidates } => {
@@ -2398,6 +2408,8 @@ pub(crate) fn plan_component_and_item_deletions(
     })
 }
 
+const DELETE_OPERATION: &str = "delete schematic components";
+
 /// Why a planned component deletion did not commit cleanly.
 pub(crate) enum DeletionCommitError {
     /// Refused before anything was written.
@@ -2425,24 +2437,41 @@ pub(crate) fn commit_component_deletion_checked(
     path: &std::path::Path,
     plan: ComponentDeletePlan,
 ) -> anyhow::Result<Result<ComponentDeleteOutcome, DeletionCommitError>> {
+    commit_component_deletion_with(path, plan, read_consistent)
+}
+
+fn commit_component_deletion_with(
+    path: &std::path::Path,
+    plan: ComponentDeletePlan,
+    readback: impl FnOnce(&std::path::Path) -> Result<String, SexpError>,
+) -> anyhow::Result<Result<ComponentDeleteOutcome, DeletionCommitError>> {
+    let unverified = |reason: String| {
+        let result = crate::tools::mutation_outcome_uncertain(path, DELETE_OPERATION, reason);
+        Ok(Err(DeletionCommitError::Unverified(
+            crate::outcome::uncertain_saved_file(result, path.display().to_string()),
+        )))
+    };
     if let Err(error) = commit_command(path, &plan.command) {
         if let Some(refusal) = component_delete_commit_refusal(path, &error) {
             return Ok(Err(DeletionCommitError::Refused(refusal)));
         }
+        if let SexpError::MutationOutcomeUncertain { reason, .. } = error {
+            return unverified(reason);
+        }
         return Err(error.into());
     }
-    let unverified = |result: CallToolResult| Ok(Err(DeletionCommitError::Unverified(result)));
 
-    let committed = read_consistent(path)?;
+    let committed = match readback(path) {
+        Ok(committed) => committed,
+        Err(error) => return unverified(format!("post-write readback failed: {error}")),
+    };
     let after_items = match indexed_uuid_items(path, &committed) {
         Ok(items) => items,
-        Err(error) => return unverified(error.into_result()),
+        Err(error) => return unverified(error.reason()),
     };
     let after_tree = match parse_sexp(&committed) {
         Ok(tree) => tree,
-        Err(error) => {
-            return unverified(ComponentDeleteTargetError::from_sexp(path, error).into_result());
-        }
+        Err(error) => return unverified(format!("post-write readback does not parse: {error}")),
     };
     for reference in plan.units_by_reference.keys() {
         let remaining = extract_symbol_instances(&after_tree)
@@ -2450,15 +2479,9 @@ pub(crate) fn commit_component_deletion_checked(
             .filter(|instance| instance.reference == *reference)
             .count();
         if remaining != 0 {
-            return unverified(
-                ComponentDeleteTargetError::stale(
-                    path,
-                    format!(
-                        "post-write readback still contains {remaining} unit(s) of {reference}"
-                    ),
-                )
-                .into_result(),
-            );
+            return unverified(format!(
+                "post-write readback still contains {remaining} unit(s) of {reference}"
+            ));
         }
     }
     for uuid in plan
@@ -2468,13 +2491,9 @@ pub(crate) fn commit_component_deletion_checked(
         .chain(&plan.item_uuids)
     {
         if after_items.contains_key(uuid) {
-            return unverified(
-                ComponentDeleteTargetError::stale(
-                    path,
-                    format!("post-write readback still contains deleted item UUID {uuid}"),
-                )
-                .into_result(),
-            );
+            return unverified(format!(
+                "post-write readback still contains deleted item UUID {uuid}"
+            ));
         }
     }
 
@@ -11001,5 +11020,99 @@ mod coverage_component_observation_contracts {
             Some("R1")
         );
         assert!(!saved.contains("R9"));
+    }
+}
+
+#[cfg(test)]
+mod deletion_commit_outcome_tests {
+    use super::*;
+    use crate::mcp::error::extract_error_kind;
+
+    const CONNECTIVITY: &str = include_str!("../../tests/fixtures/junction_reconcile.kicad_sch");
+
+    fn body(result: &CallToolResult) -> serde_json::Value {
+        let ToolContent::Text { text } = &result.content[0] else {
+            panic!("expected a text body")
+        };
+        serde_json::from_str(text).unwrap()
+    }
+
+    fn committed_fixture() -> (tempfile::TempDir, std::path::PathBuf, ComponentDeletePlan) {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("delete.kicad_sch");
+        std::fs::write(&path, CONNECTIVITY).unwrap();
+        let plan = match plan_component_deletion(&path, CONNECTIVITY, "R1") {
+            Ok(plan) => plan,
+            Err(error) => panic!("fixture plan: {:?}", error.into_result()),
+        };
+        (directory, path, plan)
+    }
+
+    #[test]
+    fn a_failed_readback_after_deleting_is_uncertain_with_inspect_before_retry() {
+        let (_directory, path, plan) = committed_fixture();
+
+        let outcome = commit_component_deletion_with(&path, plan, |_| {
+            Err(std::io::Error::other("injected readback failure").into())
+        })
+        .unwrap();
+
+        let Err(DeletionCommitError::Unverified(result)) = outcome else {
+            panic!("a write that cannot be read back is unverified, not refused");
+        };
+        let body = body(&result);
+        assert!(result.is_error);
+        assert_eq!(
+            extract_error_kind(&result).as_deref(),
+            Some("mutation_outcome_uncertain")
+        );
+        assert!(body["error"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("injected readback failure"));
+        assert_eq!(body["error"]["path"], path.display().to_string());
+        assert_eq!(body["outcome"]["status"], "uncertain");
+        assert_eq!(body["outcome"]["retry"]["safe"], false);
+        assert_eq!(body["outcome"]["retry"]["scope"], "inspect_target");
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert_ne!(saved, CONNECTIVITY, "the deletion was already written");
+        assert!(extract_symbol_instances(&parse_sexp(&saved).unwrap())
+            .iter()
+            .all(|instance| instance.reference != "R1"));
+    }
+
+    #[test]
+    fn a_readback_that_still_holds_the_component_is_uncertain_not_stale() {
+        let (_directory, path, plan) = committed_fixture();
+
+        let outcome =
+            commit_component_deletion_with(&path, plan, |_| Ok(CONNECTIVITY.to_owned())).unwrap();
+
+        let Err(DeletionCommitError::Unverified(result)) = outcome else {
+            panic!("a readback that disagrees with the write is unverified");
+        };
+        assert_eq!(
+            extract_error_kind(&result).as_deref(),
+            Some("mutation_outcome_uncertain")
+        );
+        assert_eq!(body(&result)["outcome"]["status"], "uncertain");
+    }
+
+    #[test]
+    fn a_stale_revision_is_still_refused_before_any_write() {
+        let (_directory, path, plan) = committed_fixture();
+        let newer = CONNECTIVITY.replace("(paper \"A4\")", "(paper \"A3\")");
+        std::fs::write(&path, &newer).unwrap();
+
+        let outcome = commit_component_deletion_with(&path, plan, |_| {
+            panic!("a refused commit never reads back")
+        })
+        .unwrap();
+
+        let Err(DeletionCommitError::Refused(result)) = outcome else {
+            panic!("older bytes are refused, not uncertain");
+        };
+        assert_eq!(extract_error_kind(&result).as_deref(), Some("stale_target"));
+        assert_eq!(std::fs::read_to_string(path).unwrap(), newer);
     }
 }

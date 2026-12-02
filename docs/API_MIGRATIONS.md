@@ -3,6 +3,32 @@
 Konnect's tool schemas are public API. This file records intentional argument
 removals and the supported replacement workflow.
 
+## Unreleased: failures after a committed write are uncertain (#182)
+
+A failure that happens after a design file was already replaced or created
+now returns error kind `mutation_outcome_uncertain` with an `outcome` whose
+`status` is `uncertain` and whose `retry.safe` is `false`. Before, these paths
+returned a plain I/O error or `stale_target`, which read as "nothing was
+written":
+
+- Every atomic write: syncing the directory after the rename (replace) or
+  after the no-clobber publish (create). This covers every tool that saves a
+  design file through Konnect's writer.
+- Multi-file transactions (`create_project`, page renumbering, reference and
+  annotation commits): any failure once the write-ahead journal exists. The
+  reason names the journal and says that the next transaction in the
+  directory, or `konnect transaction recover <project-dir>`, rolls it forward.
+- `delete_schematic_component` and the batch delete tools: a failed or
+  disagreeing readback after the deletion was written. Before, a disagreeing
+  readback was `stale_target`; the batch tools already reported it with
+  `outcome.status: uncertain`.
+- `enrich_datasheets`: a failed or disagreeing readback after the
+  enrichment was written. Before, a failed readback was an I/O error and a
+  disagreeing one was `stale_target`.
+
+Refusals before any write keep their kinds, such as `stale_target` and
+`conflict`.
+
 ## Unreleased: one outcome for schematic batch tools (#133)
 
 These tools now return the shared `outcome` block that `batch_place_components`
