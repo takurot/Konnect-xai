@@ -402,7 +402,14 @@ fn recover_journals(
     let journals = active_journal_paths(root)?;
     let mut outcomes = Vec::with_capacity(journals.len());
     for path in journals {
-        outcomes.push(recover_journal(root, &path, steps)?);
+        match recover_journal(root, &path, steps) {
+            Ok(outcome) => outcomes.push(outcome),
+            // An earlier journal already completed files during this call.
+            Err(error) if outcomes.iter().any(|done| done.completed_files > 0) => {
+                return Err(journaled_failure(&path, &path, error))
+            }
+            Err(error) => return Err(error),
+        }
     }
     Ok(outcomes)
 }
@@ -589,11 +596,11 @@ fn finish_journaled<'a>(
     // An earlier journal this call found already applied is retired without a
     // write; failing that leaves everything as this call found it.
     let untouched = origin == Journaled::Earlier && applied == 0;
-    verify_after_images(root, journal_path, entries).map_err(|error| {
+    verify_after_images(root, journal_path, entries).map_err(|(path, error)| {
         if untouched {
             error
         } else {
-            journaled(journal_path, error)
+            journaled(&path, error)
         }
     })?;
     (steps.remove)(journal_path).map_err(|error| {
@@ -646,7 +653,7 @@ fn journaled_failure(journal_path: &Path, path: &Path, error: SexpError) -> Sexp
         SexpError::TransactionConflict { path, reason, .. } => {
             SexpError::MutationOutcomeUncertain {
                 path,
-                reason: format!("{reason} after the transaction began writing; {hint}"),
+                reason: format!("{reason} after its journal was persisted; {hint}"),
             }
         }
         other => SexpError::MutationOutcomeUncertain {
@@ -910,24 +917,22 @@ fn verify_before_images(
     Ok(())
 }
 
+/// On failure, also names the target whose after-image could not be proven.
 fn verify_after_images(
     root: &Path,
     journal: &Path,
     entries: &[JournalEntry],
-) -> Result<(), SexpError> {
+) -> Result<(), (PathBuf, SexpError)> {
     for entry in entries {
         let path = root.join(&entry.path);
-        let current =
-            current_content(&path).map_err(|error| SexpError::MutationOutcomeUncertain {
-                path: path.clone(),
-                reason: format!("reading back the replacement failed: {error}"),
-            })?;
+        let current = match current_content(&path) {
+            Ok(current) => current,
+            Err(error) => return Err((path, error)),
+        };
         if current.as_deref() != Some(entry.replacement.as_str()) {
-            return Err(transaction_conflict(
-                journal,
-                &path,
-                "replacement did not remain durable",
-            ));
+            let conflict =
+                transaction_conflict(journal, &path, "replacement did not remain durable");
+            return Err((path, conflict));
         }
     }
     Ok(())
@@ -1773,6 +1778,69 @@ mod post_journal_failure_tests {
         assert!(reason.contains("injected unlink failure"), "{reason}");
         assert_eq!(std::fs::read_to_string(&first).unwrap(), "a after");
         assert_eq!(std::fs::read_to_string(&second).unwrap(), "b after");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_target_that_cannot_be_read_back_after_writing_is_uncertain_for_that_target() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let (first, second, transitions) = two_targets(&root);
+        let hidden = first.clone();
+        let mut hide_first = |target: &Path| {
+            if target == second {
+                std::fs::remove_file(&hidden).unwrap();
+                std::os::unix::fs::symlink(root.join("elsewhere"), &hidden).unwrap();
+            }
+        };
+
+        let error = commit_file_transaction_with(
+            &root,
+            transitions,
+            Vec::new(),
+            &mut JournalSteps::real(&mut hide_first),
+        )
+        .unwrap_err();
+
+        let (path, reason) = uncertain(error);
+        assert_eq!(path, first);
+        assert!(reason.contains("symlink"), "{reason}");
+        assert_eq!(std::fs::read_to_string(&second).unwrap(), "b after");
+    }
+
+    #[test]
+    fn a_later_journal_refused_after_an_earlier_one_wrote_is_uncertain() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let (first, second, _) = two_targets(&root);
+        for (id, target, before, after) in [
+            ("a-earlier", &first, "a before", "a after"),
+            ("b-later", &second, "b before", "b after"),
+        ] {
+            let journal = Journal {
+                version: JOURNAL_VERSION,
+                id: id.to_owned(),
+                entries: normalize_transitions(
+                    &root,
+                    vec![FileTransition::replace(target, before, after)],
+                )
+                .unwrap(),
+            };
+            persist_journal(&journal_path(&root, id), &journal).unwrap();
+        }
+        let second_lock = lock_for(&second);
+        let mut lock_second = |target: &Path| {
+            if target == second {
+                std::fs::write(&second_lock, "KiCad opened b").unwrap();
+            }
+        };
+
+        let error = recover_journals(&root, &mut JournalSteps::real(&mut lock_second)).unwrap_err();
+
+        let (_, reason) = uncertain(error);
+        assert!(reason.contains("b-later"), "{reason}");
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "a after");
+        assert_eq!(std::fs::read_to_string(&second).unwrap(), "b before");
     }
 
     #[test]

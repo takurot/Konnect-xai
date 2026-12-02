@@ -29,15 +29,20 @@ return it without that block. The affected paths:
   transaction. If that recovery fails after writing, the new request is
   reported as uncertain although its own targets were not written, because
   files changed during the call. The reason says it was an earlier
-  transaction. If recovery is refused before its first write, the error stays
-  plain.
+  transaction. A recovery failure that leaves every file as the call found
+  it stays plain: one refused before its first write, or one that only
+  retires an already-applied journal. Several earlier journals count as one
+  call, so once one of them has completed a file, a later journal's failure
+  is uncertain too.
 - A transaction now checks each replacement's coordinates before it persists
   the journal. Before, an invalid replacement was refused only while being
   applied, which left a journal that could never be completed.
 - `delete_schematic_component` and the batch delete tools: a failed or
   disagreeing readback after the deletion was written. Before, a disagreeing
   readback was `stale_target`; the batch tools already reported it with
-  `outcome.status: uncertain`.
+  `outcome.status: uncertain`. An ambiguous readback used to be
+  `ambiguous_target` with a `candidates` list. It is now part of the uncertain
+  result, and the candidates appear only in the `reason` text.
 - `enrich_datasheets`: a failed or disagreeing readback after the
   enrichment was written. Before, a failed readback was an I/O error and a
   disagreeing one was `stale_target`.
