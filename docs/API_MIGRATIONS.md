@@ -6,10 +6,13 @@ removals and the supported replacement workflow.
 ## Unreleased: failures after a committed write are uncertain (#182)
 
 A failure that happens after a design file was already replaced or created
-now returns error kind `mutation_outcome_uncertain` with an `outcome` whose
-`status` is `uncertain` and whose `retry.safe` is `false`. Before, these paths
+now returns error kind `mutation_outcome_uncertain`. Before, these paths
 returned a plain I/O error or `stale_target`, which read as "nothing was
-written":
+written". When the error reaches the server unchanged, and at the tool sites
+listed below, the response also carries an `outcome` whose `status` is
+`uncertain` and whose `retry.safe` is `false`. Tools that already built the
+kind themselves, such as `annotate_schematic` and `apply_template`, still
+return it without that block. The affected paths:
 
 - Atomic writes: syncing the directory after the rename (replace) or after
   the no-clobber publish (create). A tool that passes the writer's error to

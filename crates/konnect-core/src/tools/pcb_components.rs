@@ -1214,7 +1214,7 @@ pub(crate) fn update_closed_board_footprints(
             .ok_or_else(|| ClosedBoardError::Uncertain {
                 path: board_path.to_path_buf(),
                 reason: format!(
-                    "footprint '{}' was updated but cannot be read back from the written board",
+                    "the board was written, but footprint '{}' is missing from the written content",
                     placement.reference
                 ),
             })?;

@@ -586,9 +586,23 @@ fn finish_journaled<'a>(
             Err(error) => return Err(journaled(&path, error)),
         }
     }
-    verify_after_images(root, journal_path, entries)
-        .map_err(|error| journaled(journal_path, error))?;
-    (steps.remove)(journal_path).map_err(|error| retired_late(journal_path, error))
+    // An earlier journal this call found already applied is retired without a
+    // write; failing that leaves everything as this call found it.
+    let untouched = origin == Journaled::Earlier && applied == 0;
+    verify_after_images(root, journal_path, entries).map_err(|error| {
+        if untouched {
+            error
+        } else {
+            journaled(journal_path, error)
+        }
+    })?;
+    (steps.remove)(journal_path).map_err(|error| {
+        if untouched {
+            error
+        } else {
+            retired_late(journal_path, error)
+        }
+    })
 }
 
 /// Who persisted the journal being finished.
@@ -1759,6 +1773,37 @@ mod post_journal_failure_tests {
         assert!(reason.contains("injected unlink failure"), "{reason}");
         assert_eq!(std::fs::read_to_string(&first).unwrap(), "a after");
         assert_eq!(std::fs::read_to_string(&second).unwrap(), "b after");
+    }
+
+    #[test]
+    fn retiring_an_already_applied_earlier_journal_stays_a_plain_error() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let (first, second, transitions) = two_targets(&root);
+        std::fs::write(&first, "a after").unwrap();
+        std::fs::write(&second, "b after").unwrap();
+        let unrelated = root.join("c.kicad_sch");
+        std::fs::write(&unrelated, "c before").unwrap();
+        let journal = Journal {
+            version: JOURNAL_VERSION,
+            id: "already-applied".to_owned(),
+            entries: normalize_transitions(&root, transitions).unwrap(),
+        };
+        persist_journal(&journal_path(&root, &journal.id), &journal).unwrap();
+        let mut ignore = |_: &Path| {};
+        let mut steps = JournalSteps::real(&mut ignore);
+        steps.remove = |_| Err(std::io::Error::other("injected unlink failure").into());
+
+        let error = commit_file_transaction_with(
+            &root,
+            vec![FileTransition::replace(&unrelated, "c before", "c after")],
+            Vec::new(),
+            &mut steps,
+        )
+        .unwrap_err();
+
+        assert!(matches!(error, SexpError::Io(_)), "{error:?}");
+        assert_eq!(std::fs::read_to_string(&unrelated).unwrap(), "c before");
     }
 
     #[test]

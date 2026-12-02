@@ -5915,8 +5915,8 @@ mod created_schematic_outcome_tests {
         )
     }
 
-    #[tokio::test]
-    async fn a_failed_normalization_after_creation_is_uncertain() {
+    #[test]
+    fn a_failed_normalization_after_creation_is_uncertain() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("new.kicad_sch");
         write_new_atomic(
