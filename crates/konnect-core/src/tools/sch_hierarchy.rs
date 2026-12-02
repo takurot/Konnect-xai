@@ -338,8 +338,12 @@ pub(crate) async fn handle_create_schematic(
     // Write the template then immediately load/save through cse so the file
     // is normalised to cse's writer output format.
     write_new_atomic(&path, &template)?;
-    let sch = cse::Schematic::load(&path)?;
-    sch.overwrite()?;
+    if let Err(uncertain) = normalize_created_schematic(&path, |path| {
+        cse::Schematic::load(path)?.overwrite()?;
+        Ok(())
+    }) {
+        return Ok(uncertain);
+    }
     Ok(CallToolResult::json(&json!({
         "created": path.display().to_string(),
         "size": size,
@@ -347,6 +351,21 @@ pub(crate) async fn handle_create_schematic(
         "width_mm": width_mm,
         "height_mm": height_mm
     })))
+}
+
+/// The schematic already exists on disk, so a failed normalization is an
+/// uncertain outcome: a blind retry would fail with "already exists".
+fn normalize_created_schematic(
+    path: &Path,
+    normalize: impl FnOnce(&Path) -> anyhow::Result<()>,
+) -> Result<(), CallToolResult> {
+    normalize(path).map_err(|error| {
+        crate::tools::saved_file_uncertain(
+            path,
+            "create_schematic",
+            format!("the schematic was created, but normalizing it failed: {error:#}"),
+        )
+    })
 }
 
 /// Paper sizes KiCad accepts in a `(paper …)` node, with their landscape
@@ -5882,5 +5901,72 @@ mod coverage_legacy_uuid_insertion_boundary {
         assert!(error.to_string().contains("not line-oriented"), "{error:#}");
         assert_eq!(std::fs::read_to_string(path).unwrap(), source);
         assert!(!dir.path().join("child.kicad_sch").exists());
+    }
+}
+
+#[cfg(test)]
+mod created_schematic_outcome_tests {
+    use super::*;
+
+    fn ctx() -> ToolContext {
+        ToolContext::new(
+            crate::tools::ServerConfig::default(),
+            std::sync::Arc::new(crate::router::ToolRouter::new()),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_failed_normalization_after_creation_is_uncertain() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("new.kicad_sch");
+        write_new_atomic(
+            &path,
+            &crate::tools::blank_schematic_template_with_paper("A4", false),
+        )
+        .unwrap();
+
+        let uncertain =
+            normalize_created_schematic(&path, |_| anyhow::bail!("injected normalization failure"))
+                .unwrap_err();
+
+        assert_eq!(
+            crate::mcp::error::extract_error_kind(&uncertain).as_deref(),
+            Some("mutation_outcome_uncertain")
+        );
+        let crate::mcp::protocol::ToolContent::Text { text } = &uncertain.content[0] else {
+            panic!("expected a text body")
+        };
+        let body: serde_json::Value = serde_json::from_str(text).unwrap();
+        assert_eq!(body["error"]["operation"], "create_schematic");
+        assert!(body["error"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("injected normalization failure"));
+        assert_eq!(body["outcome"]["status"], "uncertain");
+        assert_eq!(body["outcome"]["retry"]["safe"], false);
+        assert!(path.exists(), "the schematic was already created");
+    }
+
+    #[tokio::test]
+    async fn creating_over_an_existing_schematic_stays_a_plain_refusal() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("taken.kicad_sch");
+        std::fs::write(&path, "owned by someone else").unwrap();
+
+        let error = handle_create_schematic(&json!({ "path": path }), &ctx())
+            .await
+            .unwrap_err();
+
+        assert!(
+            !error.chain().any(|cause| matches!(
+                cause.downcast_ref::<konnect_sexp::SexpError>(),
+                Some(konnect_sexp::SexpError::MutationOutcomeUncertain { .. })
+            )),
+            "{error:#}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "owned by someone else"
+        );
     }
 }

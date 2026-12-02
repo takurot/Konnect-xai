@@ -26,7 +26,11 @@ written":
   transaction. If that recovery fails after writing, the new request is
   reported as uncertain although its own targets were not written, because
   files changed during the call. The reason says it was an earlier
-  transaction.
+  transaction. If recovery is refused before its first write, the error stays
+  plain.
+- A transaction now checks each replacement's coordinates before it persists
+  the journal. Before, an invalid replacement was refused only while being
+  applied, which left a journal that could never be completed.
 - `delete_schematic_component` and the batch delete tools: a failed or
   disagreeing readback after the deletion was written. Before, a disagreeing
   readback was `stale_target`; the batch tools already reported it with
@@ -34,6 +38,9 @@ written":
 - `enrich_datasheets`: a failed or disagreeing readback after the
   enrichment was written. Before, a failed readback was an I/O error and a
   disagreeing one was `stale_target`.
+- `create_schematic`: a failed load or normalizing save after the file was
+  created. Before, this was an I/O or editor error, and a retry then failed
+  with "already exists".
 - `place_decoupling_caps` and `refine_placement_force_directed`: a failed
   readback or score of the board after the placements were written. Before,
   this was an I/O error.

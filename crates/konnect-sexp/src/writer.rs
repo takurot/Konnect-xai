@@ -162,7 +162,7 @@ enum CoordinateUnit {
     Finite,
 }
 
-fn validate_design_coordinates(path: &Path, content: &str) -> Result<(), SexpError> {
+pub(crate) fn validate_design_coordinates(path: &Path, content: &str) -> Result<(), SexpError> {
     if !matches!(
         path.extension().and_then(OsStr::to_str),
         Some("kicad_sch" | "kicad_pcb" | "kicad_mod" | "kicad_sym")

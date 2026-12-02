@@ -522,9 +522,6 @@ async fn handle_score_placement(
 
 // ─── Shared plumbing for the placers ─────────────────────────────────────────
 
-/// Score arbitrary board CONTENT by round-tripping through the scoring
-/// handler on a temp file — one scoring implementation, zero drift between
-/// "the score tool" and "the score a placer reports".
 /// Score the board this call just wrote. The placements are already on disk,
 /// so a failure here is an uncertain outcome, not a refusal.
 async fn score_written_board(
@@ -542,6 +539,9 @@ async fn score_written_board(
     })
 }
 
+/// Score arbitrary board CONTENT by round-tripping through the scoring
+/// handler on a temp file — one scoring implementation, zero drift between
+/// "the score tool" and "the score a placer reports".
 async fn score_of_content(ctx: &ToolContext, content: &str) -> anyhow::Result<serde_json::Value> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("plan.kicad_pcb");

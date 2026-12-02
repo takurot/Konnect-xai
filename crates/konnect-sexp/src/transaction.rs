@@ -8,8 +8,8 @@
 
 use crate::writer::{
     ensure_kicad_design_document_is_closed, open_document_lock, read_string_unlocked,
-    sync_parent_directory, write_atomic_unlocked, write_new_atomic_unlocked,
-    write_new_atomic_unlocked_private,
+    sync_parent_directory, validate_design_coordinates, write_atomic_unlocked,
+    write_new_atomic_unlocked, write_new_atomic_unlocked_private,
 };
 use crate::SexpError;
 use fs4::FileExt;
@@ -299,18 +299,36 @@ pub fn commit_file_transaction_with_dependencies(
         journal_directory.as_ref(),
         transitions,
         dependencies,
-        |_| {},
+        &mut JournalSteps::real(&mut |_| {}),
     )
+}
+
+/// The journal steps of a transaction, replaceable so a test can fail one at
+/// a chosen point after the journal exists.
+struct JournalSteps<'a> {
+    before_apply: &'a mut dyn FnMut(&Path),
+    persist: fn(&Path, &Journal) -> Result<(), SexpError>,
+    remove: fn(&Path) -> Result<(), SexpError>,
+}
+
+impl<'a> JournalSteps<'a> {
+    fn real(before_apply: &'a mut dyn FnMut(&Path)) -> Self {
+        Self {
+            before_apply,
+            persist: persist_journal,
+            remove: remove_journal,
+        }
+    }
 }
 
 fn commit_file_transaction_with(
     journal_directory: &Path,
     transitions: Vec<FileTransition>,
     dependencies: Vec<(PathBuf, String)>,
-    mut before_apply: impl FnMut(&Path),
+    steps: &mut JournalSteps,
 ) -> Result<TransactionCommit, SexpError> {
     let root = canonical_directory(journal_directory)?;
-    recover_journals(&root, &mut before_apply).map_err(earlier_transaction)?;
+    recover_journals(&root, steps).map_err(earlier_transaction)?;
     let entries = normalize_transitions(&root, transitions)?;
     let dependencies = dependencies
         .into_iter()
@@ -337,7 +355,12 @@ fn commit_file_transaction_with(
             return Err(SexpError::Conflict { path });
         }
     }
-    persist_journal(&journal_path, &journal)
+    // Refuse a replacement the writer would refuse before the journal exists;
+    // a journal that can never be applied would block every later transaction.
+    for entry in &journal.entries {
+        validate_design_coordinates(&root.join(&entry.path), &entry.replacement)?;
+    }
+    (steps.persist)(&journal_path, &journal)
         .map_err(|error| unsynced_journal(&root, &journal_path, &journal.entries, error))?;
 
     finish_journaled(
@@ -345,7 +368,8 @@ fn commit_file_transaction_with(
         &journal_path,
         &journal.entries,
         &journal.entries,
-        &mut before_apply,
+        steps,
+        Journaled::ByThisCall,
     )?;
 
     Ok(TransactionCommit {
@@ -368,17 +392,17 @@ pub fn recover_file_transactions(
     journal_directory: impl AsRef<Path>,
 ) -> Result<Vec<RecoveryOutcome>, SexpError> {
     let root = canonical_directory(journal_directory.as_ref())?;
-    recover_journals(&root, &mut |_| {})
+    recover_journals(&root, &mut JournalSteps::real(&mut |_| {}))
 }
 
 fn recover_journals(
     root: &Path,
-    before_apply: &mut impl FnMut(&Path),
+    steps: &mut JournalSteps,
 ) -> Result<Vec<RecoveryOutcome>, SexpError> {
     let journals = active_journal_paths(root)?;
     let mut outcomes = Vec::with_capacity(journals.len());
     for path in journals {
-        outcomes.push(recover_journal(root, &path, &mut *before_apply)?);
+        outcomes.push(recover_journal(root, &path, steps)?);
     }
     Ok(outcomes)
 }
@@ -425,7 +449,7 @@ pub fn recover_file_transaction(
             root.display()
         )));
     }
-    recover_journal(&root, &path, |_| {})
+    recover_journal(&root, &path, &mut JournalSteps::real(&mut |_| {}))
 }
 
 /// Make one unrecoverable journal inactive without modifying any target file.
@@ -495,7 +519,7 @@ pub fn abandon_file_transaction(
 fn recover_journal(
     root: &Path,
     journal_path: &Path,
-    mut before_apply: impl FnMut(&Path),
+    steps: &mut JournalSteps,
 ) -> Result<RecoveryOutcome, SexpError> {
     let journal = read_validated_journal(root, journal_path)?;
     let _locks = lock_entries(root, &journal.entries)?;
@@ -521,7 +545,8 @@ fn recover_journal(
         journal_path,
         &journal.entries,
         pending,
-        &mut before_apply,
+        steps,
+        Journaled::Earlier,
     )?;
     Ok(RecoveryOutcome {
         id: journal.id,
@@ -539,17 +564,40 @@ fn finish_journaled<'a>(
     journal_path: &Path,
     entries: &[JournalEntry],
     pending: impl IntoIterator<Item = &'a JournalEntry>,
-    before_apply: &mut impl FnMut(&Path),
+    steps: &mut JournalSteps,
+    origin: Journaled,
 ) -> Result<(), SexpError> {
     let journaled = |path: &Path, error| journaled_failure(journal_path, path, error);
+    let mut applied = 0;
     for entry in pending {
         let path = root.join(&entry.path);
-        before_apply(&path);
-        apply_entry(root, entry).map_err(|error| journaled(&path, error))?;
+        (steps.before_apply)(&path);
+        match apply_entry(root, entry) {
+            Ok(()) => applied += 1,
+            // Recovery that refuses before its first write leaves the earlier
+            // journal exactly as this call found it.
+            Err(error)
+                if origin == Journaled::Earlier
+                    && applied == 0
+                    && !matches!(error, SexpError::MutationOutcomeUncertain { .. }) =>
+            {
+                return Err(error)
+            }
+            Err(error) => return Err(journaled(&path, error)),
+        }
     }
     verify_after_images(root, journal_path, entries)
         .map_err(|error| journaled(journal_path, error))?;
-    remove_journal(journal_path).map_err(|error| retired_late(journal_path, error))
+    (steps.remove)(journal_path).map_err(|error| retired_late(journal_path, error))
+}
+
+/// Who persisted the journal being finished.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Journaled {
+    /// This call wrote it, so its targets change even if nothing applies now.
+    ByThisCall,
+    /// An earlier, interrupted transaction left it for recovery.
+    Earlier,
 }
 
 /// Every target already holds its verified replacement; only the cleanup
@@ -855,7 +903,12 @@ fn verify_after_images(
 ) -> Result<(), SexpError> {
     for entry in entries {
         let path = root.join(&entry.path);
-        if current_content(&path)?.as_deref() != Some(entry.replacement.as_str()) {
+        let current =
+            current_content(&path).map_err(|error| SexpError::MutationOutcomeUncertain {
+                path: path.clone(),
+                reason: format!("reading back the replacement failed: {error}"),
+            })?;
+        if current.as_deref() != Some(entry.replacement.as_str()) {
             return Err(transaction_conflict(
                 journal,
                 &path,
@@ -1626,11 +1679,11 @@ mod post_journal_failure_tests {
                 FileTransition::replace(&second, "child before", "child after"),
             ],
             Vec::new(),
-            |target| {
+            &mut JournalSteps::real(&mut |target| {
                 if target == second {
                     std::fs::write(&second_lock, "KiCad opened the child").unwrap();
                 }
-            },
+            }),
         )
         .unwrap_err();
 
@@ -1646,6 +1699,128 @@ mod post_journal_failure_tests {
         let outcomes = recover_file_transactions(&root).unwrap();
         assert_eq!(outcomes[0].completed_files, 1);
         assert_eq!(std::fs::read_to_string(&second).unwrap(), "child after");
+        assert!(active_journal_paths(&root).unwrap().is_empty());
+    }
+
+    fn two_targets(root: &Path) -> (PathBuf, PathBuf, Vec<FileTransition>) {
+        let first = root.join("a.kicad_sch");
+        let second = root.join("b.kicad_sch");
+        std::fs::write(&first, "a before").unwrap();
+        std::fs::write(&second, "b before").unwrap();
+        let transitions = vec![
+            FileTransition::replace(&first, "a before", "a after"),
+            FileTransition::replace(&second, "b before", "b after"),
+        ];
+        (first, second, transitions)
+    }
+
+    #[test]
+    fn an_unsynced_journal_is_uncertain_before_any_target_is_written() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let (first, second, transitions) = two_targets(&root);
+        let mut ignore = |_: &Path| {};
+        let mut steps = JournalSteps::real(&mut ignore);
+        steps.persist = |path, journal| {
+            persist_journal(path, journal)?;
+            Err(SexpError::MutationOutcomeUncertain {
+                path: path.to_path_buf(),
+                reason: "injected journal sync failure".to_owned(),
+            })
+        };
+
+        let error =
+            commit_file_transaction_with(&root, transitions, Vec::new(), &mut steps).unwrap_err();
+
+        let (_, reason) = uncertain(error);
+        assert!(reason.contains("no target was written yet"), "{reason}");
+        assert!(reason.contains("a.kicad_sch"), "{reason}");
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "a before");
+        assert_eq!(std::fs::read_to_string(&second).unwrap(), "b before");
+        assert_eq!(active_journal_paths(&root).unwrap().len(), 1);
+        recover_file_transactions(&root).unwrap();
+        assert_eq!(std::fs::read_to_string(&second).unwrap(), "b after");
+    }
+
+    #[test]
+    fn a_failed_journal_removal_after_verification_says_the_targets_are_written() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let (first, second, transitions) = two_targets(&root);
+        let mut ignore = |_: &Path| {};
+        let mut steps = JournalSteps::real(&mut ignore);
+        steps.remove = |_| Err(std::io::Error::other("injected unlink failure").into());
+
+        let error =
+            commit_file_transaction_with(&root, transitions, Vec::new(), &mut steps).unwrap_err();
+
+        let (_, reason) = uncertain(error);
+        assert!(reason.contains("written and verified"), "{reason}");
+        assert!(reason.contains("injected unlink failure"), "{reason}");
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "a after");
+        assert_eq!(std::fs::read_to_string(&second).unwrap(), "b after");
+    }
+
+    #[test]
+    fn a_recovery_refused_before_its_first_write_stays_a_plain_error() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let (first, _second, transitions) = two_targets(&root);
+        let unrelated = root.join("c.kicad_sch");
+        std::fs::write(&unrelated, "c before").unwrap();
+        let journal = Journal {
+            version: JOURNAL_VERSION,
+            id: "earlier".to_owned(),
+            entries: normalize_transitions(&root, transitions).unwrap(),
+        };
+        persist_journal(&journal_path(&root, &journal.id), &journal).unwrap();
+        let first_lock = lock_for(&first);
+
+        let error = commit_file_transaction_with(
+            &root,
+            vec![FileTransition::replace(&unrelated, "c before", "c after")],
+            Vec::new(),
+            &mut JournalSteps::real(&mut |target| {
+                if target == first {
+                    std::fs::write(&first_lock, "KiCad opened a").unwrap();
+                }
+            }),
+        )
+        .unwrap_err();
+
+        assert!(
+            matches!(error, SexpError::KiCadEditorLocked { .. }),
+            "{error:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "a before");
+        assert_eq!(std::fs::read_to_string(&unrelated).unwrap(), "c before");
+    }
+
+    #[test]
+    fn an_invalid_replacement_is_refused_before_the_journal_exists() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let target = root.join("a.kicad_sch");
+        std::fs::write(&target, "(kicad_sch (at 0 0))").unwrap();
+
+        let error = commit_file_transaction(
+            &root,
+            vec![FileTransition::replace(
+                &target,
+                "(kicad_sch (at 0 0))",
+                "(kicad_sch (at inf 0))",
+            )],
+        )
+        .unwrap_err();
+
+        assert!(
+            !matches!(error, SexpError::MutationOutcomeUncertain { .. }),
+            "{error:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "(kicad_sch (at 0 0))"
+        );
         assert!(active_journal_paths(&root).unwrap().is_empty());
     }
 
@@ -1673,11 +1848,15 @@ mod post_journal_failure_tests {
         persist_journal(&active, &journal).unwrap();
         let second_lock = lock_for(&second);
 
-        let error = recover_journal(&root, &active, |target| {
-            if target == second {
-                std::fs::write(&second_lock, "KiCad opened the child").unwrap();
-            }
-        })
+        let error = recover_journal(
+            &root,
+            &active,
+            &mut JournalSteps::real(&mut |target| {
+                if target == second {
+                    std::fs::write(&second_lock, "KiCad opened the child").unwrap();
+                }
+            }),
+        )
         .unwrap_err();
 
         let (path, reason) = uncertain(error);
@@ -1686,52 +1865,6 @@ mod post_journal_failure_tests {
         assert_eq!(std::fs::read_to_string(&first).unwrap(), "root after");
         assert_eq!(std::fs::read_to_string(&second).unwrap(), "child before");
         assert!(active.exists());
-    }
-
-    #[test]
-    fn an_unsynced_journal_names_the_targets_it_will_change() {
-        let root = Path::new("/project");
-        let journal = root.join(".konnect-transaction-id.json");
-        let entries = vec![JournalEntry {
-            path: PathBuf::from("root.kicad_sch"),
-            expected: Some("before".to_owned()),
-            replacement: "after".to_owned(),
-        }];
-
-        let (path, reason) = uncertain(unsynced_journal(
-            root,
-            &journal,
-            &entries,
-            SexpError::MutationOutcomeUncertain {
-                path: journal.clone(),
-                reason: "directory sync failed".to_owned(),
-            },
-        ));
-        let refused = unsynced_journal(
-            root,
-            &journal,
-            &entries,
-            std::io::Error::other("journal not created").into(),
-        );
-
-        assert_eq!(path, journal);
-        assert!(reason.contains("no target was written yet"), "{reason}");
-        assert!(reason.contains("root.kicad_sch"), "{reason}");
-        assert!(matches!(refused, SexpError::Io(_)), "{refused:?}");
-    }
-
-    #[test]
-    fn a_failed_journal_cleanup_says_every_target_was_verified() {
-        let journal = Path::new("/project/.konnect-transaction-id.json");
-
-        let (path, reason) = uncertain(retired_late(
-            journal,
-            std::io::Error::other("injected unlink failure").into(),
-        ));
-
-        assert_eq!(path, journal);
-        assert!(reason.contains("written and verified"), "{reason}");
-        assert!(reason.contains("injected unlink failure"), "{reason}");
     }
 
     #[test]
@@ -1763,11 +1896,11 @@ mod post_journal_failure_tests {
             &root,
             vec![FileTransition::replace(&unrelated, "c before", "c after")],
             Vec::new(),
-            |target| {
+            &mut JournalSteps::real(&mut |target| {
                 if target == second {
                     std::fs::write(&second_lock, "KiCad opened b").unwrap();
                 }
-            },
+            }),
         )
         .unwrap_err();
 
