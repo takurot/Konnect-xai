@@ -22,7 +22,9 @@ writes its tree straight into the output directory.
 Every kicad-cli export or check that Konnect's CLI runner starts now gets its
 own temporary directory, passed as `TMPDIR`, `TMP` and `TEMP` and removed
 after the process is reaped. If no async runtime is left to reap a cancelled
-process, the directory is kept and a warning is logged. The schematic viewer's
+process, the directory is kept and a warning is logged; while the runtime is
+shutting down it can instead be removed before the killed process is reaped,
+which on Windows may leave a partly deleted directory without a warning. The schematic viewer's
 own SVG renders and the kicad-cli version probe still inherit the server's
 temp directory. Because the runner creates that directory inside the server's
 own temp directory before starting kicad-cli, every runner-backed tool (exports,
