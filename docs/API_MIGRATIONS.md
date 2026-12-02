@@ -8,7 +8,8 @@ removals and the supported replacement workflow.
 `export_odb` with `compression: "zip"` (the default) now opens the archive
 kicad-cli wrote and requires a non-empty `matrix/matrix` and at least one
 non-empty `steps/<step>/profile` at the archive root, the layout KiCad 10
-writes. An archive without them, or one that is not a readable ZIP, returns
+writes. An archive without them, one whose `matrix/matrix` fails its CRC, or
+one that is not a readable ZIP, returns
 `isError: true` even when kicad-cli exited 0, and the archive is not
 published, so an earlier file at `output` stays as it was. Callers that
 treated a successful response as proof of an archive need no change; callers
@@ -18,9 +19,12 @@ that received empty archives before now get an error instead.
 `tgz` archive is still checked only for being a non-empty file, and `none`
 writes its tree straight into the output directory.
 
-Every kicad-cli run made by a Konnect tool now gets its own temporary
-directory, passed as `TMPDIR`, `TMP` and `TEMP` and removed after the process
-exits. Concurrent runs that shared one temp dir overwrote each other's native
+Every kicad-cli export or check that Konnect's CLI runner starts now gets its
+own temporary directory, passed as `TMPDIR`, `TMP` and `TEMP` and removed
+after the process is reaped. If no async runtime is left to reap a cancelled
+process, the directory is kept and a warning is logged. The schematic viewer's
+own SVG renders and the kicad-cli version probe still inherit the server's
+temp directory. Concurrent runs that shared one temp dir overwrote each other's native
 ODB++ tree and produced truncated or empty archives with exit code 0. A
 kicad-cli launched inside a sandbox with a private `/tmp` (Flatpak, or the
 Snap wrapper) may not see that directory; this setup has not been tested.
