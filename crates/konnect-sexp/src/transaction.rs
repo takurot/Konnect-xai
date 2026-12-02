@@ -549,7 +549,19 @@ fn finish_journaled<'a>(
     }
     verify_after_images(root, journal_path, entries)
         .map_err(|error| journaled(journal_path, error))?;
-    remove_journal(journal_path).map_err(|error| journaled(journal_path, error))
+    remove_journal(journal_path).map_err(|error| retired_late(journal_path, error))
+}
+
+/// Every target already holds its verified replacement; only the cleanup
+/// failed, and the next recovery removes the journal without writing.
+fn retired_late(journal_path: &Path, error: SexpError) -> SexpError {
+    SexpError::MutationOutcomeUncertain {
+        path: journal_path.to_path_buf(),
+        reason: format!(
+            "every target was written and verified, but removing the journal failed: {error}; {}",
+            recovery_hint(journal_path)
+        ),
+    }
 }
 
 fn recovery_hint(journal_path: &Path) -> String {
@@ -1706,6 +1718,20 @@ mod post_journal_failure_tests {
         assert!(reason.contains("no target was written yet"), "{reason}");
         assert!(reason.contains("root.kicad_sch"), "{reason}");
         assert!(matches!(refused, SexpError::Io(_)), "{refused:?}");
+    }
+
+    #[test]
+    fn a_failed_journal_cleanup_says_every_target_was_verified() {
+        let journal = Path::new("/project/.konnect-transaction-id.json");
+
+        let (path, reason) = uncertain(retired_late(
+            journal,
+            std::io::Error::other("injected unlink failure").into(),
+        ));
+
+        assert_eq!(path, journal);
+        assert!(reason.contains("written and verified"), "{reason}");
+        assert!(reason.contains("injected unlink failure"), "{reason}");
     }
 
     #[test]

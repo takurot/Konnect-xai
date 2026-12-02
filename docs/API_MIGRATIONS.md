@@ -11,13 +11,22 @@ now returns error kind `mutation_outcome_uncertain` with an `outcome` whose
 returned a plain I/O error or `stale_target`, which read as "nothing was
 written":
 
-- Every atomic write: syncing the directory after the rename (replace) or
-  after the no-clobber publish (create). This covers every tool that saves a
-  design file through Konnect's writer.
+- Atomic writes: syncing the directory after the rename (replace) or after
+  the no-clobber publish (create). A tool that passes the writer's error to
+  the server gets the new kind directly. The closed-board fallbacks of the
+  PCB move, rotate, set-placement and flip tools used to turn it into a plain
+  error; they now return the new kind too.
 - Multi-file transactions (`create_project`, page renumbering, reference and
   annotation commits): any failure once the write-ahead journal exists. The
   reason names the journal and says that the next transaction in the
   directory, or `konnect transaction recover <project-dir>`, rolls it forward.
+  When only the journal's removal failed, the reason says every target was
+  written and verified.
+- Recovery at the start of a transaction may finish an earlier interrupted
+  transaction. If that recovery fails after writing, the new request is
+  reported as uncertain although its own targets were not written, because
+  files changed during the call. The reason says it was an earlier
+  transaction.
 - `delete_schematic_component` and the batch delete tools: a failed or
   disagreeing readback after the deletion was written. Before, a disagreeing
   readback was `stale_target`; the batch tools already reported it with
@@ -25,6 +34,9 @@ written":
 - `enrich_datasheets`: a failed or disagreeing readback after the
   enrichment was written. Before, a failed readback was an I/O error and a
   disagreeing one was `stale_target`.
+- `place_decoupling_caps` and `refine_placement_force_directed`: a failed
+  readback or score of the board after the placements were written. Before,
+  this was an I/O error.
 
 Refusals before any write keep their kinds, such as `stale_target` and
 `conflict`.

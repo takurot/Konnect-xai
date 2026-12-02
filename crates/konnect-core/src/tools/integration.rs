@@ -1789,10 +1789,10 @@ fn commit_datasheet_plan_with(
         return Err(error.into());
     }
     let uncertain = |reason: String| {
-        let result = crate::tools::mutation_outcome_uncertain(path, "enrich_datasheets", reason);
-        Ok(Err(crate::outcome::uncertain_saved_file(
-            result,
-            path.display().to_string(),
+        Ok(Err(crate::tools::saved_file_uncertain(
+            path,
+            "enrich_datasheets",
+            reason,
         )))
     };
     let committed = match readback(path) {

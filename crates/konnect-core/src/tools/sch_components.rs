@@ -2437,21 +2437,26 @@ pub(crate) fn commit_component_deletion_checked(
     path: &std::path::Path,
     plan: ComponentDeletePlan,
 ) -> anyhow::Result<Result<ComponentDeleteOutcome, DeletionCommitError>> {
-    commit_component_deletion_with(path, plan, read_consistent)
+    commit_component_deletion_with(
+        path,
+        plan,
+        |path, command| commit_command(path, command).map(drop),
+        read_consistent,
+    )
 }
 
 fn commit_component_deletion_with(
     path: &std::path::Path,
     plan: ComponentDeletePlan,
+    commit: impl FnOnce(&std::path::Path, &SchematicCommand) -> Result<(), SexpError>,
     readback: impl FnOnce(&std::path::Path) -> Result<String, SexpError>,
 ) -> anyhow::Result<Result<ComponentDeleteOutcome, DeletionCommitError>> {
     let unverified = |reason: String| {
-        let result = crate::tools::mutation_outcome_uncertain(path, DELETE_OPERATION, reason);
         Ok(Err(DeletionCommitError::Unverified(
-            crate::outcome::uncertain_saved_file(result, path.display().to_string()),
+            crate::tools::saved_file_uncertain(path, DELETE_OPERATION, reason),
         )))
     };
-    if let Err(error) = commit_command(path, &plan.command) {
+    if let Err(error) = commit(path, &plan.command) {
         if let Some(refusal) = component_delete_commit_refusal(path, &error) {
             return Ok(Err(DeletionCommitError::Refused(refusal)));
         }
@@ -11037,6 +11042,10 @@ mod deletion_commit_outcome_tests {
         serde_json::from_str(text).unwrap()
     }
 
+    fn real_commit(path: &std::path::Path, command: &SchematicCommand) -> Result<(), SexpError> {
+        commit_command(path, command).map(drop)
+    }
+
     fn committed_fixture() -> (tempfile::TempDir, std::path::PathBuf, ComponentDeletePlan) {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("delete.kicad_sch");
@@ -11052,7 +11061,7 @@ mod deletion_commit_outcome_tests {
     fn a_failed_readback_after_deleting_is_uncertain_with_inspect_before_retry() {
         let (_directory, path, plan) = committed_fixture();
 
-        let outcome = commit_component_deletion_with(&path, plan, |_| {
+        let outcome = commit_component_deletion_with(&path, plan, real_commit, |_| {
             Err(std::io::Error::other("injected readback failure").into())
         })
         .unwrap();
@@ -11085,8 +11094,10 @@ mod deletion_commit_outcome_tests {
     fn a_readback_that_still_holds_the_component_is_uncertain_not_stale() {
         let (_directory, path, plan) = committed_fixture();
 
-        let outcome =
-            commit_component_deletion_with(&path, plan, |_| Ok(CONNECTIVITY.to_owned())).unwrap();
+        let outcome = commit_component_deletion_with(&path, plan, real_commit, |_| {
+            Ok(CONNECTIVITY.to_owned())
+        })
+        .unwrap();
 
         let Err(DeletionCommitError::Unverified(result)) = outcome else {
             panic!("a readback that disagrees with the write is unverified");
@@ -11104,7 +11115,7 @@ mod deletion_commit_outcome_tests {
         let newer = CONNECTIVITY.replace("(paper \"A4\")", "(paper \"A3\")");
         std::fs::write(&path, &newer).unwrap();
 
-        let outcome = commit_component_deletion_with(&path, plan, |_| {
+        let outcome = commit_component_deletion_with(&path, plan, real_commit, |_| {
             panic!("a refused commit never reads back")
         })
         .unwrap();
@@ -11114,5 +11125,39 @@ mod deletion_commit_outcome_tests {
         };
         assert_eq!(extract_error_kind(&result).as_deref(), Some("stale_target"));
         assert_eq!(std::fs::read_to_string(path).unwrap(), newer);
+    }
+
+    #[test]
+    fn a_commit_that_lands_but_cannot_be_proven_keeps_the_deletion_outcome() {
+        let (_directory, path, plan) = committed_fixture();
+
+        let outcome = commit_component_deletion_with(
+            &path,
+            plan,
+            |path, command| {
+                commit_command(path, command)?;
+                Err(SexpError::MutationOutcomeUncertain {
+                    path: path.to_path_buf(),
+                    reason: "injected directory sync failure".to_owned(),
+                })
+            },
+            |_| panic!("an uncertain commit is not read back again"),
+        )
+        .unwrap();
+
+        let Err(DeletionCommitError::Unverified(result)) = outcome else {
+            panic!("an uncertain commit must stay inside the deletion outcome");
+        };
+        let body = body(&result);
+        assert_eq!(
+            extract_error_kind(&result).as_deref(),
+            Some("mutation_outcome_uncertain")
+        );
+        assert!(body["error"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("injected directory sync failure"));
+        assert_eq!(body["outcome"]["status"], "uncertain");
+        assert_ne!(std::fs::read_to_string(&path).unwrap(), CONNECTIVITY);
     }
 }
