@@ -1,0 +1,150 @@
+# Concurrent annotation across sheets of one project
+
+This change fixes [Issue #165](https://github.com/takurot/Konnect-xai/issues/165).
+
+## Problem
+
+`annotate_schematic` reads the project's other sheets, reserves the numbers
+they use, plans the target sheet's numbers, and writes the target with
+`write_atomic_if_unchanged`. That writer compares only the target file. When
+two sessions annotate two different child sheets of one project at the same
+time, each plan reserves numbers from a state of the other sheet that is
+already stale when it writes. Both writes pass their own target check, both
+calls return `complete` with `written: true`, and both sheets store `R1`.
+KiCad merges the duplicate in its BOM, so one part disappears.
+
+## Decision
+
+Commit the annotation through
+`konnect_sexp::transaction::commit_file_transaction_with_dependencies`, with
+the target sheet as the only transition and every other file the plan read as
+a dependency: each consulted sheet with the exact text the plan used, plus the
+`.kicad_pro` when the project owns the sheet. This is the commit that
+`edit_schematic_component`'s reference rename and the placement inventory in
+`sch_references.rs` already use.
+
+The transaction locks the target and all dependencies through Konnect's
+per-document lock files in sorted path order, then compares every dependency
+with its planned text before it writes the journal or the target. Two sessions
+annotating two sheets of one project therefore lock the same set of files and
+run one after the other. The second one finds the first one's sheet changed
+and stops before writing anything.
+
+What the commit passes:
+
+- The target is the canonical sheet path. Konnect's lock identity uses the
+  file name as given, so a differently spelled path would take another lock.
+- Dependencies are every entry of the survey's `sources` except the target,
+  with the text the plan read, plus the `.kicad_pro` text when a project owns
+  the sheet. The survey already reads the root and every reachable sheet, so a
+  sheet added to the root concurrently changes the root and is caught.
+- The journal root is the project directory (the `.kicad_pro`'s parent) when
+  the project owns the sheet and the sheet lies inside it, as
+  `sch_references.rs` does. The journal records only the target, and recovery
+  reapplies a pending entry without re-checking dependencies. With one journal
+  root per project, a later annotation of any sheet recovers an interrupted one
+  first and then sees its sheet changed. With per-sheet roots, the interrupted
+  write could land after another sheet took the same number. A loose schematic
+  uses its own directory. A project sheet stored outside the project directory
+  (for example `../shared/x.kicad_sch`) also uses its own directory, because
+  a transaction target must lie inside its journal root. That layout keeps the
+  weaker recovery guarantee; the live locks and dependency check still apply.
+
+Alternatives considered:
+
+- A new project-level lock held from survey to commit. It serializes the whole
+  call, including reads, and adds a second lock type that every other
+  reference writer would also have to take. The per-document locks already
+  serialize every Konnect writer that touches these files, including
+  single-file writers that do not know about annotation.
+- Re-planning inside the call when the check fails. Under contention a re-plan
+  can lose again, so the conflict result is still needed. A caller rerun is
+  explicit and cheap. This can be added later without changing the contract.
+
+Interaction with the KiCad editor lock (#27). The single-file writer and the
+transaction both refuse to replace a target whose `~<name>.kicad_sch.lck`
+exists. The transaction can raise that refusal after its journal is persisted,
+when recovery may still complete the write later, so annotation keeps reporting
+it as an uncertain outcome, as it does today. Dependencies are read, not
+written, so an editor lock on another sheet does not block the call, the same
+as before. A sheet KiCad changes while open is still caught by the content
+comparison.
+
+Konnect's own document locks live in the Konnect state directory. Two servers
+that use different `KONNECT_STATE_DIR` values do not share them. Their content
+checks still run, so only the short window between the dependency check and the
+target rename stays unserialized between them.
+
+## Result contract
+
+- Success is unchanged: distinct numbers, `outcome.status: "complete"` and
+  `written: true`, with counts from the readback.
+- A dependency that changed after planning returns `isError: true`,
+  `error_kind: "conflict"` with the changed file in `paths`,
+  `outcome.status: "failed"`, `completed: 0`, and
+  `outcome.retry = {safe: true, scope: "whole_request", instruction}` telling
+  the caller to run `annotate_schematic` again so the numbers are planned from
+  the current sheets. The message says this annotation was not written. It does
+  not say nothing changed, because the transaction first completes any
+  interrupted earlier transaction in the project.
+- Only a `Conflict` whose path is not the target maps to this result. A
+  `Conflict` naming the target can come from the single-file writer after it
+  replaced the file, so it stays uncertain.
+- Any other persistence error, including the editor lock, keeps the existing
+  `mutation_outcome_uncertain` result with `inspect_before_retry`, because it
+  can happen after the journal or the target was written.
+
+The transaction raises `SexpError::Conflict` only from its dependency check,
+which runs before the journal is persisted. Its test
+`a_changed_project_input_blocks_every_write` pins that: no file changes and no
+journal remains. Annotation maps only that error to the not-written conflict.
+
+Known pessimistic cases stay uncertain: a target changed between read and
+commit (two sessions on the same sheet) raises `TransactionConflict` before
+the journal is written, and an unrelated stuck journal in the project blocks
+the commit until it is resolved. Both were uncertain or unaffected before; the
+stuck journal is new for annotation and its message names the journal.
+
+`.kicad_pro` is a dependency, and KiCad rewrites it while the project is open.
+That can produce a retryable conflict while KiCad saves settings, which is the
+honest answer when the plan's project input changed.
+
+Dry runs and calls with nothing to assign do not write and are unchanged.
+
+## Scope
+
+- `crates/konnect-core/src/tools/sch_annotate.rs`: annotation commit and
+  result mapping.
+- No change to `crates/konnect-sexp/src/writer.rs` (#182 edits it in
+  parallel) or to `transaction.rs`.
+- `docs/API_MIGRATIONS.md`: the new conflict result.
+
+Out of scope: project-wide annotation (#463), duplicates that already exist
+across sheets before the call, and sheets the survey cannot read. Annotation
+already writes with a `partial` outcome and `other_sheets_unreadable` when a
+sheet cannot be read, so their numbers are not reserved. That predates this
+issue and changes the tool contract, so it gets its own issue.
+
+## Acceptance and tests
+
+1. Deterministic regression in `sch_annotate.rs`. A project with a root and two
+   child sheets, each holding one `Device:R` saved as `R?`. Sheet A's
+   annotation is interleaved through a hook that runs after planning and
+   before the real commit, while A holds no lock: a second annotation of sheet
+   B runs to completion, then A commits through the production commit. Before the fix both sheets store `R1`.
+   After it, A returns the retryable conflict with sheet B in `paths`, A's file
+   is byte-identical, and rerunning A stores `R2`. No reference is duplicated
+   across the project.
+2. An ignored real-kicad-cli test (`KICAD_CLI`, like the other live tests)
+   exports the BOM of the root after the interleaving and the rerun, and
+   expects the two rows of `distinct.bom.csv`.
+3. Fixtures built through Konnect's tools and re-saved by `kicad-cli sch
+   upgrade`, with a README recording how.
+4. Real-server drive, 30 rounds: two independent `konnect` stdio servers
+   sharing one explicit `KONNECT_STATE_DIR`, both initialized before either
+   call is sent, annotate the two sheets at the same moment, repeated over
+   many rounds. Every round, after any rerun the responses ask for, ends with
+   distinct references in both files, and `kicad-cli sch export bom` on the
+   root lists two rows. The pre-fix binary is driven the same way to show the
+   duplicate and the one-row BOM.
+5. The uncertain path keeps its test.

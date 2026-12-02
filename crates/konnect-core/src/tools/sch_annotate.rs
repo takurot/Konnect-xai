@@ -2895,6 +2895,78 @@ mod tests {
             "no number the root owns is handed out: {assigned:?}"
         );
     }
+
+    fn concurrent_project() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, content) in [
+            (
+                "ordering.kicad_pro",
+                include_str!("../../tests/fixtures/concurrent_annotate/ordering.kicad_pro"),
+            ),
+            (
+                "ordering.kicad_sch",
+                include_str!("../../tests/fixtures/concurrent_annotate/ordering.kicad_sch"),
+            ),
+            (
+                "a.kicad_sch",
+                include_str!("../../tests/fixtures/concurrent_annotate/a.kicad_sch"),
+            ),
+            (
+                "b.kicad_sch",
+                include_str!("../../tests/fixtures/concurrent_annotate/b.kicad_sch"),
+            ),
+        ] {
+            std::fs::write(dir.path().join(name), content).unwrap();
+        }
+        dir
+    }
+
+    fn project_references(dir: &Path) -> Vec<String> {
+        ["a.kicad_sch", "b.kicad_sch"]
+            .iter()
+            .flat_map(|sheet| {
+                symbols_of(&std::fs::read_to_string(dir.join(sheet)).unwrap())
+                    .into_iter()
+                    .flat_map(|symbol| symbol.paths.into_iter().map(|row| row.reference))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_sheet_annotated_by_another_session_mid_call_never_shares_a_number() {
+        let dir = concurrent_project();
+        let a = dir.path().join("a.kicad_sch");
+        let b = dir.path().join("b.kicad_sch");
+        let a_before = std::fs::read_to_string(&a).unwrap();
+
+        let result = annotate_file_with_persistence(
+            &a,
+            AnnotateOptions::default(),
+            |target, expected, prospective| {
+                let other = response_json(&annotate_file(&b, AnnotateOptions::default()));
+                assert_eq!(other["outcome"]["status"], "complete", "{other}");
+                write_schematic_if_unchanged(target, expected, prospective)
+            },
+        );
+
+        let references = project_references(dir.path());
+        let distinct: BTreeSet<_> = references.iter().collect();
+        assert_eq!(
+            distinct.len(),
+            references.len(),
+            "duplicate reference saved: {references:?}"
+        );
+        let body = response_json(&result);
+        assert_eq!(body["outcome"]["status"], "failed", "{body}");
+        assert_eq!(body["outcome"]["retry"]["safe"], true, "{body}");
+        assert_eq!(extract_error_kind(&result).as_deref(), Some("conflict"));
+        assert!(text_of(&result).contains("annotate_schematic"), "{body}");
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), a_before);
+
+        let rerun = response_json(&annotate_file(&a, AnnotateOptions::default()));
+        assert_eq!(rerun["outcome"]["status"], "complete", "{rerun}");
+        assert_eq!(project_references(dir.path()), ["R2", "R1"]);
+    }
 }
 
 #[cfg(test)]
