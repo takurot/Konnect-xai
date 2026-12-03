@@ -150,7 +150,16 @@ through Freerouting's native headless MCP server, and
 `plan_specctra_ses_import` / `apply_specctra_ses` validate and apply the result
 through one KiCad undo transaction. Board data stays local, output files are
 created without replacement, and the Freerouting child process is bounded and
-owned by Konnect.
+owned by Konnect. Freerouting can write tracks narrower than the DSN width
+rule (0.15 mm against 0.20 mm with Freerouting 2.3.0). Before any live change,
+both SES tools compare every SES track and arc with the board minimum track
+width saved in the project (`board.design_settings.rules.min_track_width`).
+The dry run reports each narrower primitive with its net, layer and width.
+The import refuses the session. The candidate's KiCad DRC remains the final
+check and reports its findings by rule. kicad-cli reads the rules from the
+candidate's own project file. Without one it applies KiCad's defaults
+(0.2 mm minimum track width on KiCad 10.0.8), which can differ from the
+source project.
 
 On KiCad 10, `export_specctra_dsn` can optionally use the legacy Python
 ActionPlugin as a deliberately narrow native-export bridge. The plugin calls
