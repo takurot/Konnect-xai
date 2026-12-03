@@ -397,6 +397,7 @@ async fn run_cli(cli: &str, args: &[&str], timeout_dur: Duration) -> Result<Stri
 struct OwnedCliChild {
     child: Option<tokio::process::Child>,
     work: Option<super::blocking_work::BlockingWorkGuard>,
+    temp: Option<tempfile::TempDir>,
 }
 
 impl OwnedCliChild {
@@ -410,9 +411,38 @@ impl OwnedCliChild {
         Ok(())
     }
 
+    /// Call only after the child was waited: the temp dir goes with it.
     fn disarm(&mut self) {
         self.child.take();
+        release_cli_temp_dir(self.temp.take());
         self.work.take();
+    }
+}
+
+/// kicad-cli builds native trees such as `<TMPDIR>/kicad/odb` under its temp
+/// dir, so concurrent runs that share one corrupt each other's output while
+/// still exiting 0 (#153). Each run gets its own, removed after it is reaped.
+fn private_cli_temp_dir() -> Result<tempfile::TempDir> {
+    tempfile::Builder::new()
+        .prefix("konnect-cli-")
+        .tempdir()
+        .context("failed to create a private temp dir for kicad-cli")
+}
+
+/// `TMPDIR` is what KiCad reads on macOS and Linux; Windows `GetTempPath`
+/// reads `TMP`, then `TEMP`.
+fn isolate_cli_temp_dir(cmd: &mut Command, temp: &Path) {
+    for variable in ["TMPDIR", "TMP", "TEMP"] {
+        cmd.env(variable, temp);
+    }
+}
+
+fn release_cli_temp_dir(temp: Option<tempfile::TempDir>) {
+    if let Some(temp) = temp {
+        let path = temp.path().to_path_buf();
+        if let Err(error) = temp.close() {
+            warn!(%error, path = %path.display(), "failed to remove kicad-cli temp dir");
+        }
     }
 }
 
@@ -422,6 +452,7 @@ impl Drop for OwnedCliChild {
             return;
         };
         let work = self.work.take();
+        let temp = self.temp.take();
         let _ = child.start_kill();
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             // The guard was captured before spawning the child. The request
@@ -431,9 +462,14 @@ impl Drop for OwnedCliChild {
                 if let Err(error) = child.wait().await {
                     warn!(%error, "failed to reap cancelled kicad-cli child");
                 }
+                release_cli_temp_dir(temp);
             });
+        } else if let Some(temp) = temp {
+            // Without a live runtime, Child's kill_on_drop remains the fallback.
+            // The child may still hold files there, so leave the dir behind.
+            let kept = temp.keep();
+            warn!(path = %kept.display(), "left kicad-cli temp dir of an unreaped child");
         }
-        // Without a live runtime, Child's kill_on_drop remains the fallback.
     }
 }
 
@@ -442,12 +478,14 @@ async fn run_cli_captured(cli: &str, args: &[&str], timeout_dur: Duration) -> Re
     info!("[BETA] kicad-cli {} {}", cli, args.join(" "));
 
     let exe = resolve_cli_executable(cli);
+    let temp = private_cli_temp_dir()?;
     let mut cmd = Command::new(&exe);
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    isolate_cli_temp_dir(&mut cmd, temp.path());
 
     let work = super::blocking_work::track_current_work();
     #[cfg(test)]
@@ -461,6 +499,7 @@ async fn run_cli_captured(cli: &str, args: &[&str], timeout_dur: Duration) -> Re
     let mut owned = OwnedCliChild {
         child: Some(child),
         work,
+        temp: Some(temp),
     };
     let child = owned.child.as_mut().expect("new child is owned");
     let mut stdout = child
@@ -2348,6 +2387,23 @@ pub async fn export_odb(
     ];
     run_cli(cli, &args, LONG_TIMEOUT).await?;
     if let Some((staging, staged)) = staged {
+        if compression == "zip" {
+            let archive = staged.clone();
+            let retained = staging.clone();
+            super::blocking_work::spawn_tracked_blocking(move || {
+                // A cancelled caller must not delete the staging dir mid-read.
+                let _staging = retained;
+                super::odb_archive::verify_odb_zip(&archive)
+            })
+            .await
+            .context("ODB++ archive verification worker failed")?
+            .with_context(|| {
+                format!(
+                    "ODB++ archive was not published to {}; any earlier file there is unchanged",
+                    output.display()
+                )
+            })?;
+        }
         publish_verified_file(&staged, output, "ODB++ archive", &staging).await?;
     }
     Ok(())
@@ -4278,6 +4334,59 @@ mod cli_discovery_tests {
     }
 }
 
+#[cfg(test)]
+mod private_temp_dir_tests {
+    use super::*;
+
+    fn temp_env_cli(dir: &Path) -> PathBuf {
+        test_support::write_script(
+            dir,
+            "temp-env-cli",
+            "#!/bin/sh\nif [ -d \"$TMPDIR\" ]; then live=live; else live=missing; fi\nprintf '%s\\n%s\\n%s\\n%s\\n' \"$TMPDIR\" \"$TMP\" \"$TEMP\" \"$live\" > \"$1\"\nexit 0\n",
+            "@echo off\r\nset live=missing\r\nif exist \"%TMPDIR%\\\" set live=live\r\n(echo %TMPDIR%& echo %TMP%& echo %TEMP%& echo %live%)> \"%~1\"\r\nexit /b 0\r\n",
+        )
+    }
+
+    fn recorded(path: &Path) -> Vec<String> {
+        std::fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(|line| line.trim_end().to_string())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn concurrent_invocations_get_private_temp_dirs_that_are_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let cli = temp_env_cli(dir.path());
+        let cli = cli.to_str().unwrap();
+        let first = dir.path().join("first.txt");
+        let second = dir.path().join("second.txt");
+
+        let first_args = [first.to_str().unwrap()];
+        let second_args = [second.to_str().unwrap()];
+        let (a, b) = tokio::join!(
+            run_cli(cli, &first_args, Duration::from_secs(30)),
+            run_cli(cli, &second_args, Duration::from_secs(30)),
+        );
+        a.unwrap();
+        b.unwrap();
+
+        let server_temp = std::env::temp_dir();
+        let runs = [recorded(&first), recorded(&second)];
+        for run in &runs {
+            let [tmpdir, tmp, temp, live] = run.as_slice() else {
+                panic!("unexpected record {run:?}");
+            };
+            assert_eq!((tmp, temp), (tmpdir, tmpdir), "{run:?}");
+            assert_eq!(live, "live", "{run:?}");
+            assert_ne!(Path::new(tmpdir), server_temp.as_path(), "{run:?}");
+            assert!(!Path::new(tmpdir).exists(), "{tmpdir} was left behind");
+        }
+        assert_ne!(runs[0][0], runs[1][0]);
+    }
+}
+
 #[cfg(all(test, unix))]
 mod cancellation_tests {
     use super::*;
@@ -4335,7 +4444,7 @@ mod cancellation_tests {
         let cli = test_support::write_script(
             dir.path(),
             "slow-cli",
-            "#!/bin/sh\nprintf '%s' \"$$\" > \"$1\"\nexec sleep 60\n",
+            "#!/bin/sh\nprintf '%s' \"$TMPDIR\" > \"$1.tmpdir\"\nprintf '%s' \"$$\" > \"$1\"\nexec sleep 60\n",
             "",
         );
         let pid_path = dir.path().join("pid");
@@ -4366,7 +4475,7 @@ mod cancellation_tests {
 
     #[tokio::test]
     async fn cli_timeout_terminates_child() {
-        let (_dir, pid_path, task, _tracker) = start_cli(Duration::from_millis(500)).await;
+        let (_dir, pid_path, task, _tracker) = start_cli(Duration::from_secs(3)).await;
         let pid = wait_for_pid(&pid_path).await;
         assert!(
             matches!(task.await.unwrap(), Err(error) if error.to_string().contains("timed out"))
@@ -4393,6 +4502,29 @@ mod cancellation_tests {
             tracked_while_running,
             "an owned CLI child must retain the request's work guard"
         );
+    }
+
+    #[tokio::test]
+    async fn cancelled_and_timed_out_clis_remove_their_temp_dir_after_reaping() {
+        for cancel in [true, false] {
+            let wait = if cancel { 60_000 } else { 3_000 };
+            let (_dir, pid_path, task, tracker) = start_cli(Duration::from_millis(wait)).await;
+            let pid = wait_for_pid(&pid_path).await;
+            let temp =
+                PathBuf::from(std::fs::read_to_string(pid_path.with_extension("tmpdir")).unwrap());
+            assert!(temp.is_dir(), "{} missing while running", temp.display());
+            if cancel {
+                task.abort();
+                let _ = task.await;
+            } else {
+                assert!(task.await.unwrap().is_err());
+            }
+            timeout(Duration::from_secs(3), tracker.wait_idle())
+                .await
+                .unwrap();
+            assert_terminated(&pid).await;
+            assert!(!temp.exists(), "{} left behind", temp.display());
+        }
     }
 }
 
