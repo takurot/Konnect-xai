@@ -30,6 +30,58 @@ candidate `.kicad_pcb` or DRC report is made. On success the response adds
 violations for each rule (for example `via_dangling`). The width check runs
 before any change. The final DRC still judges everything else.
 
+## Unreleased: failures after a committed write are uncertain (#182)
+
+A failure that happens after a design file was already replaced or created
+now returns error kind `mutation_outcome_uncertain`. Before, these paths
+returned a plain I/O error or `stale_target`, which read as "nothing was
+written". When the error reaches the server unchanged, and at the tool sites
+listed below, the response also carries an `outcome` whose `status` is
+`uncertain` and whose `retry.safe` is `false`. Tools that already built the
+kind themselves, such as `annotate_schematic` and `apply_template`, still
+return it without that block. The affected paths:
+
+- Atomic writes: syncing the directory after the rename (replace) or after
+  the no-clobber publish (create). A tool that passes the writer's error to
+  the server gets the new kind directly. The closed-board fallbacks of the
+  PCB move, rotate, set-placement and flip tools used to turn it into a plain
+  error; they now return the new kind too.
+- Multi-file transactions (`create_project`, page renumbering, reference and
+  annotation commits): any failure once the write-ahead journal exists. The
+  reason names the journal and says that the next transaction in the
+  directory, or `konnect transaction recover <project-dir>`, rolls it forward.
+  When only the journal's removal failed, the reason says every target was
+  written and verified.
+- Recovery at the start of a transaction may finish an earlier interrupted
+  transaction. A recovery that fails after writing makes the new request
+  uncertain, although its own targets were not written; the reason says it
+  was an earlier transaction. A failure that leaves every file as the call
+  found it stays plain: a journal refused before its first write, or one
+  that only retires an already-applied journal. A recovery that completes is
+  verified, so a later failure, whether another journal's refusal or the
+  new request's own, stays plain too.
+- A transaction now checks each replacement's coordinates before it persists
+  the journal. Before, an invalid replacement was refused only while being
+  applied, which left a journal that could never be completed.
+- `delete_schematic_component` and the batch delete tools: a failed or
+  disagreeing readback after the deletion was written. Before, a disagreeing
+  readback was `stale_target`; the batch tools already reported it with
+  `outcome.status: uncertain`. An ambiguous readback used to be
+  `ambiguous_target` with a `candidates` list. It is now part of the uncertain
+  result, and the candidates appear only in the `reason` text.
+- `enrich_datasheets`: a failed or disagreeing readback after the
+  enrichment was written. Before, a failed readback was an I/O error and a
+  disagreeing one was `stale_target`.
+- `create_schematic`: a failed load or normalizing save after the file was
+  created. Before, this was an I/O or editor error, and a retry then failed
+  with "already exists".
+- `place_decoupling_caps` and `refine_placement_force_directed`: a failed
+  readback or score of the board after the placements were written. Before,
+  this was an I/O error.
+
+Refusals before any write keep their kinds, such as `stale_target` and
+`conflict`.
+
 ## Unreleased: ODB++ ZIP archives are read back before publishing (#153)
 
 `export_odb` with `compression: "zip"` (the default) now opens the archive

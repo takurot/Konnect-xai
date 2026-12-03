@@ -522,6 +522,23 @@ async fn handle_score_placement(
 
 // ─── Shared plumbing for the placers ─────────────────────────────────────────
 
+/// Score the board this call just wrote. The placements are already on disk,
+/// so a failure here is an uncertain outcome, not a refusal.
+async fn score_written_board(
+    ctx: &ToolContext,
+    board: &std::path::Path,
+    operation: &str,
+) -> Result<serde_json::Value, CallToolResult> {
+    let uncertain = |reason: String| super::saved_file_uncertain(board, operation, reason);
+    let written = konnect_sexp::writer::read_consistent(board)
+        .map_err(|error| uncertain(format!("post-write readback failed: {error}")))?;
+    score_of_content(ctx, &written).await.map_err(|error| {
+        uncertain(format!(
+            "placements were written, but scoring the written board failed: {error:#}"
+        ))
+    })
+}
+
 /// Score arbitrary board CONTENT by round-tripping through the scoring
 /// handler on a temp file — one scoring implementation, zero drift between
 /// "the score tool" and "the score a placer reports".
@@ -842,8 +859,10 @@ async fn handle_place_decoupling(
         Ok(applied) => applied,
         Err(error) => return Ok(error.into_result()),
     };
-    let written = konnect_sexp::writer::read_consistent(&board)?;
-    let score_written = score_of_content(ctx, &written).await?;
+    let score_written = match score_written_board(ctx, &board, "place_decoupling_caps").await {
+        Ok(score) => score,
+        Err(uncertain) => return Ok(uncertain),
+    };
     Ok(CallToolResult::json(&json!({
         "dry_run": false,
         "ic_reference": ic_reference,
@@ -1750,8 +1769,11 @@ async fn handle_force_directed(
         Ok(applied) => applied,
         Err(error) => return Ok(error.into_result()),
     };
-    let written = konnect_sexp::writer::read_consistent(&board)?;
-    let score_written = score_of_content(ctx, &written).await?;
+    let score_written =
+        match score_written_board(ctx, &board, "refine_placement_force_directed").await {
+            Ok(score) => score,
+            Err(uncertain) => return Ok(uncertain),
+        };
     Ok(CallToolResult::json(&json!({
         "dry_run": false,
         "iterations_run": iterations_run,
@@ -4918,5 +4940,57 @@ mod placement_boundary_contract_tests {
         args["apply"] = json!(true);
         assert!(handle_bga_fanout(&args, &ctx).await.unwrap().is_error);
         assert_eq!(std::fs::read_to_string(&board).unwrap(), source);
+    }
+}
+
+#[cfg(test)]
+mod written_board_score_tests {
+    use super::*;
+
+    const FIXTURE: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../konnect-sexp/tests/fixtures/placement/placement_fixture.kicad_pcb"
+    );
+
+    fn ctx() -> ToolContext {
+        ToolContext::new(
+            crate::tools::ServerConfig::default(),
+            std::sync::Arc::new(crate::router::ToolRouter::new()),
+        )
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_written_board_is_uncertain_not_a_handler_error() {
+        let directory = tempfile::tempdir().unwrap();
+        let board = directory.path().join("gone.kicad_pcb");
+
+        let uncertain = score_written_board(&ctx(), &board, "place_decoupling_caps")
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            crate::mcp::error::extract_error_kind(&uncertain).as_deref(),
+            Some("mutation_outcome_uncertain")
+        );
+        let crate::mcp::protocol::ToolContent::Text { text } = &uncertain.content[0] else {
+            panic!("expected a text body")
+        };
+        let body: serde_json::Value = serde_json::from_str(text).unwrap();
+        assert_eq!(body["error"]["operation"], "place_decoupling_caps");
+        assert_eq!(body["outcome"]["status"], "uncertain");
+        assert_eq!(body["outcome"]["retry"]["safe"], false);
+    }
+
+    #[tokio::test]
+    async fn a_readable_written_board_is_scored() {
+        let directory = tempfile::tempdir().unwrap();
+        let board = directory.path().join("placed.kicad_pcb");
+        std::fs::copy(FIXTURE, &board).unwrap();
+
+        let score = score_written_board(&ctx(), &board, "place_decoupling_caps")
+            .await
+            .unwrap();
+
+        assert!(score["score"].is_number(), "{score}");
     }
 }

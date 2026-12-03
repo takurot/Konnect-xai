@@ -1114,11 +1114,25 @@ pub(crate) enum ClosedBoardError {
     Unusable(String),
     /// Reading or writing failed, or the file changed under us.
     Io(anyhow::Error),
+    /// The board was already replaced, but what it now holds was not proven.
+    Uncertain { path: PathBuf, reason: String },
+}
+
+const CLOSED_BOARD_EDIT: &str = "closed-board footprint edit";
+
+/// A replacement that failed after its rename is not a refusal.
+fn persist_failure(error: konnect_sexp::SexpError) -> ClosedBoardError {
+    match error {
+        konnect_sexp::SexpError::MutationOutcomeUncertain { path, reason } => {
+            ClosedBoardError::Uncertain { path, reason }
+        }
+        error => ClosedBoardError::Io(error.into()),
+    }
 }
 
 impl ClosedBoardError {
     /// The result to hand back. Never `Err`: every one of these is something
-    /// the caller can act on, and all of them leave the board untouched.
+    /// the caller can act on. All but `Uncertain` leave the board untouched.
     pub(crate) fn into_result(self) -> CallToolResult {
         match self {
             Self::ReferenceNotFound(reference) => CallToolResult::error_kind(
@@ -1146,6 +1160,9 @@ impl ClosedBoardError {
                 "Refusing to edit the board: {reason}. The board file was not modified."
             )),
             Self::Io(error) => CallToolResult::error(format!("{error:#}")),
+            Self::Uncertain { path, reason } => {
+                crate::tools::saved_file_uncertain(&path, CLOSED_BOARD_EDIT, reason)
+            }
         }
     }
 }
@@ -1157,8 +1174,7 @@ fn update_closed_board_footprint(
 ) -> Result<(), ClosedBoardError> {
     let content = read_consistent(board_path).map_err(|e| ClosedBoardError::Io(e.into()))?;
     let updated = prepare_closed_board_footprint_update(&content, reference, update)?;
-    persist_board_replacement(board_path, &content, &updated)
-        .map_err(|e| ClosedBoardError::Io(e.into()))?;
+    persist_board_replacement(board_path, &content, &updated).map_err(persist_failure)?;
     Ok(())
 }
 
@@ -1180,8 +1196,7 @@ pub(crate) fn update_closed_board_footprints(
             },
         )?;
     }
-    persist_board_replacement(board_path, &content, &updated)
-        .map_err(|error| ClosedBoardError::Io(error.into()))?;
+    persist_board_replacement(board_path, &content, &updated).map_err(persist_failure)?;
     // Report what was written, not what was asked: the file path normalizes
     // the root angle to KiCad's (-180, 180] (a requested 270 is stored as
     // -90), and the response has to say the number the file now holds.
@@ -1196,11 +1211,12 @@ pub(crate) fn update_closed_board_footprints(
                 let at = node.find("at")?;
                 Some((at.get_f64(1)?, at.get_f64(2)?, at.get_f64(3).unwrap_or(0.0)))
             })
-            .ok_or_else(|| {
-                ClosedBoardError::Unusable(format!(
-                    "footprint '{}' was updated but cannot be read back from the written board",
+            .ok_or_else(|| ClosedBoardError::Uncertain {
+                path: board_path.to_path_buf(),
+                reason: format!(
+                    "the board was written, but footprint '{}' is missing from the written content",
                     placement.reference
-                ))
+                ),
             })?;
         applied.push(konnect_ipc::types::IpcFootprintPlacement {
             reference: placement.reference.clone(),
@@ -1897,8 +1913,7 @@ fn set_closed_board_footprint_side(
     let (updated, changed) =
         prepare_closed_board_footprint_side(&content, reference, target_layer)?;
     if changed {
-        persist_board_replacement(board_path, &content, &updated)
-            .map_err(|e| ClosedBoardError::Io(e.into()))?;
+        persist_board_replacement(board_path, &content, &updated).map_err(persist_failure)?;
     }
     Ok(changed)
 }
@@ -9083,5 +9098,51 @@ mod required_count_tests {
         .await
         .expect("no anyhow");
         assert!(result.is_error, "an explicit zero must still be rejected");
+    }
+}
+
+#[cfg(test)]
+mod closed_board_uncertain_tests {
+    use super::*;
+
+    #[test]
+    fn a_replacement_that_lands_unproven_is_uncertain_not_a_plain_error() {
+        let board = PathBuf::from("/project/board.kicad_pcb");
+
+        let error = persist_failure(konnect_sexp::SexpError::MutationOutcomeUncertain {
+            path: board.clone(),
+            reason: "injected directory sync failure".to_owned(),
+        });
+        let result = error.into_result();
+
+        assert!(result.is_error);
+        assert_eq!(
+            crate::mcp::error::extract_error_kind(&result).as_deref(),
+            Some("mutation_outcome_uncertain")
+        );
+        let crate::mcp::protocol::ToolContent::Text { text } = &result.content[0] else {
+            panic!("expected a text body")
+        };
+        let body: serde_json::Value = serde_json::from_str(text).unwrap();
+        assert_eq!(body["error"]["path"], board.display().to_string());
+        assert!(body["error"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("injected directory sync failure"));
+        assert_eq!(body["outcome"]["status"], "uncertain");
+        assert_eq!(body["outcome"]["retry"]["safe"], false);
+    }
+
+    #[test]
+    fn a_refused_replacement_stays_a_plain_error() {
+        let error = persist_failure(konnect_sexp::SexpError::Conflict {
+            path: PathBuf::from("/project/board.kicad_pcb"),
+        });
+
+        assert!(matches!(error, ClosedBoardError::Io(_)), "{error:?}");
+        assert_eq!(
+            crate::mcp::error::extract_error_kind(&error.into_result()).as_deref(),
+            Some("handler_error")
+        );
     }
 }

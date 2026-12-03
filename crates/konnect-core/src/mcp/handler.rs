@@ -631,13 +631,7 @@ fn mutation_uncertain_result(error: &anyhow::Error, operation: &str) -> Option<C
         ToolErrorKind::MutationOutcomeUncertain { operation: operation.into(), path: path.clone(), reason: reason.clone() },
         format!("Saved-file mutation outcome is uncertain for '{path}': {reason}. Reload and inspect the document before retrying; do not repeat the mutation blindly."),
     );
-    Some(crate::outcome::attach(
-        result,
-        json!({
-            "status":"uncertain", "target":path, "source":"saved_file_readback",
-            "retry":crate::outcome::inspect_before_retry()
-        }),
-    ))
+    Some(crate::outcome::uncertain_saved_file(result, path))
 }
 
 fn revision_conflict_result(error: &anyhow::Error) -> Option<CallToolResult> {

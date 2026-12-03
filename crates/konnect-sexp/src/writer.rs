@@ -110,13 +110,14 @@ pub fn write_atomic(path: &Path, content: &str) -> Result<(), SexpError> {
 }
 
 pub(crate) fn write_atomic_unlocked(path: &Path, content: &str) -> Result<(), SexpError> {
-    write_atomic_unlocked_with(path, content, || Ok(()))
+    write_atomic_unlocked_with(path, content, || Ok(()), sync_parent_directory)
 }
 
 fn write_atomic_unlocked_with(
     path: &Path,
     content: &str,
     before_replace: impl FnOnce() -> Result<(), SexpError>,
+    sync_directory: impl FnOnce(&Path) -> Result<(), SexpError>,
 ) -> Result<(), SexpError> {
     ensure_kicad_design_document_is_closed(path)?;
     validate_design_coordinates(path, content)?;
@@ -140,8 +141,19 @@ fn write_atomic_unlocked_with(
     ensure_kicad_design_document_is_closed(path)?;
     std::fs::rename(&tmp_path, path)?;
     cleanup.disarm();
-    sync_parent_directory(path.parent().unwrap_or_else(|| Path::new(".")))?;
-    Ok(())
+    sync_directory(path.parent().unwrap_or_else(|| Path::new(".")))
+        .map_err(|error| committed_but_unsynced(path, "replacement", error))
+}
+
+/// The destination already holds the new bytes, so a failure from here on is
+/// not a refusal: a blind retry would repeat work that may have landed.
+fn committed_but_unsynced(path: &Path, change: &str, error: SexpError) -> SexpError {
+    SexpError::MutationOutcomeUncertain {
+        path: path.to_path_buf(),
+        reason: format!(
+            "atomic {change} committed, but syncing its directory failed, so durability is unknown: {error}"
+        ),
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -150,7 +162,7 @@ enum CoordinateUnit {
     Finite,
 }
 
-fn validate_design_coordinates(path: &Path, content: &str) -> Result<(), SexpError> {
+pub(crate) fn validate_design_coordinates(path: &Path, content: &str) -> Result<(), SexpError> {
     if !matches!(
         path.extension().and_then(OsStr::to_str),
         Some("kicad_sch" | "kicad_pcb" | "kicad_mod" | "kicad_sym")
@@ -315,7 +327,7 @@ pub fn write_atomic_if_unchanged(
     expected: &str,
     content: &str,
 ) -> Result<(), SexpError> {
-    write_atomic_if_unchanged_with(path, expected, content, || {})
+    write_atomic_if_unchanged_with(path, expected, content, || {}, sync_parent_directory)
 }
 
 fn write_atomic_if_unchanged_with(
@@ -323,6 +335,7 @@ fn write_atomic_if_unchanged_with(
     expected: &str,
     content: &str,
     before_replace: impl FnOnce(),
+    sync_directory: impl FnOnce(&Path) -> Result<(), SexpError>,
 ) -> Result<(), SexpError> {
     let lock = open_document_lock(path)?;
     <std::fs::File as FileExt>::lock(&lock)?;
@@ -334,15 +347,20 @@ fn write_atomic_if_unchanged_with(
         });
     }
 
-    write_atomic_unlocked_with(path, content, || {
-        before_replace();
-        if read_string_unlocked(path)? != expected {
-            return Err(SexpError::Conflict {
-                path: path.to_path_buf(),
-            });
-        }
-        Ok(())
-    })?;
+    write_atomic_unlocked_with(
+        path,
+        content,
+        || {
+            before_replace();
+            if read_string_unlocked(path)? != expected {
+                return Err(SexpError::Conflict {
+                    path: path.to_path_buf(),
+                });
+            }
+            Ok(())
+        },
+        sync_directory,
+    )?;
     verify_cas_readback(path, content, std::fs::read_to_string(path))
 }
 
@@ -589,7 +607,7 @@ enum NewFileMode {
 }
 
 pub(crate) fn write_new_atomic_unlocked(path: &Path, content: &str) -> Result<(), SexpError> {
-    write_new_atomic_unlocked_with_mode(path, content, NewFileMode::Ordinary)
+    write_new_atomic_unlocked_with_mode(path, content, NewFileMode::Ordinary, sync_parent_directory)
 }
 
 /// Create-only atomic write for content that must not leave the owner.
@@ -597,13 +615,14 @@ pub(crate) fn write_new_atomic_unlocked_private(
     path: &Path,
     content: &str,
 ) -> Result<(), SexpError> {
-    write_new_atomic_unlocked_with_mode(path, content, NewFileMode::Private)
+    write_new_atomic_unlocked_with_mode(path, content, NewFileMode::Private, sync_parent_directory)
 }
 
 fn write_new_atomic_unlocked_with_mode(
     path: &Path,
     content: &str,
     _mode: NewFileMode,
+    sync_directory: impl FnOnce(&Path) -> Result<(), SexpError>,
 ) -> Result<(), SexpError> {
     ensure_kicad_design_document_is_closed(path)?;
     validate_design_coordinates(path, content)?;
@@ -642,8 +661,7 @@ fn write_new_atomic_unlocked_with_mode(
     temporary
         .persist_noclobber(path)
         .map_err(|error| SexpError::Io(error.error))?;
-    sync_parent_directory(parent)?;
-    Ok(())
+    sync_directory(parent).map_err(|error| committed_but_unsynced(path, "creation", error))
 }
 
 pub(crate) fn sync_parent_directory(_parent: &Path) -> Result<(), SexpError> {
@@ -1900,10 +1918,15 @@ mod atomic_write_tests {
         let lock = directory.path().join("~design.kicad_pcb.lck");
         std::fs::write(&path, "expected").unwrap();
 
-        let error = write_atomic_unlocked_with(&path, "replacement", || {
-            std::fs::write(&lock, "appeared during write").unwrap();
-            Ok(())
-        })
+        let error = write_atomic_unlocked_with(
+            &path,
+            "replacement",
+            || {
+                std::fs::write(&lock, "appeared during write").unwrap();
+                Ok(())
+            },
+            sync_parent_directory,
+        )
         .unwrap_err();
 
         assert!(matches!(error, SexpError::KiCadEditorLocked { .. }));
@@ -2112,11 +2135,14 @@ mod revision_interleaving_tests {
             let directory = tempfile::tempdir().unwrap();
             let path = directory.path().join(format!("design.{extension}"));
             std::fs::write(&path, "read revision").unwrap();
-            let error =
-                write_atomic_if_unchanged_with(&path, "read revision", "prepared edit", || {
-                    std::fs::write(&path, "external save").unwrap();
-                })
-                .unwrap_err();
+            let error = write_atomic_if_unchanged_with(
+                &path,
+                "read revision",
+                "prepared edit",
+                || std::fs::write(&path, "external save").unwrap(),
+                sync_parent_directory,
+            )
+            .unwrap_err();
             assert!(matches!(error, SexpError::Conflict { .. }));
             assert_eq!(std::fs::read_to_string(path).unwrap(), "external save");
         }
@@ -2157,6 +2183,92 @@ mod committed_readback_tests {
             "{unavailable}"
         );
         assert!(verify_cas_readback(&path, "committed", Ok("committed".into())).is_ok());
+    }
+
+    fn failing_sync(_: &Path) -> Result<(), SexpError> {
+        Err(std::io::Error::other("injected directory sync failure").into())
+    }
+
+    fn assert_uncertain_for(error: SexpError, path: &Path) {
+        match error {
+            SexpError::MutationOutcomeUncertain {
+                path: reported,
+                reason,
+            } => {
+                assert_eq!(reported, path);
+                assert!(
+                    reason.contains("injected directory sync failure"),
+                    "{reason}"
+                );
+            }
+            other => panic!("expected an uncertain outcome, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_directory_sync_failure_after_replacement_is_uncertain() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("design.kicad_sch");
+        std::fs::write(&path, "before").unwrap();
+
+        let error =
+            write_atomic_unlocked_with(&path, "replacement", || Ok(()), failing_sync).unwrap_err();
+
+        assert_uncertain_for(error, &path);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "replacement");
+    }
+
+    #[test]
+    fn a_directory_sync_failure_after_a_checked_replacement_is_uncertain() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("design.kicad_pcb");
+        std::fs::write(&path, "before").unwrap();
+
+        let error =
+            write_atomic_if_unchanged_with(&path, "before", "replacement", || {}, failing_sync)
+                .unwrap_err();
+
+        assert_uncertain_for(error, &path);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "replacement");
+    }
+
+    #[test]
+    fn a_directory_sync_failure_after_creation_is_uncertain() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("new.kicad_sch");
+
+        let error = write_new_atomic_unlocked_with_mode(
+            &path,
+            "created",
+            NewFileMode::Ordinary,
+            failing_sync,
+        )
+        .unwrap_err();
+
+        assert_uncertain_for(error, &path);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "created");
+    }
+
+    #[test]
+    fn a_refusal_before_replacement_is_never_reported_as_uncertain() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("design.kicad_sch");
+        std::fs::write(&path, "before").unwrap();
+
+        let stale =
+            write_atomic_if_unchanged_with(&path, "older", "replacement", || {}, failing_sync)
+                .unwrap_err();
+        let refused = write_atomic_unlocked_with(
+            &path,
+            "replacement",
+            || Err(std::io::Error::other("refused before rename").into()),
+            failing_sync,
+        )
+        .unwrap_err();
+
+        assert!(matches!(stale, SexpError::Conflict { .. }), "{stale:?}");
+        assert!(matches!(refused, SexpError::Io(_)), "{refused:?}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "before");
     }
 }
 
