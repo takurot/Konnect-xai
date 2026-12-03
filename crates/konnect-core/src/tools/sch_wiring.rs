@@ -1236,17 +1236,23 @@ pub(crate) fn observed_no_connect_moves(
     path: &std::path::Path,
     operation: &str,
     carries: &[NoConnectCarry],
-) -> anyhow::Result<Result<Vec<serde_json::Value>, CallToolResult>> {
+) -> Result<Vec<serde_json::Value>, CallToolResult> {
     if carries.is_empty() {
-        return Ok(Ok(Vec::new()));
+        return Ok(Vec::new());
     }
-    let content = read_consistent(path)?;
+    let uncertain = |reason: String| crate::tools::saved_file_uncertain(path, operation, reason);
+    let content = crate::tools::committed_read_fault(crate::tools::CommittedRead::NoConnects)
+        .and_then(|()| Ok(read_consistent(path)?))
+        .map_err(|error| {
+            uncertain(format!(
+                "the written schematic cannot be read back: {error}"
+            ))
+        })?;
     let Ok(tree) = parse_sexp(&content) else {
-        return Ok(Err(crate::tools::mutation_outcome_uncertain(
-            path,
-            operation,
-            "the written schematic cannot be parsed to confirm the no-connect markers moved",
-        )));
+        return Err(uncertain(
+            "the written schematic cannot be parsed to confirm the no-connect markers moved"
+                .to_owned(),
+        ));
     };
     let markers = tree.find_all("no_connect");
     let mut moves = Vec::new();
@@ -1259,13 +1265,9 @@ pub(crate) fn observed_no_connect_moves(
         let Some((x, y, _)) = landed.filter(|&(x, y, _)| {
             konnect_sexp::geometry::points_coincident(x, y, carry.to.0, carry.to.1, 0.01)
         }) else {
-            return Ok(Err(crate::tools::mutation_outcome_uncertain(
-                path,
-                operation,
-                format!(
-                    "no-connect {} is not at ({}, {}) in the written file, so the pin it protects may be on a net",
-                    carry.uuid, carry.to.0, carry.to.1
-                ),
+            return Err(uncertain(format!(
+                "no-connect {} is not at ({}, {}) in the written file, so the pin it protects may be on a net",
+                carry.uuid, carry.to.0, carry.to.1
             )));
         };
         moves.push(json!({
@@ -1274,7 +1276,7 @@ pub(crate) fn observed_no_connect_moves(
             "to": { "x": round6(x), "y": round6(y) }
         }));
     }
-    Ok(Ok(moves))
+    Ok(moves)
 }
 
 /// Re-judge junction dots after a placement change from two in-memory sheet states.
@@ -2465,13 +2467,33 @@ async fn handle_add_power_symbol(
 
     // A power pin landing mid-segment on an existing wire needs a junction
     // dot, or KiCad ERC reports it as not connected.
-    let junctions_added = crate::tools::add_pin_midwire_junctions(&sch_path, &pwr_ref)?;
-    let committed = cse::Schematic::load(&sch_path)?;
+    // The symbol is on disk from here on, so a failure is an uncertain
+    // outcome rather than "nothing happened".
+    let uncertain = |reason: String| {
+        Ok(crate::tools::saved_file_uncertain(
+            &sch_path,
+            "add_power_symbol",
+            reason,
+        ))
+    };
+    let junctions_added = match crate::tools::add_pin_midwire_junctions(&sch_path, &pwr_ref) {
+        Ok(junctions) => junctions,
+        Err(error) => return uncertain(format!("post-write junction processing failed: {error}")),
+    };
+    let committed = match crate::tools::load_committed_schematic(&sch_path) {
+        Ok(committed) => committed,
+        Err(error) => return uncertain(format!("saved schematic could not be reloaded: {error}")),
+    };
     let mut observed = match super::sch_components::placed_component_readback(
         &sch_path, &committed, &placement, &context,
     ) {
         Ok(result) => result,
-        Err(error) => return Ok(error),
+        Err(error) => {
+            return uncertain(format!(
+                "saved placement readback failed: {}",
+                super::sch_components::tool_error_summary(&error)
+            ))
+        }
     };
     observed["added_power"] = observed["value"].clone();
     observed["junctions_added"] = json!(junctions_added
@@ -5385,9 +5407,7 @@ mod coverage_marker_readback {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("design.kicad_sch");
             std::fs::write(&path, source).unwrap();
-            let result = observed_no_connect_moves(&path, "move", &[carry()])
-                .unwrap()
-                .unwrap_err();
+            let result = observed_no_connect_moves(&path, "move", &[carry()]).unwrap_err();
             assert_eq!(
                 extract_error_kind(&result).as_deref(),
                 Some("mutation_outcome_uncertain"),
@@ -5406,15 +5426,12 @@ mod coverage_marker_readback {
             "(kicad_sch (no_connect (at 10.005 20) (uuid \"marker-1\")))",
         )
         .unwrap();
-        let observed = observed_no_connect_moves(&path, "move", &[carry()])
-            .unwrap()
-            .unwrap();
+        let observed = observed_no_connect_moves(&path, "move", &[carry()]).unwrap();
         assert_eq!(observed[0]["from"], json!({"x": 1.0, "y": 2.0}));
         assert_eq!(observed[0]["to"], json!({"x": 10.005, "y": 20.0}));
         assert_eq!(observed[0]["uuid"], "marker-1");
         assert!(
             observed_no_connect_moves(&path.with_file_name("missing"), "move", &[])
-                .unwrap()
                 .unwrap()
                 .is_empty()
         );
@@ -5670,5 +5687,82 @@ mod coverage_exact_wire_identity {
             Some((start, end))
         );
         assert!(find_wire_block_by_endpoints(&source, 1.0, 2.0, 3.0, 4.00001).is_none());
+    }
+}
+
+#[cfg(test)]
+mod committed_power_symbol_readback_tests {
+    use super::*;
+    use crate::mcp::{error::extract_error_kind, protocol::ToolContent};
+    use crate::tools::{fail_next_committed_read, CommittedRead};
+
+    const GND_SHEET: &str = "(kicad_sch\n  (version 20250610)\n  (generator \"konnect\")\n  (uuid \"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\")\n  (paper \"A4\")\n  (lib_symbols\n    (symbol \"power:GND\"\n      (property \"Reference\" \"#PWR\" (at 0 -6.35 0))\n      (property \"Value\" \"GND\" (at 0 -3.81 0))\n    )\n  )\n)\n";
+
+    async fn add_gnd_after_fault(
+        read: CommittedRead,
+    ) -> (tempfile::TempDir, std::path::PathBuf, CallToolResult) {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("gnd.kicad_sch");
+        std::fs::write(&path, GND_SHEET).unwrap();
+        fail_next_committed_read(read, "injected post-write failure");
+
+        let result = handle_add_power_symbol(
+            &json!({
+                "schematic": path.display().to_string(),
+                "power_net": "GND",
+                "x": 100.33,
+                "y": 80.01
+            }),
+            &ToolContext::new(
+                crate::tools::ServerConfig::default(),
+                std::sync::Arc::new(crate::router::ToolRouter::new()),
+            ),
+        )
+        .await
+        .unwrap();
+        (directory, path, result)
+    }
+
+    fn assert_uncertain_and_written(result: &CallToolResult, path: &std::path::Path) {
+        assert!(result.is_error, "{result:?}");
+        assert_eq!(
+            extract_error_kind(result).as_deref(),
+            Some("mutation_outcome_uncertain")
+        );
+        let ToolContent::Text { text } = &result.content[0] else {
+            panic!("expected a text body")
+        };
+        let body: serde_json::Value = serde_json::from_str(text).unwrap();
+        assert_eq!(body["error"]["operation"], "add_power_symbol", "{body}");
+        assert!(
+            body["error"]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("injected post-write failure"),
+            "{body}"
+        );
+        assert_eq!(body["outcome"]["status"], "uncertain", "{body}");
+        assert_eq!(body["outcome"]["retry"]["safe"], false, "{body}");
+        assert_ne!(std::fs::read_to_string(path).unwrap(), GND_SHEET);
+        assert!(
+            cse::Schematic::load(path)
+                .unwrap()
+                .symbols
+                .iter()
+                .any(|symbol| symbol.reference() == Some("#PWR01")),
+            "the power symbol was written before the failure"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_failed_junction_pass_after_adding_power_is_uncertain() {
+        let (_directory, path, result) = add_gnd_after_fault(CommittedRead::Junctions).await;
+        assert_uncertain_and_written(&result, &path);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_failed_reload_after_adding_power_is_uncertain() {
+        let (_directory, path, result) = add_gnd_after_fault(CommittedRead::Reload).await;
+        assert_uncertain_and_written(&result, &path);
     }
 }

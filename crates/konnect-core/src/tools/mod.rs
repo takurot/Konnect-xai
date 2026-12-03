@@ -998,6 +998,58 @@ pub(crate) fn saved_file_uncertain(
     )
 }
 
+/// A read of a schematic that a tool has already written. A failure at any of
+/// these points is an uncertain outcome, not "nothing happened".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CommittedRead {
+    /// Re-scanning the written sheet to add junctions on mid-wire pins.
+    Junctions,
+    /// Confirming carried no-connect markers landed.
+    NoConnects,
+    /// Reloading the written sheet to build the response.
+    Reload,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// One-shot failure at a [`CommittedRead`] point. Tests use it to drive a
+    /// real handler past its write and fail the read that follows.
+    static COMMITTED_READ_FAULT: std::cell::RefCell<Option<(CommittedRead, String)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn fail_next_committed_read(read: CommittedRead, reason: impl Into<String>) {
+    COMMITTED_READ_FAULT.with(|fault| *fault.borrow_mut() = Some((read, reason.into())));
+}
+
+/// Fails when a test armed a fault for `read`; a no-op otherwise.
+pub(crate) fn committed_read_fault(read: CommittedRead) -> anyhow::Result<()> {
+    #[cfg(test)]
+    if let Some(reason) = COMMITTED_READ_FAULT.with(|fault| {
+        let mut fault = fault.borrow_mut();
+        match fault.take() {
+            Some((armed, reason)) if armed == read => Some(reason),
+            other => {
+                *fault = other;
+                None
+            }
+        }
+    }) {
+        anyhow::bail!(reason);
+    }
+    let _ = read;
+    Ok(())
+}
+
+/// Reload a schematic the caller has just written.
+pub(crate) fn load_committed_schematic(
+    path: &std::path::Path,
+) -> anyhow::Result<konnect_schematic_editor::Schematic> {
+    committed_read_fault(CommittedRead::Reload)?;
+    Ok(konnect_schematic_editor::Schematic::load(path)?)
+}
+
 /// The reason string for a footprint file whose root is not `(footprint ...)`.
 ///
 /// A pre-6.0 library file has a `(module ...)` root instead, and those are
@@ -1477,6 +1529,7 @@ pub(crate) fn add_pin_midwire_junctions(
         extract_junctions, extract_lib_pins_for_unit, extract_symbol_instances, extract_wires,
         find_lib_symbol, pin_endpoint, read_schematic,
     };
+    committed_read_fault(CommittedRead::Junctions)?;
     let tol = 0.01;
     let (_, tree) = read_schematic(sch_path)?;
     let wires = extract_wires(&tree);

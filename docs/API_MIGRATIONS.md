@@ -3,6 +3,33 @@
 Konnect's tool schemas are public API. This file records intentional argument
 removals and the supported replacement workflow.
 
+## Unreleased: schematic tool reloads after a write are uncertain (#196)
+
+These tools reload or re-read the schematic after their write has landed. A
+failure there now returns error kind `mutation_outcome_uncertain` with an
+`outcome` whose `status` is `uncertain` and whose `retry.safe` is `false`:
+
+- `add_power_symbol`: the junction pass, the reload, or a placement readback
+  that disagrees with the request. Before, these were plain errors or the
+  readback's own kind, such as `stale_target`.
+- `move_schematic_component` and `rotate_schematic_component`: the reload,
+  or a readback that disagrees with the request. Before, a failed reload was
+  a plain error and a disagreeing readback kept its own kind, such as
+  `stale_target`.
+- `add_hierarchical_sheet`, `edit_sheet` and `duplicate_sheet`: the reload,
+  or a written schematic that no longer holds the sheet. Before, these were
+  plain errors.
+- Reading back carried no-connect markers (`move_schematic_component`,
+  `rotate_schematic_component`, `move_region`, `replace_component`,
+  `bulk_move_schematic_components`): a failed read is now uncertain instead
+  of a plain error. A marker that did not land was already uncertain; it now
+  also carries the `outcome` block.
+- `move_region` and `replace_component` already returned the kind for a
+  failed or disagreeing readback; they now also carry the `outcome` block.
+
+An `edit_schematic_component` call that changes nothing writes nothing, so
+its readback failure stays a plain error.
+
 ## Unreleased: failures after a committed write are uncertain (#182)
 
 A failure that happens after a design file was already replaced or created

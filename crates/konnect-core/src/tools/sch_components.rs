@@ -755,7 +755,7 @@ async fn handle_add_schematic_component(
             ));
         }
     };
-    let committed = match load_committed_component_schematic(&sch_path) {
+    let committed = match crate::tools::load_committed_schematic(&sch_path) {
         Ok(committed) => committed,
         Err(error) => {
             let uncertain = crate::tools::mutation_outcome_uncertain(
@@ -1673,12 +1673,32 @@ fn component_mutation_readback_from_schematic(
     }))
 }
 
+/// Read a component back for a call that wrote nothing, so a failure is an
+/// ordinary error. After a write, use [`read_back_committed_component`].
 fn load_component_mutation_readback(
     path: &std::path::Path,
     expected: &ComponentTarget,
 ) -> anyhow::Result<Result<serde_json::Value, CallToolResult>> {
     let committed = cse::Schematic::load(path)?;
     Ok(verified_component_readback(path, &committed, expected))
+}
+
+/// Read a component back after `operation` has written it. The write has
+/// landed, so neither a failed reload nor a readback that disagrees with the
+/// request may read as "nothing happened".
+fn read_back_committed_component(
+    path: &std::path::Path,
+    operation: &str,
+    expected: &ComponentTarget,
+) -> Result<serde_json::Value, CallToolResult> {
+    let uncertain = |reason: String| crate::tools::saved_file_uncertain(path, operation, reason);
+    let committed = crate::tools::load_committed_schematic(path).map_err(|error| {
+        uncertain(format!(
+            "the written schematic cannot be read back: {error}"
+        ))
+    })?;
+    verified_component_readback(path, &committed, expected)
+        .map_err(|error| uncertain(tool_error_summary(&error)))
 }
 
 #[derive(Debug, Clone)]
@@ -1752,7 +1772,7 @@ fn verify_component_mutation_intents(
     Ok(observations)
 }
 
-fn tool_error_summary(error: &CallToolResult) -> String {
+pub(crate) fn tool_error_summary(error: &CallToolResult) -> String {
     error
         .content
         .iter()
@@ -1775,20 +1795,6 @@ thread_local! {
     /// that #499 is about without altering the file on disk first.
     static COMPONENT_PROSPECTIVE_FAULT: std::cell::RefCell<Option<(String, String)>> =
         const { std::cell::RefCell::new(None) };
-    /// One-shot failure at the saved-file readback boundary. The mutation has
-    /// already committed when this is consumed.
-    static COMPONENT_COMMITTED_LOAD_FAULT: std::cell::RefCell<Option<String>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-pub(crate) fn load_committed_component_schematic(
-    path: &std::path::Path,
-) -> anyhow::Result<cse::Schematic> {
-    #[cfg(test)]
-    if let Some(reason) = COMPONENT_COMMITTED_LOAD_FAULT.with(|fault| fault.borrow_mut().take()) {
-        anyhow::bail!(reason);
-    }
-    Ok(cse::Schematic::load(path)?)
 }
 
 #[cfg(test)]
@@ -3678,14 +3684,15 @@ async fn handle_move_schematic_component(
     let (candidate, added, pruned) = reconcile_junctions_for_placement(&before_source, candidate);
     write_schematic_if_unchanged(&sch_path, &before_source, &candidate)?;
     let moved_markers =
-        match observed_no_connect_moves(&sch_path, "move_schematic_component", &carried)? {
+        match observed_no_connect_moves(&sch_path, "move_schematic_component", &carried) {
             Ok(moved) => moved,
             Err(error) => return Ok(error),
         };
-    let observed = match load_component_mutation_readback(&sch_path, &target)? {
-        Ok(observed) => observed,
-        Err(error) => return Ok(error),
-    };
+    let observed =
+        match read_back_committed_component(&sch_path, "move_schematic_component", &target) {
+            Ok(observed) => observed,
+            Err(error) => return Ok(error),
+        };
     let mut result = json!({
         "moved": observed["reference"],
         "x": observed["x"],
@@ -3763,14 +3770,15 @@ async fn handle_rotate_schematic_component(
     let (candidate, added, pruned) = reconcile_junctions_for_placement(&before_source, candidate);
     write_schematic_if_unchanged(&sch_path, &before_source, &candidate)?;
     let moved_markers =
-        match observed_no_connect_moves(&sch_path, "rotate_schematic_component", &carried)? {
+        match observed_no_connect_moves(&sch_path, "rotate_schematic_component", &carried) {
             Ok(moved) => moved,
             Err(error) => return Ok(error),
         };
-    let observed = match load_component_mutation_readback(&sch_path, &target)? {
-        Ok(observed) => observed,
-        Err(error) => return Ok(error),
-    };
+    let observed =
+        match read_back_committed_component(&sch_path, "rotate_schematic_component", &target) {
+            Ok(observed) => observed,
+            Err(error) => return Ok(error),
+        };
     let mut result = json!({
         "rotated": observed["reference"],
         "rotation": observed["rotation"],
@@ -3867,7 +3875,7 @@ async fn handle_move_region(
     let (candidate, added, pruned) = reconcile_junctions_for_placement(&before_source, candidate);
     write_schematic_if_unchanged(&sch_path, &before_source, &candidate)?;
 
-    let moved_markers = match observed_no_connect_moves(&sch_path, "move_region", &carried)? {
+    let moved_markers = match observed_no_connect_moves(&sch_path, "move_region", &carried) {
         Ok(moved) => moved,
         Err(error) => return Ok(error),
     };
@@ -3875,10 +3883,10 @@ async fn handle_move_region(
     // Planned coordinates are not proof that the committed file contains the
     // move. Bind the response back to the selected UUIDs and reject an
     // incomplete or divergent readback as uncertain after mutation.
-    let committed = match cse::Schematic::load(&sch_path) {
+    let committed = match crate::tools::load_committed_schematic(&sch_path) {
         Ok(committed) => committed,
         Err(error) => {
-            return Ok(crate::tools::mutation_outcome_uncertain(
+            return Ok(crate::tools::saved_file_uncertain(
                 &sch_path,
                 "move_region",
                 format!("the written schematic cannot be read back: {error}"),
@@ -3889,7 +3897,7 @@ async fn handle_move_region(
     let mut placements = Vec::new();
     for uuid in &moved_uuids {
         let Some(symbol) = committed.symbols.iter().find(|symbol| symbol.uuid == *uuid) else {
-            return Ok(crate::tools::mutation_outcome_uncertain(
+            return Ok(crate::tools::saved_file_uncertain(
                 &sch_path,
                 "move_region",
                 format!("selected symbol UUID {uuid} is missing from the written schematic"),
@@ -3906,7 +3914,7 @@ async fn handle_move_region(
             expected_y,
             crate::tools::sch_connectivity::COINCIDENT_TOLERANCE,
         ) {
-            return Ok(crate::tools::mutation_outcome_uncertain(
+            return Ok(crate::tools::saved_file_uncertain(
                 &sch_path,
                 "move_region",
                 format!(
@@ -4846,7 +4854,7 @@ async fn handle_replace_component(
         write_schematic_if_unchanged(&sch_path, &expected, &content)?;
     }
 
-    let moved_markers = match observed_no_connect_moves(&sch_path, "replace_component", &carries)? {
+    let moved_markers = match observed_no_connect_moves(&sch_path, "replace_component", &carries) {
         Ok(moved) => moved,
         Err(error) => return Ok(error),
     };
@@ -4856,22 +4864,9 @@ async fn handle_replace_component(
             unit.unit = new_unit;
         }
     }
-    let observed = match load_component_mutation_readback(&sch_path, &target) {
-        Ok(Ok(observed)) => observed,
-        Ok(Err(error)) => {
-            return Ok(crate::tools::mutation_outcome_uncertain(
-                &sch_path,
-                "replace_component",
-                tool_error_summary(&error),
-            ));
-        }
-        Err(error) => {
-            return Ok(crate::tools::mutation_outcome_uncertain(
-                &sch_path,
-                "replace_component",
-                format!("the written schematic cannot be read back: {error}"),
-            ));
-        }
+    let observed = match read_back_committed_component(&sch_path, "replace_component", &target) {
+        Ok(observed) => observed,
+        Err(error) => return Ok(error),
     };
     let mut result = json!({
         "reference": observed["reference"],
@@ -5195,9 +5190,10 @@ mod tests {
         handle_create_schematic(&json!({"path": path.display().to_string()}), &ctx)
             .await
             .unwrap();
-        COMPONENT_COMMITTED_LOAD_FAULT.with(|fault| {
-            *fault.borrow_mut() = Some("injected saved-file readback failure".to_string());
-        });
+        crate::tools::fail_next_committed_read(
+            crate::tools::CommittedRead::Reload,
+            "injected saved-file readback failure",
+        );
 
         let result = handle_add_schematic_component(
             &json!({
@@ -7360,7 +7356,6 @@ mod no_connect_carry_tests {
             "move_schematic_component",
             std::slice::from_ref(&landed),
         )
-        .unwrap()
         .expect("the fixture does have that marker at that point");
         assert_eq!(reported[0]["to"], json!({ "x": 158.75, "y": 156.21 }));
 
@@ -7369,7 +7364,6 @@ mod no_connect_carry_tests {
             ..landed
         };
         let result = observed_no_connect_moves(&path, "move_schematic_component", &[elsewhere])
-            .unwrap()
             .expect_err("the marker is not at (1, 1), so the outcome is not proven");
         assert_eq!(
             extract_error_kind(&result),
@@ -7430,6 +7424,104 @@ mod no_connect_carry_tests {
         assert!(candidates.contains(R2_MARKER), "{response}");
         assert!(candidates.contains(DANGLING_MARKER), "{response}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), CARRY);
+    }
+
+    fn assert_written_but_uncertain(
+        result: &CallToolResult,
+        operation: &str,
+        path: &std::path::Path,
+    ) {
+        assert!(result.is_error, "{result:?}");
+        assert_eq!(
+            extract_error_kind(result).as_deref(),
+            Some("mutation_outcome_uncertain")
+        );
+        let response = body(result);
+        assert_eq!(response["error"]["operation"], operation, "{response}");
+        assert!(
+            response["error"]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("injected post-write failure"),
+            "{response}"
+        );
+        assert_eq!(response["outcome"]["status"], "uncertain", "{response}");
+        assert_eq!(response["outcome"]["retry"]["safe"], false, "{response}");
+        assert_eq!(
+            response["outcome"]["retry"]["scope"], "inspect_target",
+            "{response}"
+        );
+        let committed = std::fs::read_to_string(path).unwrap();
+        assert_ne!(
+            committed, CARRY,
+            "the change was written before the failure"
+        );
+        assert_eq!(marker_at(&committed, R2_MARKER), (154.94, 160.02));
+    }
+
+    async fn move_r2_after_fault(
+        read: crate::tools::CommittedRead,
+    ) -> (tempfile::TempDir, std::path::PathBuf, CallToolResult) {
+        let (directory, path) = fixture();
+        crate::tools::fail_next_committed_read(read, "injected post-write failure");
+        let result = handle_move_schematic_component(
+            &json!({ "schematic": path, "reference": "R2", "x": 154.94, "y": 163.83 }),
+            &context(),
+        )
+        .await
+        .unwrap();
+        (directory, path, result)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_failed_reload_after_a_move_is_uncertain_and_the_move_was_written() {
+        let (_directory, path, result) =
+            move_r2_after_fault(crate::tools::CommittedRead::Reload).await;
+        assert_written_but_uncertain(&result, "move_schematic_component", &path);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_failed_marker_readback_after_a_move_is_uncertain_and_the_move_was_written() {
+        let (_directory, path, result) =
+            move_r2_after_fault(crate::tools::CommittedRead::NoConnects).await;
+        assert_written_but_uncertain(&result, "move_schematic_component", &path);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_failed_reload_after_a_turn_is_uncertain_and_the_turn_was_written() {
+        let (_directory, path) = fixture();
+        crate::tools::fail_next_committed_read(
+            crate::tools::CommittedRead::Reload,
+            "injected post-write failure",
+        );
+        let result = handle_rotate_schematic_component(
+            &json!({ "schematic": path, "reference": "R2", "rotation": 90 }),
+            &context(),
+        )
+        .await
+        .unwrap();
+        assert_written_but_uncertain(&result, "rotate_schematic_component", &path);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_failed_reload_after_a_region_move_is_uncertain_and_the_move_was_written() {
+        let (_directory, path) = fixture();
+        crate::tools::fail_next_committed_read(
+            crate::tools::CommittedRead::Reload,
+            "injected post-write failure",
+        );
+        let result = handle_move_region(
+            &json!({
+                "schematic": path,
+                "x1": 158.0, "y1": 159.0,
+                "x2": 159.0, "y2": 161.0,
+                "dx": -3.81, "dy": 3.81
+            }),
+            &context(),
+        )
+        .await
+        .unwrap();
+        assert_written_but_uncertain(&result, "move_region", &path);
     }
 }
 

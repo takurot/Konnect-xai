@@ -1204,6 +1204,36 @@ fn read_back_sheet_pin(
     })
 }
 
+/// How a sheet is found again in the schematic that was just written.
+enum CommittedSheet<'a> {
+    Name(&'a str),
+    Uuid(&'a str),
+}
+
+/// Describe a sheet from the schematic `operation` has just written. The
+/// write has landed, so a failed reload or a missing sheet is an uncertain
+/// outcome, never a plain error that reads as "nothing happened".
+fn read_back_committed_sheet(
+    path: &Path,
+    operation: &str,
+    sheet: CommittedSheet<'_>,
+    project_name: &str,
+) -> Result<Value, CallToolResult> {
+    let uncertain = |reason: String| crate::tools::saved_file_uncertain(path, operation, reason);
+    let committed = crate::tools::load_committed_schematic(path).map_err(|error| {
+        uncertain(format!(
+            "the written schematic cannot be read back: {error}"
+        ))
+    })?;
+    let (found, wanted) = match sheet {
+        CommittedSheet::Name(name) => (committed.sheets.by_name(name), format!("named '{name}'")),
+        CommittedSheet::Uuid(uuid) => (committed.sheets.by_uuid(uuid), format!("with UUID {uuid}")),
+    };
+    found
+        .map(|sheet| sheet_json(sheet, project_name))
+        .ok_or_else(|| uncertain(format!("the written schematic has no sheet {wanted}")))
+}
+
 // ─── Handlers ───────────────────────────────────────────────────────────────
 
 fn prepare_hierarchy_insertion(
@@ -1329,14 +1359,18 @@ async fn handle_add_hierarchical_sheet(
         Err(error) => return hierarchy_error(error),
     };
 
-    let committed = cse::Schematic::load(&parent_path)?;
-    let sheet_ref = committed
-        .sheets
-        .by_name(&sheet_name)
-        .ok_or_else(|| anyhow::anyhow!("committed sheet was not readable"))?;
+    let sheet = match read_back_committed_sheet(
+        &parent_path,
+        "add_hierarchical_sheet",
+        CommittedSheet::Name(&sheet_name),
+        &project_name,
+    ) {
+        Ok(sheet) => sheet,
+        Err(uncertain) => return Ok(uncertain),
+    };
     Ok(CallToolResult::json(&json!({
         "added": sheet_name,
-        "sheet": sheet_json(sheet_ref, &project_name),
+        "sheet": sheet,
         "child_file": child_path.display().to_string(),
         "reused_existing_file": child_existed,
         "patched_symbol_instances": update.patched_symbols
@@ -1457,12 +1491,15 @@ async fn handle_edit_sheet(args: &Value, _ctx: &ToolContext) -> anyhow::Result<C
         )? {
             return Ok(error);
         }
-        let committed = cse::Schematic::load(&sch_path)?;
-        let saved = committed
-            .sheets
-            .by_uuid(&sheet_uuid)
-            .ok_or_else(|| anyhow::anyhow!("edited sheet missing after commit"))?;
-        summary = sheet_json(saved, &project_name);
+        summary = match read_back_committed_sheet(
+            &sch_path,
+            "edit_sheet",
+            CommittedSheet::Uuid(&sheet_uuid),
+            &project_name,
+        ) {
+            Ok(sheet) => sheet,
+            Err(uncertain) => return Ok(uncertain),
+        };
     }
     Ok(CallToolResult::json(&json!({
         "edited": sheet_name,
@@ -1678,14 +1715,18 @@ async fn handle_duplicate_sheet(
         Err(error) => return hierarchy_error(error),
     };
 
-    let committed = cse::Schematic::load(&sch_path)?;
-    let sheet_ref = committed
-        .sheets
-        .by_name(&new_name)
-        .ok_or_else(|| anyhow::anyhow!("duplicated sheet was not readable"))?;
+    let sheet = match read_back_committed_sheet(
+        &sch_path,
+        "duplicate_sheet",
+        CommittedSheet::Name(&new_name),
+        &project_name,
+    ) {
+        Ok(sheet) => sheet,
+        Err(uncertain) => return Ok(uncertain),
+    };
     Ok(CallToolResult::json(&json!({
         "duplicated_from": source_name,
-        "sheet": sheet_json(sheet_ref, &project_name),
+        "sheet": sheet,
         "child_file": new_child.display().to_string(),
         "patched_symbol_instances": update.patched_symbols
     })))
@@ -5968,5 +6009,168 @@ mod created_schematic_outcome_tests {
             std::fs::read_to_string(&path).unwrap(),
             "owned by someone else"
         );
+    }
+}
+
+#[cfg(test)]
+mod committed_hierarchy_readback_tests {
+    use super::*;
+    use crate::mcp::{error::extract_error_kind, protocol::ToolContent};
+    use crate::tools::{fail_next_committed_read, CommittedRead};
+
+    fn ctx() -> ToolContext {
+        ToolContext::new(
+            crate::tools::ServerConfig::default(),
+            std::sync::Arc::new(crate::router::ToolRouter::new()),
+        )
+    }
+
+    fn root(directory: &Path) -> PathBuf {
+        let path = directory.join("root.kicad_sch");
+        create_blank_schematic(&path).unwrap();
+        path
+    }
+
+    fn assert_uncertain(result: &CallToolResult, operation: &str, path: &Path) {
+        assert!(result.is_error, "{result:?}");
+        assert_eq!(
+            extract_error_kind(result).as_deref(),
+            Some("mutation_outcome_uncertain")
+        );
+        let ToolContent::Text { text } = &result.content[0] else {
+            panic!("expected a text body")
+        };
+        let body: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(body["error"]["operation"], operation, "{body}");
+        assert_eq!(body["error"]["path"], path.display().to_string(), "{body}");
+        assert!(
+            body["error"]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("injected reload failure"),
+            "{body}"
+        );
+        assert_eq!(body["outcome"]["status"], "uncertain", "{body}");
+        assert_eq!(body["outcome"]["retry"]["safe"], false, "{body}");
+        assert_eq!(
+            body["outcome"]["retry"]["scope"], "inspect_target",
+            "{body}"
+        );
+    }
+
+    async fn add_power_sheet(root: &Path) -> CallToolResult {
+        handle_add_hierarchical_sheet(
+            &json!({
+                "schematic": root.display().to_string(),
+                "sheet_file": "power.kicad_sch",
+                "sheet_name": "Power"
+            }),
+            &ctx(),
+        )
+        .await
+        .unwrap()
+    }
+
+    #[test]
+    fn a_written_schematic_without_the_sheet_is_uncertain() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = root(directory.path());
+
+        let result = read_back_committed_sheet(
+            &root,
+            "edit_sheet",
+            CommittedSheet::Uuid("00000000-0000-0000-0000-000000000000"),
+            "root",
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            extract_error_kind(&result).as_deref(),
+            Some("mutation_outcome_uncertain")
+        );
+        let ToolContent::Text { text } = &result.content[0] else {
+            panic!("expected a text body")
+        };
+        let body: Value = serde_json::from_str(text).unwrap();
+        assert!(
+            body["error"]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("has no sheet with UUID"),
+            "{body}"
+        );
+        assert_eq!(body["outcome"]["status"], "uncertain", "{body}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_failed_reload_after_adding_a_sheet_is_uncertain_and_the_sheet_was_written() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = root(directory.path());
+        fail_next_committed_read(CommittedRead::Reload, "injected reload failure");
+
+        let result = add_power_sheet(&root).await;
+
+        assert_uncertain(&result, "add_hierarchical_sheet", &root);
+        let saved = cse::Schematic::load(&root).unwrap();
+        assert!(
+            saved.sheets.by_name("Power").is_some(),
+            "the sheet was written"
+        );
+        assert!(directory.path().join("power.kicad_sch").is_file());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_failed_reload_after_editing_a_sheet_is_uncertain_and_the_edit_was_written() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = root(directory.path());
+        assert!(!add_power_sheet(&root).await.is_error);
+        fail_next_committed_read(CommittedRead::Reload, "injected reload failure");
+
+        let result = handle_edit_sheet(
+            &json!({
+                "schematic": root.display().to_string(),
+                "sheet_name": "Power",
+                "new_name": "Supply"
+            }),
+            &ctx(),
+        )
+        .await
+        .unwrap();
+
+        assert_uncertain(&result, "edit_sheet", &root);
+        let saved = cse::Schematic::load(&root).unwrap();
+        assert!(
+            saved.sheets.by_name("Supply").is_some(),
+            "the edit was written"
+        );
+        assert!(saved.sheets.by_name("Power").is_none());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_failed_reload_after_duplicating_a_sheet_is_uncertain_and_the_copy_was_written() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = root(directory.path());
+        assert!(!add_power_sheet(&root).await.is_error);
+        fail_next_committed_read(CommittedRead::Reload, "injected reload failure");
+
+        let result = handle_duplicate_sheet(
+            &json!({
+                "schematic": root.display().to_string(),
+                "source_sheet_name": "Power",
+                "new_sheet_name": "Power Copy",
+                "new_file": "power_copy.kicad_sch"
+            }),
+            &ctx(),
+        )
+        .await
+        .unwrap();
+
+        assert_uncertain(&result, "duplicate_sheet", &root);
+        let saved = cse::Schematic::load(&root).unwrap();
+        assert!(
+            saved.sheets.by_name("Power Copy").is_some(),
+            "the copy was written"
+        );
+        assert!(directory.path().join("power_copy.kicad_sch").is_file());
     }
 }
