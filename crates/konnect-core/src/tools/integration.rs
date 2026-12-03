@@ -1437,16 +1437,9 @@ async fn handle_enrich_datasheets(
     };
 
     let observed_updates = if let Some((command, planned)) = plan {
-        if let Err(error) = commit_command(&sch_path, &command) {
-            if let Some(refusal) = datasheet_commit_refusal(&sch_path, &error) {
-                return Ok(refusal);
-            }
-            return Err(error.into());
-        }
-        let committed = read_consistent(&sch_path)?;
-        match observe_datasheet_updates(&committed, &planned) {
+        match commit_datasheet_plan_with(&sch_path, &command, &planned, read_consistent)? {
             Ok(observed) => observed,
-            Err(error) => return Ok(error.into_result()),
+            Err(result) => return Ok(result),
         }
     } else {
         Vec::new()
@@ -1777,6 +1770,45 @@ fn observe_datasheet_updates(
         }));
     }
     Ok(observed)
+}
+
+/// Commit a planned enrichment and prove it from the saved file.
+///
+/// After the commit, the file already holds the new datasheets, so a failed or
+/// disagreeing readback is uncertain rather than a refusal that wrote nothing.
+fn commit_datasheet_plan_with(
+    path: &Path,
+    command: &SchematicCommand,
+    planned: &[PlannedDatasheetUpdate],
+    readback: impl FnOnce(&Path) -> Result<String, SexpError>,
+) -> anyhow::Result<Result<Vec<serde_json::Value>, CallToolResult>> {
+    if let Err(error) = commit_command(path, command) {
+        if let Some(refusal) = datasheet_commit_refusal(path, &error) {
+            return Ok(Err(refusal));
+        }
+        return Err(error.into());
+    }
+    let uncertain = |reason: String| {
+        Ok(Err(crate::tools::saved_file_uncertain(
+            path,
+            "enrich_datasheets",
+            reason,
+        )))
+    };
+    let committed = match readback(path) {
+        Ok(committed) => committed,
+        Err(error) => return uncertain(format!("post-write readback failed: {error}")),
+    };
+    match observe_datasheet_updates(&committed, planned) {
+        Ok(observed) => Ok(Ok(observed)),
+        Err(DatasheetTargetError::Stale { target, reason }) => {
+            uncertain(format!("post-write readback of {target}: {reason}"))
+        }
+        Err(DatasheetTargetError::Ambiguous { target, candidates }) => uncertain(format!(
+            "post-write readback of {target} found more than one candidate: {}",
+            candidates.join(", ")
+        )),
+    }
 }
 
 fn datasheet_commit_refusal(path: &Path, error: &SexpError) -> Option<CallToolResult> {
@@ -2417,6 +2449,100 @@ mod datasheet_enrichment_tests {
             "https://example.com/c25804.pdf"
         );
         parse_sexp(&committed).expect("enriched KiCad fixture must still parse");
+    }
+
+    fn structural_enrichment() -> (
+        tempfile::NamedTempFile,
+        SchematicCommand,
+        Vec<PlannedDatasheetUpdate>,
+    ) {
+        let Some((command, planned)) = plan_datasheet_enrichment(
+            KICAD_STRUCTURAL_FIXTURE,
+            &urls(&[("C25804", "https://example.com/c25804.pdf")]),
+            false,
+        )
+        .unwrap() else {
+            panic!("expected enrichment plan");
+        };
+        let mut file = tempfile::NamedTempFile::with_suffix(".kicad_sch").unwrap();
+        file.write_all(KICAD_STRUCTURAL_FIXTURE.as_bytes()).unwrap();
+        file.flush().unwrap();
+        (file, command, planned)
+    }
+
+    fn uncertain_body(result: &CallToolResult) -> serde_json::Value {
+        assert!(result.is_error);
+        assert_eq!(
+            crate::mcp::error::extract_error_kind(result).as_deref(),
+            Some("mutation_outcome_uncertain")
+        );
+        let crate::mcp::protocol::ToolContent::Text { text } = &result.content[0] else {
+            panic!("expected a text body")
+        };
+        let body: serde_json::Value = serde_json::from_str(text).unwrap();
+        assert_eq!(body["outcome"]["status"], "uncertain");
+        assert_eq!(body["outcome"]["retry"]["safe"], false);
+        assert_eq!(body["outcome"]["retry"]["scope"], "inspect_target");
+        body
+    }
+
+    #[test]
+    fn a_failed_readback_after_enrichment_is_uncertain_and_the_file_was_written() {
+        let (file, command, planned) = structural_enrichment();
+
+        let Err(result) = commit_datasheet_plan_with(file.path(), &command, &planned, |_| {
+            Err(std::io::Error::other("injected readback failure").into())
+        })
+        .unwrap() else {
+            panic!("an unreadable committed file must not be reported as enriched");
+        };
+
+        let body = uncertain_body(&result);
+        assert!(body["error"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("injected readback failure"));
+        assert!(std::fs::read_to_string(file.path())
+            .unwrap()
+            .contains("https://example.com/c25804.pdf"));
+    }
+
+    #[test]
+    fn a_committed_enrichment_that_reads_back_differently_is_uncertain_not_stale() {
+        let (file, command, planned) = structural_enrichment();
+
+        let Err(result) = commit_datasheet_plan_with(file.path(), &command, &planned, |_| {
+            Ok(KICAD_STRUCTURAL_FIXTURE.to_owned())
+        })
+        .unwrap() else {
+            panic!("a readback without the datasheet must not be reported as enriched");
+        };
+
+        uncertain_body(&result);
+        assert_ne!(
+            std::fs::read_to_string(file.path()).unwrap(),
+            KICAD_STRUCTURAL_FIXTURE
+        );
+    }
+
+    #[test]
+    fn a_stale_enrichment_is_refused_before_any_write() {
+        let (file, command, planned) = structural_enrichment();
+        let newer = KICAD_STRUCTURAL_FIXTURE.replace("(paper \"A4\")", "(paper \"A3\")");
+        std::fs::write(file.path(), &newer).unwrap();
+
+        let Err(result) = commit_datasheet_plan_with(file.path(), &command, &planned, |_| {
+            panic!("a refused commit never reads back")
+        })
+        .unwrap() else {
+            panic!("a stale plan must be refused");
+        };
+
+        assert_eq!(
+            crate::mcp::error::extract_error_kind(&result).as_deref(),
+            Some("stale_target")
+        );
+        assert_eq!(std::fs::read_to_string(file.path()).unwrap(), newer);
     }
 
     #[test]

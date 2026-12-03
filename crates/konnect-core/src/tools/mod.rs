@@ -971,7 +971,7 @@ pub(crate) fn mutation_outcome_uncertain(
     operation: &str,
     reason: impl Into<String>,
 ) -> CallToolResult {
-    let path = path.display().to_string();
+    let path = konnect_sexp::paths::display_path(path).into_owned();
     let reason = reason.into();
     CallToolResult::error_kind(
         crate::mcp::error::ToolErrorKind::MutationOutcomeUncertain {
@@ -980,8 +980,21 @@ pub(crate) fn mutation_outcome_uncertain(
             reason: reason.clone(),
         },
         format!(
-            "{operation} committed a schematic mutation, but immediate readback did not prove the requested result. The file at '{path}' may have changed; reload and inspect it before retrying. {reason}"
+            "{operation} committed a design-file mutation, but immediate readback did not prove the requested result. The file at '{path}' may have changed; reload and inspect it before retrying. {reason}"
         ),
+    )
+}
+
+/// [`mutation_outcome_uncertain`] with the shared uncertain `outcome` block, for
+/// tool-built results that do not pass through the MCP handler's mapping.
+pub(crate) fn saved_file_uncertain(
+    path: &std::path::Path,
+    operation: &str,
+    reason: impl Into<String>,
+) -> CallToolResult {
+    crate::outcome::uncertain_saved_file(
+        mutation_outcome_uncertain(path, operation, reason),
+        konnect_sexp::paths::display_path(path),
     )
 }
 

@@ -103,6 +103,20 @@ pub fn inspect_before_retry() -> Value {
     })
 }
 
+/// Attach the single-target uncertain outcome: the saved file was written, but
+/// what it now holds was not proven, so the caller must inspect before retrying.
+pub fn uncertain_saved_file(result: CallToolResult, target: impl Into<String>) -> CallToolResult {
+    attach(
+        result,
+        json!({
+            "status": OutcomeStatus::Uncertain,
+            "target": target.into(),
+            "source": "saved_file_readback",
+            "retry": inspect_before_retry()
+        }),
+    )
+}
+
 /// Kind of a batch item whose own spec is malformed.
 pub const INVALID_ITEM: &str = "invalid_item";
 /// Kind of a batch item whose target is not in the document.
