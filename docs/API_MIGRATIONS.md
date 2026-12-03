@@ -55,6 +55,37 @@ return it without that block. The affected paths:
 Refusals before any write keep their kinds, such as `stale_target` and
 `conflict`.
 
+## Unreleased: ODB++ ZIP archives are read back before publishing (#153)
+
+`export_odb` with `compression: "zip"` (the default) now opens the archive
+kicad-cli wrote and requires a non-empty `matrix/matrix` and at least one
+non-empty `steps/<step>/profile` at the archive root, the layout KiCad 10
+writes. An archive without them, one whose `matrix/matrix` fails its CRC, or
+one that is not a readable ZIP, returns
+`isError: true` even when kicad-cli exited 0, and the archive is not
+published, so an earlier file at `output` stays as it was. Callers that
+treated a successful response as proof of an archive need no change; callers
+that received empty archives before now get an error instead.
+
+`compression: "tgz"` and `compression: "none"` are not read back yet. The
+`tgz` archive is still checked only for being a non-empty file, and `none`
+writes its tree straight into the output directory.
+
+Every kicad-cli export or check that Konnect's CLI runner starts now gets its
+own temporary directory, passed as `TMPDIR`, `TMP` and `TEMP` and removed
+after the process is reaped. If no async runtime is left to reap a cancelled
+process, the directory is kept and a warning is logged; while the runtime is
+shutting down it can instead be removed before the killed process is reaped,
+which on Windows may leave a partly deleted directory without a warning. The schematic viewer's
+own SVG renders and the kicad-cli version probe still inherit the server's
+temp directory. Because the runner creates that directory inside the server's
+own temp directory before starting kicad-cli, every runner-backed tool (exports,
+ERC, DRC) now fails with "failed to create a private temp dir for kicad-cli"
+when the server's temp directory is missing, read-only or full. Concurrent runs that shared one temp dir overwrote each other's native
+ODB++ tree and produced truncated or empty archives with exit code 0. A
+kicad-cli launched inside a sandbox with a private `/tmp` (Flatpak, or the
+Snap wrapper) may not see that directory; this setup has not been tested.
+
 ## Unreleased: one outcome for schematic batch tools (#133)
 
 These tools now return the shared `outcome` block that `batch_place_components`
