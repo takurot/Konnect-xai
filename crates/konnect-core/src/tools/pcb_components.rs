@@ -2837,6 +2837,14 @@ async fn handle_delete_component(
     Ok(CallToolResult::json(&json!({ "deleted": reference })))
 }
 
+/// What the live half of `edit_component` found before and after writing.
+enum LiveValueEdit {
+    NotFound,
+    Ambiguous,
+    Unchanged(konnect_ipc::IpcFootprint),
+    Sent,
+}
+
 async fn handle_edit_component(
     args: &serde_json::Value,
     ctx: &ToolContext,
@@ -2854,92 +2862,120 @@ async fn handle_edit_component(
         },
         Some(_) => return Ok(crate::tools::invalid_arg("value", "must be a string")),
     };
+    // Nothing to write: this is a read, and reads have their own source rule.
+    let Some(value) = value else {
+        return Ok(
+            match locate_footprint(ctx, &board, BoardSource::Auto, &reference).await? {
+                Ok(mut body) => {
+                    body["changed"] = json!(false);
+                    CallToolResult::json(&body)
+                }
+                Err(refusal) => refusal,
+            },
+        );
+    };
 
     let reference_ipc = reference.clone();
     let value_ipc = value.clone();
     let attempt = attempt_ipc_write(ctx, &board, "component edit", move |c| {
-        if let Some(value) = &value_ipc {
-            c.set_footprint_value(&reference_ipc, value)?;
+        let mut matches = c
+            .list_footprints()?
+            .into_iter()
+            .filter(|fp| fp.reference == reference_ipc);
+        let Some(current) = matches.next() else {
+            return Ok(LiveValueEdit::NotFound);
+        };
+        if matches.next().is_some() {
+            return Ok(LiveValueEdit::Ambiguous);
         }
-        Ok(())
+        if current.value == value_ipc {
+            return Ok(LiveValueEdit::Unchanged(current));
+        }
+        c.set_footprint_value(&reference_ipc, &value_ipc)?;
+        Ok(LiveValueEdit::Sent)
     })
     .await?;
     match attempt {
         BoardWrite::Refused(result) => Ok(result),
-        BoardWrite::Ipc(()) => {
-            let lookup_reference = reference.clone();
-            let read = with_board_ipc_classified(ctx, &board, move |c, _| {
-                c.get_footprint(&lookup_reference)
-            })
-            .await?;
-            match read {
-                Ok(Some(fp)) => Ok(CallToolResult::json(&json!({
-                    "reference": fp.reference,
-                    "value": fp.value,
-                    "footprint": fp.footprint,
-                    "source": "ipc"
-                }))),
-                Ok(None) if value.is_none() => Ok(reference_not_on_board(
-                    &reference,
-                    "the board open in KiCad",
-                )),
-                // The value was already sent; a readback that cannot confirm
-                // it leaves the edit's outcome unknown, not failed.
-                Ok(None) => Ok(crate::tools::ipc_uncertain_result(&format!(
-                    "the Value of '{reference}' was sent to KiCad, but the footprint was not \
-                     found when reading it back"
-                ))),
-                Err(error) if value.is_none() => Ok(CallToolResult::error(error.message())),
-                Err(error) => Ok(crate::tools::ipc_uncertain_result(&format!(
-                    "the Value of '{reference}' was sent to KiCad, but reading it back failed: \
-                     {}",
-                    error.message()
-                ))),
-            }
+        BoardWrite::Ipc(LiveValueEdit::NotFound) => Ok(reference_not_on_board(
+            &reference,
+            "the board open in KiCad",
+        )),
+        BoardWrite::Ipc(LiveValueEdit::Ambiguous) => {
+            Ok(ClosedBoardError::ReferenceAmbiguous(reference).into_result())
         }
-        BoardWrite::File(reason) => {
-            match edit_closed_board_value(&board, &reference, value.as_deref()) {
-                Ok((footprint, changed)) => Ok(CallToolResult::json(&json!({
-                    "reference": footprint.reference,
-                    "value": footprint.value,
-                    "footprint": footprint.footprint,
-                    "changed": changed,
-                    "source": "file",
-                    "fallback_reason": reason.evidence(),
-                    "warning": format!(
-                        "{} The Value is edited on the board only: update the schematic too, \
-                         or 'Update PCB from Schematic' will put the schematic's Value back.",
-                        reason.warning()
-                    )
-                }))),
-                Err(error) => Ok(error.into_result()),
-            }
+        BoardWrite::Ipc(LiveValueEdit::Unchanged(fp)) => Ok(live_edit_result(&fp, false)),
+        BoardWrite::Ipc(LiveValueEdit::Sent) => {
+            Ok(confirm_live_value(ctx, &board, &reference, &value).await?)
         }
+        BoardWrite::File(reason) => match edit_closed_board_value(&board, &reference, &value) {
+            Ok((footprint, changed)) => Ok(CallToolResult::json(&json!({
+                "reference": footprint.reference,
+                "value": footprint.value,
+                "footprint": footprint.footprint,
+                "changed": changed,
+                "source": "file",
+                "fallback_reason": reason.evidence(),
+                "warning": format!(
+                    "{} The Value is edited on the board only: update the schematic too, \
+                     or 'Update PCB from Schematic' will put the schematic's Value back.",
+                    reason.warning()
+                )
+            }))),
+            Err(error) => Ok(error.into_result()),
+        },
     }
 }
 
-/// Set (or, with `None`, just read) `reference`'s Value in the saved board.
+fn live_edit_result(fp: &konnect_ipc::IpcFootprint, changed: bool) -> CallToolResult {
+    CallToolResult::json(&json!({
+        "reference": fp.reference,
+        "value": fp.value,
+        "footprint": fp.footprint,
+        "changed": changed,
+        "source": "ipc"
+    }))
+}
+
+/// Read the live Value back after sending it. Anything short of exactly one
+/// footprint holding the requested Value leaves the outcome unknown: the
+/// write was sent and may or may not have landed.
+async fn confirm_live_value(
+    ctx: &ToolContext,
+    board: &Path,
+    reference: &str,
+    value: &str,
+) -> anyhow::Result<CallToolResult> {
+    let lookup = reference.to_string();
+    let read = with_board_ipc_classified(ctx, board, move |c, document| {
+        Ok(c.list_footprints_in(document)?
+            .into_iter()
+            .filter(|fp| fp.reference == lookup)
+            .collect::<Vec<_>>())
+    })
+    .await?;
+    let problem = match read {
+        Ok(matches) => match matches.as_slice() {
+            [fp] if fp.value == value => return Ok(live_edit_result(fp, true)),
+            [fp] => format!("KiCad reports Value {:?}", fp.value),
+            [] => "the footprint was not found".to_string(),
+            _ => "the reference now names more than one footprint".to_string(),
+        },
+        Err(error) => format!("reading it back failed: {}", error.message()),
+    };
+    Ok(crate::tools::ipc_uncertain_result(&format!(
+        "the Value {value:?} of '{reference}' was sent to KiCad, but on read-back {problem}"
+    )))
+}
+
+/// Set `reference`'s Value in the saved board.
 /// Returns the footprint as the file now holds it and whether it was written.
 fn edit_closed_board_value(
     board_path: &Path,
     reference: &str,
-    value: Option<&str>,
+    value: &str,
 ) -> Result<(pcb_saved_reads::SavedFootprint, bool), ClosedBoardError> {
     let content = read_consistent(board_path).map_err(|e| ClosedBoardError::Io(e.into()))?;
-    let Some(value) = value else {
-        return match pcb_saved_reads::find_saved_footprint(&content, reference) {
-            Ok(fp) => Ok((fp, false)),
-            Err(pcb_saved_reads::FindError::NotFound) => {
-                Err(ClosedBoardError::ReferenceNotFound(reference.to_string()))
-            }
-            Err(pcb_saved_reads::FindError::Ambiguous) => {
-                Err(ClosedBoardError::ReferenceAmbiguous(reference.to_string()))
-            }
-            Err(pcb_saved_reads::FindError::Unreadable(reason)) => {
-                Err(ClosedBoardError::Unusable(reason))
-            }
-        };
-    };
     let plan = pcb_saved_reads::plan_value_edit(&content, reference, value)?;
     match plan.updated {
         None => Ok((plan.footprint, false)),
@@ -3499,10 +3535,32 @@ async fn handle_find_component(
         Ok(source) => source,
         Err(refusal) => return Ok(refusal),
     };
-    let live_reference = reference.clone();
+    Ok(
+        match locate_footprint(ctx, &board_path, source, &reference).await? {
+            Ok(body) => CallToolResult::json(&body),
+            Err(refusal) => refusal,
+        },
+    )
+}
+
+/// Read the saved board with the same consistency guard the writers use.
+fn read_saved_board(board_path: &Path, what: &str) -> Result<String, CallToolResult> {
+    read_consistent(board_path)
+        .map_err(|error| saved_board_unreadable(board_path, what, &error.to_string()))
+}
+
+/// The one footprint carrying `reference`, from the live board or the saved
+/// file as `source` allows, as a body with provenance — or the refusal.
+async fn locate_footprint(
+    ctx: &ToolContext,
+    board_path: &Path,
+    source: BoardSource,
+    reference: &str,
+) -> anyhow::Result<Result<serde_json::Value, CallToolResult>> {
+    let live_reference = reference.to_string();
     let observation = board_source::read_board(
         ctx,
-        &board_path,
+        board_path,
         source,
         "component lookup",
         move |client, document| {
@@ -3514,42 +3572,38 @@ async fn handle_find_component(
         },
     )
     .await?;
-    match observation {
-        board_source::BoardRead::Refused(refusal) => Ok(refusal),
+    Ok(match observation {
+        board_source::BoardRead::Refused(refusal) => Err(refusal),
         board_source::BoardRead::Live(matches) => match matches.as_slice() {
-            [fp] => Ok(with_footprint_provenance(
+            [fp] => Ok(footprint_body(
                 live_footprint_json(fp),
                 true,
                 board_source::live_evidence(),
             )),
-            [] => Ok(reference_not_on_board(
-                &reference,
-                "the board open in KiCad",
-            )),
-            _ => Ok(ClosedBoardError::ReferenceAmbiguous(reference).into_result()),
+            [] => Err(reference_not_on_board(reference, "the board open in KiCad")),
+            _ => Err(ClosedBoardError::ReferenceAmbiguous(reference.to_string()).into_result()),
         },
         board_source::BoardRead::Saved(why) => {
-            let content = std::fs::read_to_string(&board_path)?;
-            match pcb_saved_reads::find_saved_footprint(&content, &reference) {
-                Ok(fp) => Ok(with_footprint_provenance(
-                    fp.to_json(),
-                    false,
-                    why.evidence(),
-                )),
+            let content = match read_saved_board(board_path, "component lookup") {
+                Ok(content) => content,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+            match pcb_saved_reads::find_saved_footprint(&content, reference) {
+                Ok(fp) => Ok(footprint_body(fp.to_json(), false, why.evidence())),
                 Err(pcb_saved_reads::FindError::NotFound) => {
-                    Ok(reference_not_on_board(&reference, "the saved board"))
+                    Err(reference_not_on_board(reference, "the saved board"))
                 }
                 Err(pcb_saved_reads::FindError::Ambiguous) => {
-                    Ok(ClosedBoardError::ReferenceAmbiguous(reference).into_result())
+                    Err(ClosedBoardError::ReferenceAmbiguous(reference.to_string()).into_result())
                 }
-                Err(pcb_saved_reads::FindError::Unreadable(reason)) => Ok(saved_board_unreadable(
-                    &board_path,
+                Err(pcb_saved_reads::FindError::Unreadable(reason)) => Err(saved_board_unreadable(
+                    board_path,
                     "component lookup",
                     &reason,
                 )),
             }
         }
-    }
+    })
 }
 
 fn reference_not_on_board(reference: &str, board: &str) -> CallToolResult {
@@ -3934,11 +3988,11 @@ fn live_footprint_json(fp: &konnect_ipc::IpcFootprint) -> serde_json::Value {
 }
 
 /// Attach `source` and the shared provenance keys to a footprint read.
-fn with_footprint_provenance(
+fn footprint_body(
     mut body: serde_json::Value,
     live: bool,
     evidence: serde_json::Value,
-) -> CallToolResult {
+) -> serde_json::Value {
     let (legacy, domain) = if live {
         ("ipc", board_source::FROM_IPC)
     } else {
@@ -3946,7 +4000,15 @@ fn with_footprint_provenance(
     };
     body["source"] = json!(legacy);
     board_source::provenance(&mut body, json!({ "footprints": domain }), evidence);
-    CallToolResult::json(&body)
+    body
+}
+
+fn with_footprint_provenance(
+    body: serde_json::Value,
+    live: bool,
+    evidence: serde_json::Value,
+) -> CallToolResult {
+    CallToolResult::json(&footprint_body(body, live, evidence))
 }
 
 fn saved_board_unreadable(board: &Path, what: &str, reason: &str) -> CallToolResult {
@@ -3984,7 +4046,10 @@ async fn handle_get_component_list(
             ))
         }
         board_source::BoardRead::Saved(why) => {
-            let content = std::fs::read_to_string(&board_path)?;
+            let content = match read_saved_board(&board_path, "component list") {
+                Ok(content) => content,
+                Err(refusal) => return Ok(refusal),
+            };
             match pcb_saved_reads::saved_footprints(&content) {
                 Ok(fps) => {
                     let items: Vec<serde_json::Value> = fps
@@ -4685,6 +4750,136 @@ mod tests {
             assert_eq!(mutations.load(std::sync::atomic::Ordering::SeqCst), 0);
             assert_eq!(std::fs::read(&board).unwrap(), before);
         }
+    }
+
+    fn live_r1(value: &str) -> prost_types::Any {
+        KiCadIpcClient::build_footprint_item(
+            "Resistor_SMD:R_0805_2012Metric",
+            "R1",
+            value,
+            &[],
+            &[],
+            &Default::default(),
+            10.0,
+            20.0,
+            0.0,
+            "F.Cu",
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn live_edit_refuses_unknown_and_duplicate_references_and_skips_equal_values() {
+        let directory = tempfile::tempdir().unwrap();
+        let board = fallback_fixture(directory.path());
+        let (server, state) = pcb_fidelity3_live_components(&board, vec![live_r1("same")]);
+        let ctx = ctx_talking_to(server.address().to_string());
+
+        let unknown =
+            handle_edit_component(&json!({"board":board,"reference":"R9","value":"1k"}), &ctx)
+                .await
+                .unwrap();
+        assert_eq!(
+            crate::mcp::error::extract_error_kind(&unknown).as_deref(),
+            Some("invalid_argument"),
+            "{}",
+            result_text(&unknown)
+        );
+
+        let equal = handle_edit_component(
+            &json!({"board":board,"reference":"R1","value":"same"}),
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert!(!equal.is_error, "{}", result_text(&equal));
+        assert_eq!(parsed(&equal)["changed"], false);
+        assert_eq!(parsed(&equal)["source"], "ipc");
+
+        let read = handle_edit_component(&json!({"board":board,"reference":"R1"}), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(parsed(&read)["changed"], false);
+        assert_eq!(parsed(&read)["value"], "same");
+        assert!(state.lock().unwrap().writes.is_empty());
+
+        let directory = tempfile::tempdir().unwrap();
+        let board = fallback_fixture(directory.path());
+        let (server, state) =
+            pcb_fidelity3_live_components(&board, vec![live_r1("a"), live_r1("b")]);
+        let ctx = ctx_talking_to(server.address().to_string());
+        let duplicate =
+            handle_edit_component(&json!({"board":board,"reference":"R1","value":"c"}), &ctx)
+                .await
+                .unwrap();
+        assert_eq!(
+            crate::mcp::error::extract_error_kind(&duplicate).as_deref(),
+            Some("invalid_argument"),
+            "{}",
+            result_text(&duplicate)
+        );
+        assert!(state.lock().unwrap().writes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn live_edit_that_kicad_ignores_is_uncertain_not_success() {
+        use konnect_ipc::gen::kiapi;
+        let directory = tempfile::tempdir().unwrap();
+        let board = fallback_fixture(directory.path());
+        let item = live_r1("before");
+        let server = crate::tools::pcb_board::board_mock::spawn_kicad_holding_board(
+            &board,
+            move |command| {
+                if command.type_url.ends_with("GetItems") {
+                    Some(konnect_ipc::builders::pack_any(
+                        &kiapi::common::commands::GetItemsResponse {
+                            status: kiapi::common::types::ItemRequestStatus::IrsOk as i32,
+                            items: vec![item.clone()],
+                            ..Default::default()
+                        },
+                        "kiapi.common.commands.GetItemsResponse",
+                    ))
+                } else if command.type_url.ends_with("UpdateItems") {
+                    // Acknowledge every item, but keep serving the old value.
+                    let request =
+                        kiapi::common::commands::UpdateItems::decode(command.value.as_slice())
+                            .unwrap();
+                    let updated_items = request
+                        .items
+                        .into_iter()
+                        .map(|item| kiapi::common::commands::ItemUpdateResult {
+                            status: Some(kiapi::common::commands::ItemStatus {
+                                code: kiapi::common::commands::ItemStatusCode::IscOk as i32,
+                                error_message: String::new(),
+                            }),
+                            item: Some(item),
+                        })
+                        .collect();
+                    Some(konnect_ipc::builders::pack_any(
+                        &kiapi::common::commands::UpdateItemsResponse {
+                            status: kiapi::common::types::ItemRequestStatus::IrsOk as i32,
+                            updated_items,
+                            ..Default::default()
+                        },
+                        "kiapi.common.commands.UpdateItemsResponse",
+                    ))
+                } else {
+                    None
+                }
+            },
+        );
+        let ctx = ctx_talking_to(server.address().to_string());
+        let result = handle_edit_component(
+            &json!({"board":board,"reference":"R1","value":"after"}),
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert!(result.is_error, "{}", result_text(&result));
+        assert_eq!(
+            crate::mcp::error::extract_error_kind(&result).as_deref(),
+            Some("ipc_outcome_unknown")
+        );
     }
 
     #[tokio::test]

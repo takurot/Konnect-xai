@@ -1254,6 +1254,18 @@ fn unreadable_saved_board(board: &Path, what: &str, reason: &str) -> CallToolRes
     ))
 }
 
+/// The optional `net_name` / `layer` filters of `query_traces`.
+pub(crate) fn trace_filters(
+    args: &serde_json::Value,
+) -> Result<(Option<String>, Option<String>), CallToolResult> {
+    let filter = |field: &str| match args.get(field) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(value)) => Ok(Some(value.clone())),
+        Some(_) => Err(invalid_arg(field, "must be a string")),
+    };
+    Ok((filter("net_name")?, filter("layer")?))
+}
+
 async fn handle_query_traces(
     args: &serde_json::Value,
     ctx: &ToolContext,
@@ -1263,8 +1275,10 @@ async fn handle_query_traces(
         Ok(source) => source,
         Err(refusal) => return Ok(refusal),
     };
-    let net = args["net_name"].as_str().map(String::from);
-    let layer = args["layer"].as_str().map(String::from);
+    let (net, layer) = match trace_filters(args) {
+        Ok(filters) => filters,
+        Err(refusal) => return Ok(refusal),
+    };
 
     let (live_net, live_layer) = (net.clone(), layer.clone());
     let observation = board_source::read_board(
@@ -1283,7 +1297,7 @@ async fn handle_query_traces(
                 .map(|t| {
                     json!({
                         "uuid": t.uuid,
-                        "net": t.net_name, "layer": t.layer, "width": t.width,
+                        "net": t.net_name, "layer": t.layer, "width": round6(t.width),
                         "x1": round6(t.start.x), "y1": round6(t.start.y),
                         "x2": round6(t.end.x),   "y2": round6(t.end.y)
                     })
@@ -1297,7 +1311,16 @@ async fn handle_query_traces(
             ))
         }
         board_source::BoardRead::Saved(why) => {
-            let content = std::fs::read_to_string(&board_path)?;
+            let content = match konnect_sexp::writer::read_consistent(&board_path) {
+                Ok(content) => content,
+                Err(error) => {
+                    return Ok(unreadable_saved_board(
+                        &board_path,
+                        "trace list",
+                        &error.to_string(),
+                    ))
+                }
+            };
             match super::pcb_saved_reads::saved_traces(&content, net.as_deref(), layer.as_deref()) {
                 Ok((items, skipped)) => Ok(with_routing_provenance(
                     json!({ "count": items.len(), "traces": items, "skipped_count": skipped }),
@@ -1343,7 +1366,16 @@ async fn handle_get_nets_list(
             ))
         }
         board_source::BoardRead::Saved(why) => {
-            let content = std::fs::read_to_string(&board_path)?;
+            let content = match konnect_sexp::writer::read_consistent(&board_path) {
+                Ok(content) => content,
+                Err(error) => {
+                    return Ok(unreadable_saved_board(
+                        &board_path,
+                        "net list",
+                        &error.to_string(),
+                    ))
+                }
+            };
             match super::pcb_saved_reads::saved_nets(&content) {
                 Ok(nets) => {
                     let items: Vec<serde_json::Value> = nets

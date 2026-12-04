@@ -502,3 +502,78 @@ async fn edit_component_refuses_the_file_while_an_editor_lock_is_present() {
     assert!(result.is_error, "{}", text(&result));
     assert_eq!(scene.saved(), before);
 }
+
+// ─── Handler-level guards ───────────────────────────────────────────────────
+
+fn duplicate_r1(board: &str) -> String {
+    let start = board.find("\t(footprint").unwrap();
+    let end = start + board[start..].find("\n\t(footprint").unwrap() + 1;
+    let block = &board[start..end];
+    board.replacen(block, &format!("{block}{block}"), 1)
+}
+
+#[tokio::test]
+async fn duplicate_references_are_refused_by_find_and_edit() {
+    let scene = Scene::closed().await;
+    std::fs::write(&scene.board, duplicate_r1(&scene.saved())).unwrap();
+    let before = scene.saved();
+    for (tool, args) in [
+        ("find_component", json!({ "reference": "R1" })),
+        (
+            "edit_component",
+            json!({ "reference": "R1", "value": "1k" }),
+        ),
+    ] {
+        let result = scene.call(tool, args).await;
+        assert!(result.is_error, "{tool}: {}", text(&result));
+        assert_eq!(
+            error_kind(&result).as_deref(),
+            Some("invalid_argument"),
+            "{tool}"
+        );
+    }
+    assert_eq!(scene.saved(), before);
+}
+
+#[tokio::test]
+async fn a_footprint_without_a_value_field_is_refused_without_writing() {
+    let scene = Scene::closed().await;
+    let saved = scene.saved();
+    let start = saved.find("\t\t(property \"Value\" \"10k\"").unwrap();
+    let end = start + saved[start..].find("\n\t\t(property").unwrap() + 1;
+    std::fs::write(
+        &scene.board,
+        format!("{}{}", &saved[..start], &saved[end..]),
+    )
+    .unwrap();
+    let before = scene.saved();
+    let listed = scene.body("get_component_list", json!({})).await;
+    assert!(listed["components"][0]["value"].is_null(), "{listed}");
+    let result = scene
+        .call(
+            "edit_component",
+            json!({ "reference": "R1", "value": "1k" }),
+        )
+        .await;
+    assert!(result.is_error);
+    assert!(
+        text(&result).contains("no Value field"),
+        "{}",
+        text(&result)
+    );
+    assert_eq!(scene.saved(), before);
+}
+
+#[test]
+fn trace_filters_of_the_wrong_type_are_invalid_arguments() {
+    for (field, value) in [("net_name", json!(3)), ("layer", json!(["F.Cu"]))] {
+        let mut args = json!({ "board": "b.kicad_pcb" });
+        args[field] = value;
+        let refusal = crate::tools::pcb_routing::trace_filters(&args).unwrap_err();
+        assert_eq!(error_kind(&refusal).as_deref(), Some("invalid_argument"));
+    }
+    let (net, layer) =
+        crate::tools::pcb_routing::trace_filters(&json!({ "net_name": "A", "layer": null }))
+            .unwrap();
+    assert_eq!((net.as_deref(), layer), (Some("A"), None));
+}

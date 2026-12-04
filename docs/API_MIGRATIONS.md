@@ -30,7 +30,15 @@ than KiCad's first open one. Differences on the file path:
 check when no live KiCad holds the board, returning `source: "file"`,
 `changed`, `fallback_reason` and `warning`. A `value` that is not a string, or
 that contains control characters, is now `invalid_argument` (a non-string was
-silently ignored before). Only the Value is editable in file mode.
+silently ignored before). Only the Value is editable in file mode. On both
+paths: an unknown or duplicated reference is `invalid_argument` without a
+write, an unchanged Value writes nothing and reports `changed: false`, and a
+call without `value` is a read that follows the `get_component_list` source
+rule. On the live path, a read-back that does not show the requested Value is
+now `ipc_outcome_unknown` with `retry_safe: false` instead of success.
+`query_traces` refuses a non-string `net_name` or `layer` as
+`invalid_argument`, and its live `width` is rounded to six decimals like the
+file path.
 
 `place_component` accepts an optional `value`; without it the Value is still
 the footprint name.
