@@ -3,6 +3,38 @@
 Konnect's tool schemas are public API. This file records intentional argument
 removals and the supported replacement workflow.
 
+## Unreleased: closed-board PCB reads and Value edits (#134)
+
+`get_component_list`, `find_component`, `query_traces` and `get_nets_list`
+now answer from the saved `.kicad_pcb` when no live KiCad holds the board,
+instead of failing with "KiCAD must be running". They take the same optional
+`board_source` (`auto`, `live`, `saved`) as `get_board_extents`, and every
+answer carries `source` (`ipc` or `file`) plus `sources` and
+`source_evidence`. The live path now addresses the requested board rather
+than KiCad's first open one. Differences on the file path:
+
+- `get_component_list` / `find_component`: `value` is `null` when a
+  footprint has no Value field. A footprint whose position cannot be read
+  refuses the whole read instead of reporting zeros.
+- `find_component`: a reference that is not on the board is now
+  `invalid_argument` with field `reference` on both paths, and a reference
+  that appears on more than one footprint is refused on both paths.
+- `query_traces`: straight segments only, as on the live path; `uuid` is
+  `null` for a segment without one, and `skipped_count` counts malformed
+  segments left out.
+- `get_nets_list`: `netcode` is `null` on KiCad 10 files, which store no net
+  numbers. The unconnected pseudo-net (empty name) is no longer listed on
+  either path.
+
+`edit_component` now edits the Value of a closed board file with a revision
+check when no live KiCad holds the board, returning `source: "file"`,
+`changed`, `fallback_reason` and `warning`. A `value` that is not a string, or
+that contains control characters, is now `invalid_argument` (a non-string was
+silently ignored before). Only the Value is editable in file mode.
+
+`place_component` accepts an optional `value`; without it the Value is still
+the footprint name.
+
 ## Unreleased: schematic tool reloads after a write are uncertain (#196)
 
 These tools reload or re-read the schematic after their write has landed. A

@@ -183,33 +183,43 @@ pub fn tools() -> Vec<ToolDef> {
         .with_board_access(crate::tools::BoardAccess::LiveOnly),
         tool!(
             "query_traces",
-            "List trace segments on the board, optionally filtered by net and/or layer. \
-             Each result includes the track's UUID, which delete_trace takes.",
+            "List straight trace segments on the board (not arcs or vias), optionally filtered \
+             by exact net and/or layer name. Each result includes the track's UUID, which \
+             delete_trace takes. Reads the board open in KiCad and falls back to the saved file \
+             when no live KiCad holds it ('board_source' selects; 'source' and \
+             'source_evidence' say which was read). From the file, 'uuid' is null for a segment \
+             without one, and 'skipped_count' counts malformed segments left out.",
             json!({
                 "type": "object",
                 "properties": {
                     "board":    { "type": "string" },
                     "net_name": { "type": "string", "description": "Filter by net (optional)" },
-                    "layer":    { "type": "string", "description": "Filter by layer (optional)" }
+                    "layer":    { "type": "string", "description": "Filter by layer (optional)" },
+                    "board_source": board_source::board_source_schema()
                 },
                 "required": ["board"]
             }),
             |args, ctx| async move { handle_query_traces(args, ctx).await }
         )
-        .with_board_access(crate::tools::BoardAccess::LiveOnly),
+        .with_board_access(crate::tools::BoardAccess::LivePreferredWithFallback),
         tool!(
             "get_nets_list",
-            "Return all nets defined on the PCB via KiCAD IPC.",
+            "Return every net on the PCB with its name and net number, excluding KiCad's \
+             unconnected pseudo-net. Reads the board open in KiCad and falls back to the saved \
+             file when no live KiCad holds it ('board_source' selects; 'source' and \
+             'source_evidence' say which was read). A KiCad 10 file stores no net numbers, so \
+             'netcode' is null there.",
             json!({
                 "type": "object",
                 "properties": {
-                    "board": { "type": "string" }
+                    "board": { "type": "string" },
+                    "board_source": board_source::board_source_schema()
                 },
                 "required": ["board"]
             }),
             |args, ctx| async move { handle_get_nets_list(args, ctx).await }
         )
-        .with_board_access(crate::tools::BoardAccess::LiveOnly),
+        .with_board_access(crate::tools::BoardAccess::LivePreferredWithFallback),
         tool!(
             "modify_trace",
             "Modify a trace segment by deleting and re-adding it with new parameters.",
@@ -1220,46 +1230,137 @@ mod delete_trace_tests {
     }
 }
 
+/// Attach `source` and the shared provenance keys to a routing read.
+fn with_routing_provenance(
+    mut body: serde_json::Value,
+    domain: &str,
+    live: bool,
+    evidence: serde_json::Value,
+) -> CallToolResult {
+    let (legacy, origin) = if live {
+        ("ipc", board_source::FROM_IPC)
+    } else {
+        ("file", board_source::FROM_SAVED_BOARD)
+    };
+    body["source"] = json!(legacy);
+    board_source::provenance(&mut body, json!({ domain: origin }), evidence);
+    CallToolResult::json(&body)
+}
+
+fn unreadable_saved_board(board: &Path, what: &str, reason: &str) -> CallToolResult {
+    CallToolResult::error(format!(
+        "The {what} could not be read from the saved board '{}': {reason}.",
+        board.display()
+    ))
+}
+
 async fn handle_query_traces(
     args: &serde_json::Value,
     ctx: &ToolContext,
 ) -> anyhow::Result<CallToolResult> {
+    let board_path = get_path(args, "board")?;
+    let source = match BoardSource::from_args(args) {
+        Ok(source) => source,
+        Err(refusal) => return Ok(refusal),
+    };
     let net = args["net_name"].as_str().map(String::from);
     let layer = args["layer"].as_str().map(String::from);
 
-    let tracks = ipc!(ctx, args, |c| {
-        c.get_tracks(net.as_deref(), layer.as_deref())
-    });
-
-    let items: Vec<serde_json::Value> = tracks
-        .iter()
-        .map(|t| {
-            json!({
-                "uuid": t.uuid,
-                "net": t.net_name, "layer": t.layer, "width": t.width,
-                "x1": round6(t.start.x), "y1": round6(t.start.y),
-                "x2": round6(t.end.x),   "y2": round6(t.end.y)
-            })
-        })
-        .collect();
-
-    Ok(CallToolResult::json(
-        &json!({ "count": items.len(), "traces": items }),
-    ))
+    let (live_net, live_layer) = (net.clone(), layer.clone());
+    let observation = board_source::read_board(
+        ctx,
+        &board_path,
+        source,
+        "trace list",
+        move |c, document| c.get_tracks_in(document, live_net.as_deref(), live_layer.as_deref()),
+    )
+    .await?;
+    match observation {
+        board_source::BoardRead::Refused(refusal) => Ok(refusal),
+        board_source::BoardRead::Live(tracks) => {
+            let items: Vec<serde_json::Value> = tracks
+                .iter()
+                .map(|t| {
+                    json!({
+                        "uuid": t.uuid,
+                        "net": t.net_name, "layer": t.layer, "width": t.width,
+                        "x1": round6(t.start.x), "y1": round6(t.start.y),
+                        "x2": round6(t.end.x),   "y2": round6(t.end.y)
+                    })
+                })
+                .collect();
+            Ok(with_routing_provenance(
+                json!({ "count": items.len(), "traces": items }),
+                "traces",
+                true,
+                board_source::live_evidence(),
+            ))
+        }
+        board_source::BoardRead::Saved(why) => {
+            let content = std::fs::read_to_string(&board_path)?;
+            match super::pcb_saved_reads::saved_traces(&content, net.as_deref(), layer.as_deref()) {
+                Ok((items, skipped)) => Ok(with_routing_provenance(
+                    json!({ "count": items.len(), "traces": items, "skipped_count": skipped }),
+                    "traces",
+                    false,
+                    why.evidence(),
+                )),
+                Err(reason) => Ok(unreadable_saved_board(&board_path, "trace list", &reason)),
+            }
+        }
+    }
 }
 
 async fn handle_get_nets_list(
     args: &serde_json::Value,
     ctx: &ToolContext,
 ) -> anyhow::Result<CallToolResult> {
-    let nets = ipc!(ctx, args, |c| c.get_nets());
-    let items: Vec<serde_json::Value> = nets
-        .iter()
-        .map(|n| json!({ "name": n.name, "netcode": n.netcode }))
-        .collect();
-    Ok(CallToolResult::json(
-        &json!({ "count": items.len(), "nets": items }),
-    ))
+    let board_path = get_path(args, "board")?;
+    let source = match BoardSource::from_args(args) {
+        Ok(source) => source,
+        Err(refusal) => return Ok(refusal),
+    };
+    let observation =
+        board_source::read_board(ctx, &board_path, source, "net list", |c, document| {
+            c.get_nets_in(document)
+        })
+        .await?;
+    match observation {
+        board_source::BoardRead::Refused(refusal) => Ok(refusal),
+        board_source::BoardRead::Live(nets) => {
+            // KiCad lists its unconnected pseudo-net under an empty name. It
+            // is not a net a user has, and the saved-file reader omits it too.
+            let items: Vec<serde_json::Value> = nets
+                .iter()
+                .filter(|n| !n.name.is_empty())
+                .map(|n| json!({ "name": n.name, "netcode": n.netcode }))
+                .collect();
+            Ok(with_routing_provenance(
+                json!({ "count": items.len(), "nets": items }),
+                "nets",
+                true,
+                board_source::live_evidence(),
+            ))
+        }
+        board_source::BoardRead::Saved(why) => {
+            let content = std::fs::read_to_string(&board_path)?;
+            match super::pcb_saved_reads::saved_nets(&content) {
+                Ok(nets) => {
+                    let items: Vec<serde_json::Value> = nets
+                        .iter()
+                        .map(|(name, code)| json!({ "name": name, "netcode": code }))
+                        .collect();
+                    Ok(with_routing_provenance(
+                        json!({ "count": items.len(), "nets": items }),
+                        "nets",
+                        false,
+                        why.evidence(),
+                    ))
+                }
+                Err(reason) => Ok(unreadable_saved_board(&board_path, "net list", &reason)),
+            }
+        }
+    }
 }
 
 async fn handle_modify_trace(
