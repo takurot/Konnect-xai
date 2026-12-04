@@ -256,7 +256,12 @@ pub fn tools() -> Vec<ToolDef> {
              Reference property and the instances block, then reads the file back; every count \
              in the response comes from that readback. Numbers used on the project's other \
              sheets are reserved through its sheet tree ('other_sheets_consulted'); duplicates \
-             already spread across sheets are not detected here. Other unannotated files are reported and stay untouched. Konnect's own implementation \
+             already spread across sheets are not detected here. If one of those sheets or the \
+             project file changes before the write, or an interrupted Konnect transaction is \
+             pending on one of them, this annotation is not written and a retryable 'conflict' \
+             asks for the call to be run again with the same arguments; repeat while it is \
+             returned. Other unannotated files are reported and stay untouched. Konnect's own \
+             implementation \
              — kicad-cli has no annotate command. dry_run returns the plan without writing.",
             json!({
                 "type": "object",

@@ -332,10 +332,16 @@ fn commit_file_transaction_with(
 ) -> Result<TransactionCommit, SexpError> {
     let root = canonical_directory(journal_directory)?;
     recover_journals(&root, steps).map_err(earlier_transaction)?;
+    #[cfg(test)]
+    AFTER_RECOVERY_SCAN.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().as_mut() {
+            hook();
+        }
+    });
     let entries = normalize_transitions(&root, transitions)?;
     let dependencies = dependencies
         .into_iter()
-        .map(|(path, expected)| Ok((root.join(path).canonicalize()?, expected)))
+        .map(|(path, expected)| Ok((canonical_dependency(&root.join(path))?, expected)))
         .collect::<Result<Vec<_>, SexpError>>()?;
     let id = uuid::Uuid::new_v4().to_string();
     let journal = Journal {
@@ -344,13 +350,14 @@ fn commit_file_transaction_with(
         entries,
     };
     let journal_path = journal_path(&root, &id);
-    let _locks = lock_paths(
-        journal
-            .entries
-            .iter()
-            .map(|entry| root.join(&entry.path))
-            .chain(dependencies.iter().map(|(path, _)| path.clone())),
-    )?;
+    let locked: std::collections::BTreeSet<PathBuf> = journal
+        .entries
+        .iter()
+        .map(|entry| root.join(&entry.path))
+        .chain(dependencies.iter().map(|(path, _)| path.clone()))
+        .collect();
+    let _locks = lock_paths(locked.iter().cloned())?;
+    ensure_no_interrupted_journal_names(&root, &locked)?;
     ensure_entries_are_closed(&root, &journal.entries)?;
     verify_before_images(&root, &journal_path, &journal.entries)?;
     for (path, expected) in dependencies {
@@ -405,7 +412,7 @@ fn recover_journals(
     let journals = active_journal_paths(root)?;
     let mut outcomes = Vec::with_capacity(journals.len());
     for path in journals {
-        outcomes.push(recover_journal(root, &path, steps)?);
+        outcomes.extend(recover_journal(root, &path, steps)?);
     }
     Ok(outcomes)
 }
@@ -446,13 +453,16 @@ pub fn recover_file_transaction(
     let root = canonical_directory(journal_directory.as_ref())?;
     validate_transaction_id(id)?;
     let path = journal_path(&root, id);
-    if !path.is_file() {
-        return Err(SexpError::InvalidValue(format!(
+    let not_found = || {
+        SexpError::InvalidValue(format!(
             "transaction journal '{id}' was not found in {}",
             root.display()
-        )));
+        ))
+    };
+    if !path.is_file() {
+        return Err(not_found());
     }
-    recover_journal(&root, &path, &mut JournalSteps::real(&mut |_| {}))
+    recover_journal(&root, &path, &mut JournalSteps::real(&mut |_| {}))?.ok_or_else(not_found)
 }
 
 /// Make one unrecoverable journal inactive without modifying any target file.
@@ -519,13 +529,38 @@ pub fn abandon_file_transaction(
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    static AFTER_JOURNAL_READ: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+    static AFTER_RECOVERY_SCAN: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// `None` when the journal's own commit or another recovery finished it first:
+/// a commit removes its journal before releasing the locks this waits on.
 fn recover_journal(
     root: &Path,
     journal_path: &Path,
     steps: &mut JournalSteps,
-) -> Result<RecoveryOutcome, SexpError> {
-    let journal = read_validated_journal(root, journal_path)?;
+) -> Result<Option<RecoveryOutcome>, SexpError> {
+    let journal = match read_validated_journal(root, journal_path) {
+        Ok(journal) => journal,
+        Err(SexpError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(None)
+        }
+        Err(error) => return Err(error),
+    };
+    #[cfg(test)]
+    AFTER_JOURNAL_READ.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().as_mut() {
+            hook();
+        }
+    });
     let _locks = lock_entries(root, &journal.entries)?;
+    if current_content(journal_path)?.is_none() {
+        return Ok(None);
+    }
     ensure_entries_are_closed(root, &journal.entries)?;
     let mut pending = Vec::new();
     for entry in &journal.entries {
@@ -551,10 +586,10 @@ fn recover_journal(
         steps,
         Journaled::Earlier,
     )?;
-    Ok(RecoveryOutcome {
+    Ok(Some(RecoveryOutcome {
         id: journal.id,
         completed_files,
-    })
+    }))
 }
 
 /// Apply, verify and retire a persisted journal.
@@ -970,6 +1005,55 @@ fn persist_journal(path: &Path, journal: &Journal) -> Result<(), SexpError> {
     write_new_atomic_unlocked_private(path, &source)
 }
 
+/// A commit that persisted its journal after this call's recovery scan and then
+/// failed leaves a journal recovery would replay later, over a result planned
+/// without it. While the locks are held no live commit can own such a journal.
+fn ensure_no_interrupted_journal_names(
+    root: &Path,
+    locked: &std::collections::BTreeSet<PathBuf>,
+) -> Result<(), SexpError> {
+    for journal_path in active_journal_paths(root)? {
+        let journal = match read_validated_journal(root, &journal_path) {
+            Ok(journal) => journal,
+            Err(SexpError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        if let Some(path) = journal
+            .entries
+            .iter()
+            .map(|entry| root.join(&entry.path))
+            .find(|path| locked.contains(path))
+        {
+            return Err(SexpError::Conflict { path });
+        }
+    }
+    Ok(())
+}
+
+/// A dependency deleted since it was read must still reach the content check,
+/// which reports it as a conflict instead of an I/O failure.
+fn canonical_dependency(path: &Path) -> Result<PathBuf, SexpError> {
+    match path.canonicalize() {
+        Ok(path) => Ok(path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let parent = path.parent().unwrap_or_else(|| Path::new("."));
+            let name = path.file_name().ok_or_else(|| {
+                SexpError::InvalidValue(format!("dependency has no file name: {}", path.display()))
+            })?;
+            match parent.canonicalize() {
+                Ok(parent) => Ok(parent.join(name)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    Err(SexpError::Conflict {
+                        path: path.to_path_buf(),
+                    })
+                }
+                Err(error) => Err(error.into()),
+            }
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
 fn remove_journal(path: &Path) -> Result<(), SexpError> {
     std::fs::remove_file(path)?;
     sync_parent_directory(path.parent().unwrap_or_else(|| Path::new(".")))
@@ -1266,6 +1350,152 @@ mod tests {
         assert_eq!(std::fs::read_to_string(parent).unwrap(), "after");
         assert_eq!(std::fs::read_to_string(history).unwrap(), replacement);
         assert!(!active_journal.exists());
+    }
+
+    #[test]
+    fn recovery_skips_a_journal_its_commit_finished_while_recovery_waited() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let root = directory.path().canonicalize().unwrap();
+        let target = root.join("a.kicad_sch");
+        std::fs::write(&target, "a after").expect("write applied target");
+        let journal = Journal {
+            version: JOURNAL_VERSION,
+            id: "finishing-commit".to_owned(),
+            entries: vec![JournalEntry {
+                path: PathBuf::from("a.kicad_sch"),
+                expected: Some("a before".to_owned()),
+                replacement: "a after".to_owned(),
+            }],
+        };
+        let journal_path = journal_path(&root, &journal.id);
+        persist_journal(&journal_path, &journal).expect("persist in-flight journal");
+        let held = lock_paths(std::iter::once(target.clone())).expect("commit holds its lock");
+
+        let (read, journal_was_read) = std::sync::mpsc::channel();
+        let recovery = std::thread::spawn({
+            let root = root.clone();
+            move || {
+                AFTER_JOURNAL_READ.with(|hook| {
+                    *hook.borrow_mut() = Some(Box::new(move || read.send(()).unwrap()));
+                });
+                recover_file_transactions(&root)
+            }
+        });
+        journal_was_read.recv().expect("recovery read the journal");
+        remove_journal(&journal_path).expect("commit removes its journal");
+        drop(held);
+
+        let outcomes = recovery
+            .join()
+            .unwrap()
+            .expect("a finished journal is not an error");
+        assert!(outcomes.is_empty(), "{outcomes:?}");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "a after");
+    }
+
+    #[test]
+    fn recovery_skips_a_journal_removed_before_it_was_read() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let root = directory.path().canonicalize().unwrap();
+
+        let outcome = recover_journal(
+            &root,
+            &journal_path(&root, "already-finished"),
+            &mut JournalSteps::real(&mut |_| {}),
+        )
+        .expect("a finished journal is not an error");
+
+        assert_eq!(outcome, None);
+    }
+
+    #[test]
+    fn a_journal_interrupted_after_the_recovery_scan_blocks_a_commit_that_reads_its_file() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let root = directory.path().canonicalize().unwrap();
+        let a = root.join("a.kicad_sch");
+        let b = root.join("b.kicad_sch");
+        std::fs::write(&a, "a before").expect("write a");
+        std::fs::write(&b, "b before").expect("write b");
+        let interrupted = Journal {
+            version: JOURNAL_VERSION,
+            id: "interrupted-sibling".to_owned(),
+            entries: vec![JournalEntry {
+                path: PathBuf::from("b.kicad_sch"),
+                expected: Some("b before".to_owned()),
+                replacement: "b after".to_owned(),
+            }],
+        };
+        let interrupted_path = journal_path(&root, &interrupted.id);
+        AFTER_RECOVERY_SCAN.with(|hook| {
+            let path = interrupted_path.clone();
+            *hook.borrow_mut() = Some(Box::new(move || {
+                persist_journal(&path, &interrupted).expect("sibling persists, then fails");
+            }));
+        });
+
+        let error = commit_file_transaction_with_dependencies(
+            &root,
+            vec![FileTransition::replace(&a, "a before", "a after")],
+            vec![(b.clone(), "b before".to_owned())],
+        )
+        .expect_err("the interrupted sibling would later change b");
+        AFTER_RECOVERY_SCAN.with(|hook| hook.borrow_mut().take());
+
+        assert!(
+            matches!(&error, SexpError::Conflict { path } if path == &b),
+            "{error:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "a before");
+        assert_eq!(
+            active_journal_paths(&root).unwrap(),
+            vec![interrupted_path],
+            "only the sibling's journal remains, for the next recovery"
+        );
+    }
+
+    #[test]
+    fn a_dependency_whose_directory_is_gone_is_a_conflict() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let root = directory.path().canonicalize().unwrap();
+        let target = root.join("a.kicad_sch");
+        std::fs::write(&target, "a before").expect("write target");
+        let gone = root.join("sub").join("b.kicad_sch");
+
+        let error = commit_file_transaction_with_dependencies(
+            &root,
+            vec![FileTransition::replace(&target, "a before", "a after")],
+            vec![(gone.clone(), "b before".to_owned())],
+        )
+        .expect_err("the planned dependency's directory is gone");
+
+        assert!(
+            matches!(&error, SexpError::Conflict { path } if path == &gone),
+            "{error:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "a before");
+        assert!(active_journal_paths(&root).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_deleted_dependency_is_a_conflict_and_writes_nothing() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let root = directory.path().canonicalize().unwrap();
+        let target = root.join("a.kicad_sch");
+        std::fs::write(&target, "a before").expect("write target");
+
+        let error = commit_file_transaction_with_dependencies(
+            &root,
+            vec![FileTransition::replace(&target, "a before", "a after")],
+            vec![(root.join("b.kicad_sch"), "b before".to_owned())],
+        )
+        .expect_err("the planned dependency is gone");
+
+        assert!(
+            matches!(&error, SexpError::Conflict { path } if path.ends_with("b.kicad_sch")),
+            "{error:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "a before");
+        assert!(active_journal_paths(&root).unwrap().is_empty());
     }
 
     #[test]
