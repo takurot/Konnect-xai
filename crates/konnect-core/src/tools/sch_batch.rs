@@ -896,7 +896,7 @@ async fn handle_batch_place_components(
                 ),
             ));
         }
-        let committed = match super::sch_components::load_committed_component_schematic(&sch_path) {
+        let committed = match super::load_committed_schematic(&sch_path) {
             Ok(committed) => committed,
             Err(error) => {
                 let result = super::mutation_outcome_uncertain(
@@ -1361,7 +1361,7 @@ async fn handle_bulk_move(
         &sch_path,
         "bulk_move_schematic_components",
         &carried,
-    )? {
+    ) {
         Ok(moved) => moved,
         Err(error) => return Ok(error),
     };
