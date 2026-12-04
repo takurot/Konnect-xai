@@ -30,6 +30,24 @@ candidate `.kicad_pcb` or DRC report is made. On success the response adds
 violations for each rule (for example `via_dangling`). The width check runs
 before any change. The final DRC still judges everything else.
 
+## Unreleased: concurrent annotation conflicts (#165)
+
+`annotate_schematic` now writes only while every sheet and the `.kicad_pro`
+it read to plan its numbers still hold the same text. Two sessions that
+annotate different sheets of one project at the same time no longer both save
+the same reference. When another write changed one of those files after the
+call planned, the call returns `isError: true` with `error_kind: "conflict"`,
+the changed file in `paths`, `outcome.status: "failed"`, and
+`outcome.retry = {safe: true, scope: "whole_request", ...}`. That annotation
+was not written; run `annotate_schematic` again with the same arguments, and repeat while it returns this conflict (a pending interrupted transaction takes one extra run).
+
+Successful responses are unchanged. Other persistence failures still return
+`mutation_outcome_uncertain` with `inspect_before_retry`. Annotation now also
+completes or refuses on an interrupted Konnect transaction journal before it
+writes. The journal lives in the project directory, or in the schematic's own
+directory for a loose schematic or a sheet stored outside the project
+directory.
+
 ## Unreleased: failures after a committed write are uncertain (#182)
 
 A failure that happens after a design file was already replaced or created
