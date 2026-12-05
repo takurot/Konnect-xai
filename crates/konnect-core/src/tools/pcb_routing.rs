@@ -646,6 +646,72 @@ async fn read_specctra_inputs(
     Ok(Ok((ses_path, ses_source, manifest_source)))
 }
 
+/// The board minimum track width that KiCad DRC's `track_width` rule
+/// enforces, as recorded in the board's saved project.
+#[derive(Debug, Clone, serde::Serialize)]
+struct TrackWidthBasis {
+    min_track_width_mm: f64,
+    source: std::path::PathBuf,
+    setting: &'static str,
+    scope: &'static str,
+}
+
+/// KiCad's IPC API exposes no board design rules (`BoardDesignRules` is an
+/// empty message in KiCad 10), so the minimum is read from the saved project
+/// beside the board. A missing or malformed value refuses the import rather
+/// than letting an unknown minimum pass as "no minimum".
+async fn board_track_width_basis(
+    board: &Path,
+    operation: &str,
+) -> Result<TrackWidthBasis, CallToolResult> {
+    let source = board.with_extension("kicad_pro");
+    match super::design_review::saved_project_min_track_width(board).await {
+        Ok(min_track_width_mm) => Ok(TrackWidthBasis {
+            min_track_width_mm,
+            source,
+            setting: crate::specctra_ses::MIN_TRACK_WIDTH_SETTING,
+            scope: "saved project; unsaved Board Setup edits in the live editor are not visible over IPC",
+        }),
+        Err(error) => {
+            let reasons = vec![format!(
+                "cannot determine the board minimum track width ({}): {error:#}; KiCad would fall back to a built-in default that its IPC API does not expose, so Konnect will not guess it; save the project in KiCad so {} records a numeric {}",
+                crate::specctra_ses::MIN_TRACK_WIDTH_SETTING,
+                source.display(),
+                crate::specctra_ses::MIN_TRACK_WIDTH_SETTING,
+            )];
+            Err(CallToolResult::error_kind(
+                ToolErrorKind::PlanBlocked {
+                    operation: operation.to_string(),
+                    reasons: reasons.clone(),
+                },
+                format!("{operation} refused: {}", reasons.join("; ")),
+            ))
+        }
+    }
+}
+
+fn track_width_blocking_reasons(
+    violations: &[crate::specctra_ses::TrackWidthViolation],
+    basis: &TrackWidthBasis,
+) -> Vec<String> {
+    violations
+        .iter()
+        .map(|violation| {
+            format!(
+                "SES {} {} on net '{}' layer {} is {} mm wide, below the board minimum track width {} mm ({} in {})",
+                violation.primitive,
+                violation.index,
+                violation.net_name,
+                violation.layer,
+                violation.width_mm,
+                violation.min_track_width_mm,
+                basis.setting,
+                basis.source.display()
+            )
+        })
+        .collect()
+}
+
 async fn handle_plan_specctra_ses_import(
     args: &serde_json::Value,
     ctx: &ToolContext,
@@ -664,6 +730,10 @@ async fn handle_plan_specctra_ses_import(
     let board = board
         .canonicalize()
         .with_context(|| format!("resolve board {}", board.display()))?;
+    let basis = match board_track_width_basis(&board, "plan_specctra_ses_import").await {
+        Ok(basis) => basis,
+        Err(refusal) => return Ok(refusal),
+    };
     let board_for_ipc = board.clone();
     let result = with_board_ipc_classified(ctx, &board, move |client, document| {
         let before = client.save_document_to_string_in(document.clone())?;
@@ -681,24 +751,40 @@ async fn handle_plan_specctra_ses_import(
     })
     .await?;
     match result {
-        Ok(plan) => Ok(CallToolResult::json(&json!({
-            "success": true,
-            "method": "strict_dry_run",
-            "board": board,
-            "source_sha256": plan.source_sha256,
-            "session_id": plan.session_id,
-            "track_count": plan.tracks.len(),
-            "arc_count": plan.arcs.len(),
-            "via_count": plan.vias.len(),
-            "preserved_locked_routing": {
-                "tracks": plan.locked_track_count,
-                "vias": plan.locked_via_count
-            },
-            "tracks": plan.tracks,
-            "arcs": plan.arcs,
-            "vias": plan.vias,
-            "mutated": false
-        }))),
+        Ok(plan) => {
+            let violations =
+                crate::specctra_ses::track_width_violations(&plan, basis.min_track_width_mm);
+            let blocking_reasons = track_width_blocking_reasons(&violations, &basis);
+            let importable = violations.is_empty();
+            Ok(CallToolResult::json(&json!({
+                "success": importable,
+                "importable": importable,
+                "plan_status": if importable { "ready" } else { "blocked" },
+                "blocking_reasons": blocking_reasons,
+                "track_width_check": {
+                    "status": if importable { "pass" } else { "blocked" },
+                    "basis": basis,
+                    "checked_tracks": plan.tracks.len(),
+                    "checked_arcs": plan.arcs.len(),
+                    "violations": violations
+                },
+                "method": "strict_dry_run",
+                "board": board,
+                "source_sha256": plan.source_sha256,
+                "session_id": plan.session_id,
+                "track_count": plan.tracks.len(),
+                "arc_count": plan.arcs.len(),
+                "via_count": plan.vias.len(),
+                "preserved_locked_routing": {
+                    "tracks": plan.locked_track_count,
+                    "vias": plan.locked_via_count
+                },
+                "tracks": plan.tracks,
+                "arcs": plan.arcs,
+                "vias": plan.vias,
+                "mutated": false
+            })))
+        }
         Err(failure) => {
             let reason = failure.message().to_string();
             Ok(CallToolResult::error_kind(
@@ -712,6 +798,12 @@ async fn handle_plan_specctra_ses_import(
 }
 
 #[derive(Debug)]
+enum ApplyOutcome {
+    Applied(ApplyEvidence),
+    TrackWidthBlocked(Vec<crate::specctra_ses::TrackWidthViolation>),
+}
+
+#[derive(Debug)]
 struct ApplyEvidence {
     source_sha256: String,
     session_id: String,
@@ -722,6 +814,7 @@ struct ApplyEvidence {
     preserved_locked_track_count: usize,
     preserved_locked_via_count: usize,
     drc_violations: usize,
+    drc_violations_by_rule: BTreeMap<String, usize>,
     unconnected_items: usize,
     schematic_parity_violations: usize,
 }
@@ -791,12 +884,6 @@ async fn handle_apply_specctra_ses(
             ),
         ));
     }
-    if let Some(parent) = candidate
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        tokio::fs::create_dir_all(parent).await?;
-    }
     let (_ses_path, ses_source, manifest_source) = match read_specctra_inputs(args).await? {
         Ok(inputs) => inputs,
         Err(error) => return Ok(error),
@@ -804,6 +891,17 @@ async fn handle_apply_specctra_ses(
     let board = board
         .canonicalize()
         .with_context(|| format!("resolve board {}", board.display()))?;
+    let basis = match board_track_width_basis(&board, "apply_specctra_ses").await {
+        Ok(basis) => basis,
+        Err(refusal) => return Ok(refusal),
+    };
+    if let Some(parent) = candidate
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    let min_track_width_mm = basis.min_track_width_mm;
     let board_for_ipc = board.clone();
     let candidate_for_ipc = candidate.clone();
     let drc_output_for_ipc = drc_output.clone();
@@ -830,6 +928,12 @@ async fn handle_apply_specctra_ses(
             &manifest_source,
             &ses_source,
         )?;
+        // Refuse before any IPC write or candidate file: KiCad DRC would flag
+        // these as `track_width` only after the live board had been changed.
+        let violations = crate::specctra_ses::track_width_violations(&plan, min_track_width_mm);
+        if !violations.is_empty() {
+            return Ok(ApplyOutcome::TrackWidthBlocked(violations));
+        }
 
         use konnect_ipc::gen::kiapi::common::types::KiCadObjectType as ObjectType;
         let existing_tracks = client.get_items_in(document.clone(), ObjectType::KotPcbTrace)?;
@@ -957,12 +1061,19 @@ async fn handle_apply_specctra_ses(
                 preserved_locked_track_count: plan.locked_track_count,
                 preserved_locked_via_count: plan.locked_via_count,
                 drc_violations: drc.violations.len(),
+                drc_violations_by_rule: drc.violations.iter().fold(
+                    BTreeMap::new(),
+                    |mut counts, violation| {
+                        *counts.entry(violation.rule.clone()).or_insert(0) += 1;
+                        counts
+                    },
+                ),
                 unconnected_items: drc.unconnected_items.as_ref().map_or(0, Vec::len),
                 schematic_parity_violations: parity_count,
             })
         })();
         match operation {
-            Ok(evidence) => Ok(evidence),
+            Ok(evidence) => Ok(ApplyOutcome::Applied(evidence)),
             Err(error) => {
                 let rollback = client.run_commit("Rollback failed Freerouting SES import", |client| {
                     client.delete_items_in(document.clone(), created_ids.clone())
@@ -1001,7 +1112,20 @@ async fn handle_apply_specctra_ses(
     .await?;
 
     match result {
-        Ok(evidence) => Ok(CallToolResult::json(&json!({
+        Ok(ApplyOutcome::TrackWidthBlocked(violations)) => {
+            let reasons = track_width_blocking_reasons(&violations, &basis);
+            Ok(CallToolResult::error_kind(
+                ToolErrorKind::PlanBlocked {
+                    operation: "apply_specctra_ses".to_string(),
+                    reasons: reasons.clone(),
+                },
+                format!(
+                    "Specctra SES import refused before any board change: {}",
+                    reasons.join("; ")
+                ),
+            ))
+        }
+        Ok(ApplyOutcome::Applied(evidence)) => Ok(CallToolResult::json(&json!({
             "success": true,
             "method": "strict_atomic_kicad_ipc_import",
             "board": board,
@@ -1019,11 +1143,17 @@ async fn handle_apply_specctra_ses(
                 "vias": evidence.preserved_locked_via_count
             },
             "ipc_readback": "exact_count_match",
+            "track_width_check": {
+                "status": "pass",
+                "basis": basis,
+                "violations": []
+            },
             "drc": {
                 "clean": evidence.drc_violations == 0
                     && evidence.unconnected_items == 0
                     && evidence.schematic_parity_violations == 0,
                 "violations": evidence.drc_violations,
+                "violations_by_rule": evidence.drc_violations_by_rule,
                 "unconnected_items": evidence.unconnected_items,
                 "schematic_parity_violations": evidence.schematic_parity_violations
             }
@@ -3968,6 +4098,253 @@ mod specctra_preflight_contract_tests {
         assert_eq!(path, ses);
         assert_eq!(session, "session");
         assert_eq!(reverse_manifest, "manifest");
+    }
+}
+
+#[cfg(test)]
+mod specctra_track_width_tests {
+    //! Issue #84: a SES narrower than the board's minimum track width is
+    //! reported by the dry run and refused before any live IPC write or
+    //! candidate file.
+    use super::*;
+    use crate::specctra_ses::test_fixtures::{fixture, sample_ses};
+    use crate::tools::pcb_board::board_mock::{ctx_talking_to, spawn_kicad_holding_board};
+    use konnect_ipc::gen::kiapi;
+    use std::sync::{Arc, Mutex};
+
+    type Served = Arc<Mutex<Vec<String>>>;
+
+    const WIDE_WIRE: &str =
+        "(wire (path F.Cu 2500 995000 -500000 1050000 -500000 1050000 -510000))";
+
+    fn text(result: &CallToolResult) -> &str {
+        let crate::mcp::protocol::ToolContent::Text { text } = &result.content[0] else {
+            panic!("text response required");
+        };
+        text
+    }
+
+    /// A 0.15 mm Freerouting path, as in the issue's KiCad 10.0.8 control.
+    fn narrow_ses() -> String {
+        sample_ses().replace(
+            WIDE_WIRE,
+            "(wire (path F.Cu 1500 995000 -500000 1050000 -500000 1050000 -510000))",
+        )
+    }
+
+    fn write_project(board: &std::path::Path, min_track_width: serde_json::Value) {
+        std::fs::write(
+            board.with_extension("kicad_pro"),
+            json!({"board": {"design_settings": {"rules": {"min_track_width": min_track_width}}}})
+                .to_string(),
+        )
+        .unwrap();
+    }
+
+    /// A KiCad holding `board` whose serialized source is `source`. Every
+    /// command name it receives is recorded so a test can prove that no
+    /// commit or create was ever sent.
+    fn spawn_live(
+        board: &std::path::Path,
+        source: String,
+        served: Served,
+    ) -> crate::test_support::MockIpcServer {
+        use prost::Message;
+        spawn_kicad_holding_board(board, move |command| {
+            let name = command
+                .type_url
+                .rsplit('.')
+                .next()
+                .unwrap_or_default()
+                .to_string();
+            served.lock().unwrap().push(name);
+            if command.type_url.ends_with("SaveDocumentToString") {
+                let request =
+                    kiapi::common::commands::SaveDocumentToString::decode(command.value.as_slice())
+                        .unwrap();
+                return Some(konnect_ipc::builders::pack_any(
+                    &kiapi::common::commands::SavedDocumentResponse {
+                        document: request.document,
+                        contents: source.clone(),
+                    },
+                    "kiapi.common.commands.SavedDocumentResponse",
+                ));
+            }
+            None
+        })
+    }
+
+    struct Inputs {
+        _dir: tempfile::TempDir,
+        board: std::path::PathBuf,
+        source: String,
+        args: serde_json::Value,
+    }
+
+    fn inputs(ses: &str) -> Inputs {
+        let (dir, board, source, manifest) = fixture();
+        let board = board.canonicalize().unwrap();
+        let manifest_path = dir.path().join("board.konnect-manifest.json");
+        let ses_path = dir.path().join("board.ses");
+        std::fs::write(&manifest_path, manifest).unwrap();
+        std::fs::write(&ses_path, ses).unwrap();
+        let args = json!({
+            "board": board,
+            "manifest_path": manifest_path,
+            "ses_path": ses_path,
+            "candidate_output_path": dir.path().join("candidate.kicad_pcb"),
+        });
+        Inputs {
+            _dir: dir,
+            board,
+            source,
+            args,
+        }
+    }
+
+    fn mutating(served: &Served) -> Vec<String> {
+        served
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|name| {
+                ["BeginCommit", "CreateItems", "EndCommit", "DeleteItems"].contains(&name.as_str())
+            })
+            .cloned()
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn dry_run_reports_each_narrow_primitive_with_net_layer_width_and_basis() {
+        let case = inputs(&narrow_ses());
+        write_project(&case.board, json!(0.2));
+        let served = Served::default();
+        let server = spawn_live(&case.board, case.source.clone(), served.clone());
+        let ctx = ctx_talking_to(server.address().to_string());
+
+        let result = handle_plan_specctra_ses_import(&case.args, &ctx)
+            .await
+            .unwrap();
+
+        assert!(!result.is_error, "{}", text(&result));
+        let body: serde_json::Value = serde_json::from_str(text(&result)).unwrap();
+        assert_eq!(body["importable"], false, "{body:#}");
+        assert_eq!(body["success"], false);
+        assert_eq!(body["plan_status"], "blocked");
+        assert_eq!(body["mutated"], false);
+        let check = &body["track_width_check"];
+        assert_eq!(check["status"], "blocked");
+        assert_eq!(check["basis"]["min_track_width_mm"], 0.2);
+        assert_eq!(
+            check["basis"]["setting"],
+            "board.design_settings.rules.min_track_width"
+        );
+        assert_eq!(
+            check["basis"]["source"],
+            json!(case.board.with_extension("kicad_pro"))
+        );
+        let violations = check["violations"].as_array().unwrap();
+        assert_eq!(violations.len(), 2, "{check:#}");
+        for (index, violation) in violations.iter().enumerate() {
+            assert_eq!(violation["primitive"], "track");
+            assert_eq!(violation["index"], index);
+            assert_eq!(violation["net_name"], "GND");
+            assert_eq!(violation["layer"], "F.Cu");
+            assert_eq!(violation["width_mm"], 0.15);
+            assert_eq!(violation["min_track_width_mm"], 0.2);
+        }
+        let reasons = body["blocking_reasons"].as_array().unwrap();
+        assert_eq!(reasons.len(), 2);
+        assert!(reasons[0].as_str().unwrap().contains("GND"));
+        assert!(mutating(&served).is_empty());
+    }
+
+    #[tokio::test]
+    async fn dry_run_at_the_board_minimum_is_importable() {
+        let case = inputs(sample_ses());
+        write_project(&case.board, json!(0.25));
+        let served = Served::default();
+        let server = spawn_live(&case.board, case.source.clone(), served.clone());
+        let ctx = ctx_talking_to(server.address().to_string());
+
+        let result = handle_plan_specctra_ses_import(&case.args, &ctx)
+            .await
+            .unwrap();
+
+        assert!(!result.is_error, "{}", text(&result));
+        let body: serde_json::Value = serde_json::from_str(text(&result)).unwrap();
+        assert_eq!(body["success"], true, "{body:#}");
+        assert_eq!(body["importable"], true);
+        assert_eq!(body["plan_status"], "ready");
+        assert_eq!(body["track_width_check"]["status"], "pass");
+        assert_eq!(body["track_width_check"]["violations"], json!([]));
+        assert_eq!(body["blocking_reasons"], json!([]));
+        assert_eq!(body["track_count"], 2);
+    }
+
+    #[tokio::test]
+    async fn apply_refuses_a_narrow_session_before_any_ipc_write_or_candidate() {
+        let case = inputs(&narrow_ses());
+        write_project(&case.board, json!(0.2));
+        let served = Served::default();
+        let server = spawn_live(&case.board, case.source.clone(), served.clone());
+        let ctx = ctx_talking_to(server.address().to_string());
+        let candidate =
+            std::path::PathBuf::from(case.args["candidate_output_path"].as_str().unwrap());
+
+        let result = handle_apply_specctra_ses(&case.args, &ctx).await.unwrap();
+
+        assert!(result.is_error, "{}", text(&result));
+        let body: serde_json::Value = serde_json::from_str(text(&result)).unwrap();
+        assert_eq!(body["error"]["kind"], "plan_blocked", "{body:#}");
+        assert_eq!(body["error"]["operation"], "apply_specctra_ses");
+        let reasons = body["error"]["reasons"].as_array().unwrap();
+        assert_eq!(reasons.len(), 2);
+        let reason = reasons[0].as_str().unwrap();
+        for needle in ["GND", "F.Cu", "0.15", "0.2", "min_track_width"] {
+            assert!(reason.contains(needle), "{needle} missing from {reason}");
+        }
+        assert!(
+            served
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|name| name == "SaveDocumentToString"),
+            "the plan was bound to the live board"
+        );
+        assert!(mutating(&served).is_empty(), "{:?}", served.lock().unwrap());
+        assert!(!candidate.exists());
+        assert!(!candidate.with_extension("drc.json").exists());
+        assert_eq!(std::fs::read_to_string(&case.board).unwrap(), case.source);
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_board_minimum_refuses_before_contacting_kicad() {
+        for project in [None, Some(json!("0.2")), Some(json!(-0.1))] {
+            let case = inputs(sample_ses());
+            if let Some(value) = project {
+                write_project(&case.board, value);
+            }
+            let served = Served::default();
+            let server = spawn_live(&case.board, case.source.clone(), served.clone());
+            let ctx = ctx_talking_to(server.address().to_string());
+            for result in [
+                handle_plan_specctra_ses_import(&case.args, &ctx)
+                    .await
+                    .unwrap(),
+                handle_apply_specctra_ses(&case.args, &ctx).await.unwrap(),
+            ] {
+                assert!(result.is_error, "{}", text(&result));
+                let body: serde_json::Value = serde_json::from_str(text(&result)).unwrap();
+                assert_eq!(body["error"]["kind"], "plan_blocked", "{body:#}");
+                assert!(text(&result).contains("min_track_width"), "{body:#}");
+            }
+            assert!(
+                served.lock().unwrap().is_empty(),
+                "{:?}",
+                served.lock().unwrap()
+            );
+        }
     }
 }
 

@@ -59,6 +59,68 @@ pub(crate) struct SesVia {
     pub size_mm: f64,
 }
 
+/// The KiCad project setting whose value KiCad DRC's `track_width` rule
+/// enforces for every track and arc when no custom rules exist (the supported
+/// SES profile refuses custom rules).
+pub(crate) const MIN_TRACK_WIDTH_SETTING: &str = "board.design_settings.rules.min_track_width";
+
+/// One SES track or arc narrower than the board's minimum track width.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub(crate) struct TrackWidthViolation {
+    /// `"track"` or `"arc"`.
+    pub primitive: &'static str,
+    /// Position in the plan's `tracks` or `arcs` list.
+    pub index: usize,
+    pub net_name: String,
+    pub layer: String,
+    pub width_mm: f64,
+    pub min_track_width_mm: f64,
+}
+
+/// Every planned track and arc whose width is below `min_track_width_mm`.
+///
+/// Widths are compared in KiCad's integer nanometres, so float noise below
+/// 1 nm is not a violation and a width equal to the minimum passes, as it does
+/// in KiCad DRC.
+pub(crate) fn track_width_violations(
+    plan: &SesImportPlan,
+    min_track_width_mm: f64,
+) -> Vec<TrackWidthViolation> {
+    let minimum_nm = mm_to_nm(min_track_width_mm);
+    let tracks = plan.tracks.iter().enumerate().map(|(index, track)| {
+        (
+            "track",
+            index,
+            &track.net_name,
+            &track.layer,
+            track.width_mm,
+        )
+    });
+    let arcs = plan
+        .arcs
+        .iter()
+        .enumerate()
+        .map(|(index, arc)| ("arc", index, &arc.net_name, &arc.layer, arc.width_mm));
+    tracks
+        .chain(arcs)
+        .filter(|(_, _, _, _, width_mm)| mm_to_nm(*width_mm) < minimum_nm)
+        .map(
+            |(primitive, index, net_name, layer, width_mm)| TrackWidthViolation {
+                primitive,
+                index,
+                net_name: net_name.clone(),
+                layer: layer.clone(),
+                width_mm,
+                min_track_width_mm,
+            },
+        )
+        .collect()
+}
+
+fn mm_to_nm(mm: f64) -> i64 {
+    (mm * 1_000_000.0).round() as i64
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Manifest {
@@ -857,13 +919,13 @@ fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+/// Fixtures shared by this module's tests and the SES tool handler tests.
 #[cfg(test)]
-mod tests {
-    use super::*;
+pub(crate) mod test_fixtures {
     use crate::specctra::export_dsn;
     use konnect_ipc::{IpcEffectiveRoutingRules, IpcRoutingRules};
 
-    fn rules() -> IpcEffectiveRoutingRules {
+    pub(crate) fn rules() -> IpcEffectiveRoutingRules {
         ["GND", "VCC"]
             .into_iter()
             .map(|net| {
@@ -882,7 +944,7 @@ mod tests {
             .collect()
     }
 
-    fn sample_ses() -> &'static str {
+    pub(crate) fn sample_ses() -> &'static str {
         r#"(session board
   (base_design board)
   (placement
@@ -911,7 +973,7 @@ mod tests {
 )"#
     }
 
-    fn fixture() -> (tempfile::TempDir, std::path::PathBuf, String, String) {
+    pub(crate) fn fixture() -> (tempfile::TempDir, std::path::PathBuf, String, String) {
         let source = include_str!("../tests/fixtures/specctra_two_resistors.kicad_pcb").to_string();
         let dir = tempfile::tempdir().unwrap();
         let board = dir.path().join("board.kicad_pcb");
@@ -919,6 +981,12 @@ mod tests {
         let export = export_dsn(&board, &source, &rules()).unwrap();
         (dir, board, source, export.manifest)
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_fixtures::{fixture, sample_ses};
+    use super::*;
 
     #[test]
     fn valid_session_lowers_to_kicad_coordinates() {
@@ -1485,5 +1553,61 @@ mod tests {
             assert!(error.to_string().contains(expected), "{error:#}");
             assert_eq!(std::fs::read_to_string(&board).unwrap(), source);
         }
+    }
+
+    #[test]
+    fn tracks_and_arcs_narrower_than_the_board_minimum_are_reported() {
+        let (_dir, board, source, manifest) = fixture();
+        // 0.15 mm straight path plus a 0.15 mm quarter arc on GND/F.Cu, against
+        // a board that requires 0.20 mm (the issue #84 Freerouting control).
+        let wire = "(wire (path F.Cu 2500 995000 -500000 1050000 -500000 1050000 -510000))";
+        let narrow = sample_ses().replace(
+            wire,
+            "(wire (path F.Cu 1500 995000 -500000 1050000 -500000 1050000 -510000))\n        (wire (qarc B.Cu 1500 995000 -500000 1000000 -495000 1000000 -500000))",
+        );
+        let plan = parse_import_plan(&board, &source, &manifest, &narrow).unwrap();
+        let violations = track_width_violations(&plan, 0.2);
+        assert_eq!(violations.len(), 3, "{violations:#?}");
+        assert_eq!(
+            violations[0],
+            TrackWidthViolation {
+                primitive: "track",
+                index: 0,
+                net_name: "GND".to_string(),
+                layer: "F.Cu".to_string(),
+                width_mm: 0.15,
+                min_track_width_mm: 0.2,
+            }
+        );
+        assert_eq!(violations[1].primitive, "track");
+        assert_eq!(violations[1].index, 1);
+        assert_eq!(
+            violations[2],
+            TrackWidthViolation {
+                primitive: "arc",
+                index: 0,
+                net_name: "GND".to_string(),
+                layer: "B.Cu".to_string(),
+                width_mm: 0.15,
+                min_track_width_mm: 0.2,
+            }
+        );
+    }
+
+    #[test]
+    fn widths_at_or_above_the_board_minimum_pass_the_width_check() {
+        let (_dir, board, source, manifest) = fixture();
+        let plan = parse_import_plan(&board, &source, &manifest, sample_ses()).unwrap();
+        assert_eq!(plan.tracks[0].width_mm, 0.25);
+        assert!(
+            track_width_violations(&plan, 0.25).is_empty(),
+            "equal width passes"
+        );
+        assert!(track_width_violations(&plan, 0.2).is_empty());
+        assert!(track_width_violations(&plan, 0.0).is_empty(), "no minimum");
+        // Compared in KiCad's nanometres: float noise below 1 nm is not a violation,
+        // while a whole nanometre below the minimum is.
+        assert!(track_width_violations(&plan, 0.250_000_000_1).is_empty());
+        assert_eq!(track_width_violations(&plan, 0.250_001).len(), 2);
     }
 }

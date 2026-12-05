@@ -43,6 +43,33 @@ file path.
 `place_component` accepts an optional `value`; without it the Value is still
 the footprint name.
 
+## Unreleased: SES track widths are checked against the board minimum (#84)
+
+`plan_specctra_ses_import` and `apply_specctra_ses` now read
+`board.design_settings.rules.min_track_width` from the saved `.kicad_pro`
+beside the board, the minimum that KiCad DRC's `track_width` rule enforces.
+The supported SES profile has no custom rules. KiCad 10's IPC API exposes no
+board design rules, so Board Setup edits that are not saved yet are not seen.
+When the project file is missing or the value is missing, non-numeric or
+negative, both tools return `isError: true` with `kind: plan_blocked` before
+contacting KiCad. Save the project in KiCad, then retry.
+
+The dry run now returns `importable`, `plan_status` (`ready` or `blocked`),
+`blocking_reasons` and `track_width_check` (`status`, `basis`,
+`checked_tracks`, `checked_arcs`, `violations`). Each violation names the
+`primitive` (`track` or `arc`), its `index` in `tracks` or `arcs`,
+`net_name`, `layer`, `width_mm` and `min_track_width_mm`. Widths are compared
+in whole nanometres, and a width equal to the minimum passes, as in KiCad DRC.
+A blocked dry run is not an error, but its `success` is now `false`. Callers
+that read `success` as "safe to apply" need no change.
+
+`apply_specctra_ses` refuses the same session with `kind: plan_blocked`
+after binding the plan to the live board. No IPC commit, created item,
+candidate `.kicad_pcb` or DRC report is made. On success the response adds
+`track_width_check` and `drc.violations_by_rule`, the count of KiCad DRC
+violations for each rule (for example `via_dangling`). The width check runs
+before any change. The final DRC still judges everything else.
+
 ## Unreleased: schematic tool reloads after a write are uncertain (#196)
 
 These tools reload or re-read the schematic after their write has landed. A
