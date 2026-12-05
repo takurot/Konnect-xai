@@ -32,6 +32,7 @@ pub mod pcb_components;
 pub mod pcb_export;
 pub(crate) mod pcb_footprint_update;
 pub mod pcb_routing;
+mod pcb_saved_reads;
 pub(crate) mod pcb_sync;
 mod pcb_zone_nets;
 mod placed_footprint_models;
@@ -39,6 +40,8 @@ pub mod placement;
 pub mod project;
 #[cfg(test)]
 mod project_file_writer_tests;
+#[cfg(test)]
+mod saved_reads_tests;
 pub mod sch_analysis;
 pub(crate) mod sch_annotate;
 pub mod sch_batch;
