@@ -3,6 +3,54 @@
 Konnect's tool schemas are public API. This file records intentional argument
 removals and the supported replacement workflow.
 
+## Unreleased: annotation refuses while another sheet is unreadable (#189)
+
+`annotate_schematic` reserves the numbers used on the project's other sheets.
+When one of those sheets could not be read, its numbers were not reserved, yet
+the call still wrote and returned `isError: false`, `outcome.status: "partial"`
+and `written: true`, so the target could receive a designator the unreadable
+sheet already holds. KiCad merges such duplicates in its BOM and netlist.
+
+A real run that would assign at least one number now refuses instead, before
+anything is written:
+
+- `isError: true`, `error.kind: "plan_blocked"`,
+  `error.operation: "annotate_schematic"`, and `error.reasons` with one
+  `"<sheet path>: <why>"` entry per sheet. The reasons are `not found`,
+  `cannot be read`, `is not a KiCad schematic`, `its symbols cannot be read`,
+  `referenced recursively from <parent sheet>` and
+  `nested deeper than 20 sheets below <parent sheet>`.
+- `outcome.status: "failed"`, `completed: 0`, and `retry.safe: true` with
+  `scope: "whole_request"`. The instruction says not to repeat the call until
+  each listed sheet is fixed; repeating it unchanged refuses again.
+
+There is no override: Konnect cannot prove a number is free on a sheet it
+cannot read. Restore or repair the sheet, or remove its reference from the
+parent sheet in KiCad, then run the call again.
+
+Every successful response gains `plan_status` (`"ready"` or `"blocked"`) and
+`blocking_reasons`. They are `"blocked"` and the refusal's `reasons` exactly
+when a real run would be refused, so a `dry_run` shows the verdict without
+an error. A run with nothing to assign is not blocked and keeps its previous
+shape (`partial`, the sheets listed in `other_sheets_unreadable`). When sheets
+are unreadable, a non-error response's `outcome.retry` gives the same fix-first
+instruction instead of, for example, suggesting `resolve_duplicates: true`.
+
+Two related paths change as well:
+
+- A named `project` whose ownership of the schematic cannot be proven (for
+  example because a sheet is missing or unparseable) used to reserve only the
+  target file's own numbers. When exactly one `<project>.kicad_pro` sits
+  beside or above the schematic, that project's sheets are now surveyed, so
+  an unreadable one blocks the write as above.
+- Without `project`, unproven ownership is still `invalid_argument` with
+  field `project`. When sheets could not be read, its reason now lists them
+  and why, and its message says to fix them instead of suggesting `project`.
+
+Known gap: with a named `project`, unproven ownership and no (or several)
+`<project>.kicad_pro` files beside or above the schematic, only the target's
+own numbers are still reserved, as before.
+
 ## Unreleased: closed-board PCB reads and Value edits (#134)
 
 `get_component_list`, `find_component`, `query_traces` and `get_nets_list`
