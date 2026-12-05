@@ -913,6 +913,24 @@ fn select_project(
             ),
         )
     };
+    // Naming a project cannot make unreadable files' numbers visible, so the
+    // only advice is to fix them.
+    let refuse_unreadable = |reason: String, unreadable: Vec<String>| {
+        let reason = format!(
+            "{reason} These files could not be read: {}",
+            unreadable.join("; ")
+        );
+        CallToolResult::error_kind(
+            ToolErrorKind::InvalidArgument {
+                field: "project".to_string(),
+                reason: reason.clone(),
+            },
+            format!(
+                "Cannot decide which project's instance records to annotate: {reason}. \
+                 Fix each listed file, then run the call again; nothing was written."
+            ),
+        )
+    };
     // Ownership is consulted even for an explicit project: it is what makes
     // the other sheets' numbers visible. Unproven ownership with a named
     // project still surveys that project's sheets when exactly one candidate
@@ -922,6 +940,14 @@ fn select_project(
         Ok(owner) => owner,
         Err(error) if requested.is_some() && !require_proven_owner => {
             fallback = requested.and_then(|project| candidate_project_file(path, project));
+            if let Some(file) = fallback.as_deref() {
+                if saved_roots(path, Some(file)).is_err() {
+                    return Err(refuse_unreadable(
+                        format!("project ownership is not proven: {error}"),
+                        vec![unreadable_project(file)],
+                    ));
+                }
+            }
             info!(
                 "[annotate] project ownership not proven ({error}); surveying {:?}",
                 fallback.as_deref().unwrap_or(path)
@@ -935,25 +961,11 @@ fn select_project(
                 .collect();
             let unreadable = unreadable_in_candidates(path, &names);
             let reason = format!("project ownership is not proven: {error}");
-            if unreadable.is_empty() {
-                return Err(refuse(reason));
-            }
-            // Naming a project cannot make these sheets' numbers visible, so
-            // the only advice is to fix them.
-            let reason = format!(
-                "{reason} These sheets could not be read: {}",
-                unreadable.join("; ")
-            );
-            return Err(CallToolResult::error_kind(
-                ToolErrorKind::InvalidArgument {
-                    field: "project".to_string(),
-                    reason: reason.clone(),
-                },
-                format!(
-                    "Cannot decide which project's instance records to annotate: {reason}. \
-                     Fix each listed sheet, then run the call again; nothing was written."
-                ),
-            ));
+            return Err(if unreadable.is_empty() {
+                refuse(reason)
+            } else {
+                refuse_unreadable(reason, unreadable)
+            });
         }
     };
     let owner_stem = owner.as_ref().map(|owner| {
@@ -1022,6 +1034,10 @@ fn candidate_project_file(path: &Path, project: &str) -> Option<PathBuf> {
     named.next().is_none().then_some(file)
 }
 
+fn unreadable_project(file: &Path) -> String {
+    format!("{}: is not a readable KiCad project", file.display())
+}
+
 /// `"<sheet>: <why>"` for each unreadable sheet of the candidate projects
 /// with one of `names`: what keeps ownership from being proven.
 fn unreadable_in_candidates(path: &Path, names: &[&str]) -> Vec<String> {
@@ -1035,8 +1051,10 @@ fn unreadable_in_candidates(path: &Path, names: &[&str]) -> Vec<String> {
             if !names.contains(&stem) {
                 return None;
             }
-            let (roots, _) = saved_roots(path, Some(file)).ok()?;
-            Some(inspect_sheets(&roots, path, stem).unreadable_reasons())
+            Some(match saved_roots(path, Some(file)) {
+                Ok((roots, _)) => inspect_sheets(&roots, path, stem).unreadable_reasons(),
+                Err(_) => vec![unreadable_project(file)],
+            })
         })
         .flatten()
         .collect::<BTreeSet<_>>()
@@ -3388,7 +3406,7 @@ mod tests {
         let message = body["message"].as_str().unwrap();
         assert!(message.contains(reason), "{body}");
         assert!(!message.contains("Pass project"), "{body}");
-        assert!(message.contains("Fix each listed sheet"), "{body}");
+        assert!(message.contains("Fix each listed file"), "{body}");
         assert_eq!(std::fs::read_to_string(a).unwrap(), a_before);
     }
 
@@ -3418,6 +3436,29 @@ mod tests {
         let reason = format!("{}: not found", b.display());
         assert_ownership_refusal_names(&a, &reason);
         assert_blocked(&a, named_project(), &[reason]);
+    }
+
+    #[test]
+    fn a_broken_project_file_is_named_and_never_bypassed() {
+        let (dir, a, _, _) = project_with_b_numbered();
+        let project = dir.path().join("ordering.kicad_pro");
+        std::fs::write(&project, "{ not json").unwrap();
+        let reason = format!("{}: is not a readable KiCad project", project.display());
+        assert_ownership_refusal_names(&a, &reason);
+
+        let a_before = std::fs::read_to_string(&a).unwrap();
+        let result = annotate_file(&a, named_project());
+        let body = response_json(&result);
+        assert_eq!(
+            extract_error_kind(&result).as_deref(),
+            Some("invalid_argument"),
+            "{body}"
+        );
+        assert!(
+            body["message"].as_str().unwrap().contains(&reason),
+            "{body}"
+        );
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), a_before);
     }
 
     #[test]

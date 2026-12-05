@@ -93,7 +93,10 @@ issue's duplicate is written with a `complete` outcome. Both paths change:
   is surveyed and an unreadable sheet blocks the write as above. With no or
   several such files the old behavior (only the target's numbers) is kept.
   Surveying the named project reserves at least as many numbers as before, so
-  this cannot introduce a duplicate.
+  this cannot introduce a duplicate. If that `.kicad_pro` itself cannot be
+  read, the call returns the same ownership refusal naming it
+  (`is not a readable KiCad project`) instead of writing; the default call's
+  refusal lists it the same way (code review of #202).
 
 There is no override argument. Konnect cannot prove that a number is free on a
 sheet it cannot read: a corrupted file may hold any reference, and a missing

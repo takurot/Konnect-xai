@@ -44,8 +44,13 @@ Two related paths change as well:
   beside or above the schematic, that project's sheets are now surveyed, so
   an unreadable one blocks the write as above.
 - Without `project`, unproven ownership is still `invalid_argument` with
-  field `project`. When sheets could not be read, its reason now lists them
-  and why, and its message says to fix them instead of suggesting `project`.
+  field `project`. When sheets (or the `.kicad_pro` itself, as
+  `is not a readable KiCad project`) could not be read, its reason now lists
+  them and why, and its message says to fix them instead of suggesting
+  `project`. With a named `project`, an unreadable `<project>.kicad_pro`
+  returns the same refusal instead of writing. `edit_schematic_component`'s
+  reference rename shares this ownership refusal, so its message changes the
+  same way.
 
 Known gap: with a named `project`, unproven ownership and no (or several)
 `<project>.kicad_pro` files beside or above the schematic, only the target's
