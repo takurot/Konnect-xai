@@ -12,7 +12,7 @@ use crate::mcp::protocol::CallToolResult;
 use crate::outcome::{self, BatchOutcome, ItemFailure};
 use crate::tool;
 use crate::tools::{
-    get_path, invalid_arg, opt_f64, opt_positive_f64, opt_str, require_array, require_f64,
+    get_path, invalid_arg, opt_f64, opt_str, opt_stub_length, require_array, require_f64,
     require_str, schematic_rotation_arg, ToolContext, ToolDef,
 };
 use konnect_schematic_editor as cse;
@@ -388,8 +388,8 @@ pub fn tools() -> Vec<ToolDef> {
                         "enum": ["auto", "right", "left", "up", "down"],
                         "default": "auto"
                     },
-                    "stub_length": { "type": "number", "default": 2.54, "exclusiveMinimum": 0,
-                        "description": "Length of the wire stub in mm" },
+                    "stub_length": { "type": "number", "default": 2.54, "minimum": 0,
+                        "description": "Length of the wire stub in mm. 0 places the label on the pin with no wire; a positive length below 1 nm is refused." },
                     "label_type": {
                         "type": "string",
                         "enum": ["net_label", "global_label"],
@@ -2931,8 +2931,8 @@ async fn handle_connect_to_net(
         Err(e) => return Ok(e),
     };
     let direction = opt_str(args, "direction").unwrap_or("auto");
-    let stub_length = match opt_positive_f64(args, "stub_length") {
-        Ok(length) => length.unwrap_or(2.54),
+    let stub_length = match opt_stub_length(args, 2.54) {
+        Ok(length) => length,
         Err(error) => return Ok(error),
     };
     let label_type = opt_str(args, "label_type").unwrap_or("net_label");
@@ -3028,17 +3028,22 @@ async fn handle_connect_to_net(
 
     sch.overwrite()?;
 
-    Ok(CallToolResult::json(&json!({
+    let mut response = json!({
         "connected": net,
         "direction": dir.name,
-        "wire": { "x1": round6(pin_x), "y1": round6(pin_y), "x2": round6(label_x), "y2": round6(label_y) },
         "label": { "x": round6(label_x), "y": round6(label_y), "rotation": label_rot }
-    })))
+    });
+    // As in batch_connect_to_net, a stub of 0 draws no wire and reports none.
+    if stub_length > 0.0 {
+        response["wire"] = json!({ "x1": round6(pin_x), "y1": round6(pin_y), "x2": round6(label_x), "y2": round6(label_y) });
+    }
+    Ok(CallToolResult::json(&response))
 }
 
 /// Draw `connect_to_net`'s stub: a wire `stub_length` from `pin` along `dir`
-/// with the junctions it needs, and a net or global label at its end. Returns
-/// the label's position and rotation.
+/// with the junctions it needs, and a net or global label at its end. A
+/// `stub_length` of 0 draws no wire: the label sits on `pin`. Returns the
+/// label's position and rotation.
 pub(crate) fn add_net_stub(
     sch: &mut cse::Schematic,
     pins: &[(f64, f64)],
@@ -3049,7 +3054,9 @@ pub(crate) fn add_net_stub(
     net: &str,
 ) -> (f64, f64, f64) {
     let end = dir.end(pin, stub_length);
-    add_stub_wire(sch, pins, pin, end);
+    if stub_length > 0.0 {
+        add_stub_wire(sch, pins, pin, end);
+    }
     add_stub_label(sch, label_type, net, end, dir.label_rotation);
     (end.0, end.1, dir.label_rotation)
 }

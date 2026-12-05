@@ -1177,6 +1177,30 @@ pub fn opt_positive_f64(args: &Value, key: &str) -> Result<Option<f64>, CallTool
     }
 }
 
+/// The `stub_length` of `connect_to_net` and `batch_connect_to_net`, in mm at
+/// KiCad's nanometre resolution. `0` means a label on the pin with no wire. A
+/// positive length below 1 nm would write a zero-length wire, so it is refused
+/// rather than silently becoming `0` (#37).
+pub(crate) fn opt_stub_length(args: &Value, default: f64) -> Result<f64, CallToolResult> {
+    let length = match &args["stub_length"] {
+        Value::Null => return Ok(default),
+        value => value
+            .as_f64()
+            .ok_or_else(|| invalid_arg("stub_length", "must be a number of 0 or more"))?,
+    };
+    if length < 0.0 {
+        return Err(invalid_arg("stub_length", "must be 0 or more"));
+    }
+    let rounded = konnect_sexp::geometry::round6(length);
+    if rounded == 0.0 && length != 0.0 {
+        return Err(invalid_arg(
+            "stub_length",
+            "rounds to zero at KiCad's 1 nm resolution; pass 0 for a label on the pin",
+        ));
+    }
+    Ok(rounded)
+}
+
 /// Extract an optional u32 while accepting either JSON spelling of an integer
 /// (`2` and `2.0`). Fractions, negative values, and overflow are refused
 /// instead of being silently narrowed by `as u32`. Domain-specific lower

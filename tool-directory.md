@@ -102,8 +102,8 @@ and Windows servers do not.
 | `move_connected` | Move a symbol and stretch/shrink connected wire stubs to preserve connections. |
 | `move_region` | Move all symbols within a bounding box by a given offset. |
 | `annotate_schematic` | Number `?` designators the way eeschema's Tools → Annotate does (first free number in the project, saved page and hierarchy order, then X/Y). The units of one multi-unit part share one designator. Separate parts sharing a designator are reported as `unresolved` with a `partial` outcome, or renumbered with `resolve_duplicates`; a shared designator that could be a package is never renumbered. Annotates one saved file for the selected project and lists other files with unnumbered instances. When another sheet of the project cannot be read, a run that would assign a number is refused with `plan_blocked` naming each sheet; a dry run shows the same verdict in `plan_status` and `blocking_reasons`. Ambiguous unnumbered unit groups can include an exact recovery call. Konnect's own implementation; kicad-cli has no annotate command. |
-| `get_schematic_pin_locations` | Get exact (X,Y) coordinates of every pin on every placed unit, accounting for rotation/mirroring, plus each pin's `orientation_degrees` and `length_mm`. |
-| `batch_get_schematic_pin_locations` | Get pin locations for multiple components in a single file read, with the same per-pin fields. |
+| `get_schematic_pin_locations` | Get exact (X,Y) coordinates of every pin on every placed unit, accounting for rotation/mirroring, plus each pin's `orientation_degrees` and `length_mm`, and each unit's `mirror_x`/`mirror_y`. |
+| `batch_get_schematic_pin_locations` | Get pin locations for multiple components in a single file read, with the same fields. |
 | `add_component_annotation` | Add or update a custom property across every placed unit of a component. |
 | `group_components` | Add or update a group property across every placed unit of multiple components. |
 | `replace_component` | Replace every placed unit's `lib_id` while preserving and validating its unit number. |
@@ -134,7 +134,7 @@ and Windows servers do not.
 | `batch_add_no_connect` | Add multiple no-connect flags in one write. Marking one MCU's unused pins is routinely 15–20 flags. |
 | `add_junction` | Add a junction dot at a point where wires cross or T-intersect. |
 | `batch_add_junction` | Add multiple junction dots in a single file read/write cycle. |
-| `connect_to_net` | Connect a pin to a named net by adding a short wire stub + net label. Name the pin (reference + pin_number) or give its coordinates; the stub direction defaults to `auto`, pointing away from the symbol body. |
+| `connect_to_net` | Connect a pin to a named net by adding a short wire stub + net label. Name the pin (reference + pin_number) or give its coordinates; the stub direction defaults to `auto`, pointing away from the symbol body. `stub_length: 0` places the label on the pin with no wire. |
 | `connect_pins` | Connect two component pins by reference+pin number. Looks up pin coordinates and routes a wire. |
 | `add_schematic_connection` | Connect two schematic points directly with a wire (auto H+V routing). Use `connect_pins` if you have references instead of coordinates. |
 

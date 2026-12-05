@@ -333,7 +333,7 @@ async fn net_names_must_be_visible_text() {
 #[tokio::test]
 async fn lengths_and_sizes_must_be_positive() {
     let (_dir, path) = fixture(&sheet_source());
-    for stub_length in [-5.0, 0.0] {
+    for stub_length in [-5.0] {
         assert_refused(
             "connect_to_net",
             &path,
@@ -482,4 +482,228 @@ async fn justify_refusal_does_not_suggest_the_token_it_refused() {
     assert!(!message.contains("or center"), "{message}");
     assert!(message.contains("omit"), "{message}");
     assert_eq!(read(&path), before);
+}
+
+// ─── #37: stub_length 0 and sub-nanometre stubs ──────────────────────────────
+
+fn tree_of(path: &Path) -> konnect_sexp::SexpNode {
+    konnect_sexp::parse_sexp(&read(path)).unwrap()
+}
+
+/// A local label of `net` at `(x, y)`, spliced before `sheet_instances`.
+fn with_label(source: &str, net: &str, x: f64, y: f64) -> String {
+    source.replace(
+        "\t(sheet_instances",
+        &format!("\t(label \"{net}\" (at {x} {y} 0) (uuid \"l-{net}\"))\n\t(sheet_instances"),
+    )
+}
+
+#[tokio::test]
+async fn zero_stub_places_the_label_on_the_pin_with_no_wire() {
+    let (_dir, path) = fixture(&sheet_source());
+    let wires_before = konnect_sexp::schematic::extract_wires(&tree_of(&path)).len();
+    let junctions_before = count(&path, "junction");
+    let args = json!({ "net": "N", "reference": "R1", "pin_number": "1", "stub_length": 0 });
+    let result = call("connect_to_net", &path, args.clone()).await;
+    assert!(!result.is_error, "{result:?}");
+    let response = body(&result);
+    assert!(
+        response.get("wire").is_none(),
+        "no wire is reported: {response}"
+    );
+    assert_eq!(response["label"]["x"], 101.6, "{response}");
+    assert_eq!(response["label"]["y"], 97.79, "{response}");
+
+    let tree = tree_of(&path);
+    assert_eq!(
+        konnect_sexp::schematic::extract_wires(&tree).len(),
+        wires_before
+    );
+    assert_eq!(count(&path, "junction"), junctions_before);
+    let labels: Vec<_> = konnect_sexp::schematic::extract_labels(&tree)
+        .into_iter()
+        .filter(|label| label.net == "N")
+        .collect();
+    assert_eq!(labels.len(), 1, "{labels:?}");
+    assert!((labels[0].x - 101.6).abs() < 1e-9 && (labels[0].y - 97.79).abs() < 1e-9);
+
+    // The same call again is a no-op.
+    let written = read(&path);
+    let again = call("connect_to_net", &path, args).await;
+    assert!(!again.is_error, "{again:?}");
+    assert_eq!(body(&again)["already_connected"], true);
+    assert_eq!(read(&path), written);
+}
+
+#[tokio::test]
+async fn zero_stub_refuses_to_join_a_pin_already_on_another_net() {
+    // A label of another name on the pin itself.
+    let (_dir, path) = fixture(&with_label(&sheet_source(), "OTHER", 101.6, 97.79));
+    assert_refused(
+        "connect_to_net",
+        &path,
+        json!({ "net": "N", "reference": "R1", "pin_number": "1", "stub_length": 0 }),
+        "would_join_nets",
+        None,
+    )
+    .await;
+    // R3 pin 1 sits mid-span on a wire whose end carries another name.
+    let (_dir, path) = fixture(&with_label(&sheet_source(), "OTHER", 146.05, 97.79));
+    assert_refused(
+        "connect_to_net",
+        &path,
+        json!({ "net": "N", "reference": "R3", "pin_number": "1", "stub_length": 0 }),
+        "would_join_nets",
+        None,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn stub_lengths_that_cannot_be_written_are_refused_by_the_handler() {
+    let (_dir, path) = fixture(&sheet_source());
+    for stub_length in [json!(-1.0), json!(1e-7), json!("2.54")] {
+        assert_refused(
+            "connect_to_net",
+            &path,
+            json!({ "net": "N", "reference": "R1", "pin_number": "1",
+                    "stub_length": stub_length }),
+            "invalid_argument",
+            Some("stub_length"),
+        )
+        .await;
+        assert_refused(
+            "batch_connect_to_net",
+            &path,
+            json!({ "net": "N", "pins": [{ "reference": "R1", "pin_number": "1" }],
+                    "stub_length": stub_length }),
+            "invalid_argument",
+            Some("stub_length"),
+        )
+        .await;
+    }
+}
+
+#[test]
+fn connect_to_net_schema_accepts_a_zero_stub() {
+    let definition = all_tools()
+        .into_iter()
+        .find(|definition| definition.name == "connect_to_net")
+        .unwrap();
+    let args = |stub: f64| json!({ "schematic": "s.kicad_sch", "net": "N", "stub_length": stub });
+    assert!(definition.input_validator.is_valid(&args(0.0)));
+    assert!(definition.input_validator.is_valid(&args(2.54)));
+    assert!(!definition.input_validator.is_valid(&args(-1.0)));
+}
+
+// ─── #37: pin locations report the placed mirror ─────────────────────────────
+
+/// `R1` vertical with `(mirror x)`, `R2` unmirrored, `R3` with `(mirror y)`,
+/// `R4` with `(mirror xy)`.
+fn mirrored_sheet_source() -> String {
+    let mirrored = |reference: &str, uuid: &str, x: f64, mirror: &str| {
+        symbol(reference, uuid, x, 101.6).replacen(
+            "(unit 1)",
+            &format!("(mirror {mirror}) (unit 1)"),
+            1,
+        )
+    };
+    sheet_source()
+        .replace(
+            &symbol("R1", "u-r1", 101.6, 101.6),
+            &mirrored("R1", "u-r1", 101.6, "x"),
+        )
+        .replace(
+            &symbol("R3", "u-r3", 152.4, 101.6),
+            &mirrored("R3", "u-r3", 152.4, "y"),
+        )
+        .replace(
+            "\t(sheet_instances",
+            &format!("{}\t(sheet_instances", mirrored("R4", "u-r4", 177.8, "xy")),
+        )
+}
+
+#[tokio::test]
+async fn pin_locations_report_each_placements_mirror() {
+    let (_dir, path) = fixture(&mirrored_sheet_source());
+    for (reference, mirror_x, mirror_y) in [
+        ("R1", true, false),
+        ("R2", false, false),
+        ("R3", false, true),
+        ("R4", true, true),
+    ] {
+        let result = call(
+            "get_schematic_pin_locations",
+            &path,
+            json!({ "reference": reference }),
+        )
+        .await;
+        assert!(!result.is_error, "{result:?}");
+        let response = body(&result);
+        assert_eq!(response["mirror_x"], mirror_x, "{reference}: {response}");
+        assert_eq!(response["mirror_y"], mirror_y, "{reference}: {response}");
+        assert_eq!(response["units"][0]["mirror_x"], mirror_x, "{response}");
+        assert_eq!(response["units"][0]["mirror_y"], mirror_y, "{response}");
+    }
+    // (mirror x) on a vertical resistor swaps its pins.
+    let result = call(
+        "get_schematic_pin_locations",
+        &path,
+        json!({ "reference": "R1" }),
+    )
+    .await;
+    let pins = body(&result)["pins"].clone();
+    assert_eq!(pins[0]["number"], "1");
+    assert_eq!(pins[0]["y"], 105.41, "{pins}");
+    assert_eq!(pins[1]["y"], 97.79, "{pins}");
+
+    let batch = call(
+        "batch_get_schematic_pin_locations",
+        &path,
+        json!({ "references": ["R1", "R2"] }),
+    )
+    .await;
+    let components = body(&batch)["components"].clone();
+    assert_eq!(components[0]["mirror_x"], true, "{components}");
+    assert_eq!(components[0]["units"][0]["mirror_x"], true, "{components}");
+    assert_eq!(components[1]["mirror_x"], false, "{components}");
+}
+
+#[tokio::test]
+async fn pin_locations_report_mirror_per_unit() {
+    // Two units of one reference; only unit 2 is mirrored.
+    let unit = |unit: u32, x: f64, mirror: &str| {
+        format!(
+            "\t(symbol (lib_id \"Device:R\") (at {x} 101.6 0) {mirror}(unit {unit}) (uuid \"u-u{unit}\")\n\
+             \t\t(property \"Reference\" \"U1\" (at {x} 101.6 0))\n\
+             \t\t(property \"Value\" \"10k\" (at {x} 101.6 0))\n\
+             \t\t(instances (project \"s\" (path \"/root\" (reference \"U1\") (unit {unit}))))\n\
+             \t)\n"
+        )
+    };
+    let source = sheet_source().replace(
+        "\t(sheet_instances",
+        &format!(
+            "{}{}\t(sheet_instances",
+            unit(1, 200.0, ""),
+            unit(2, 220.0, "(mirror y) ")
+        ),
+    );
+    let (_dir, path) = fixture(&source);
+    let result = call(
+        "get_schematic_pin_locations",
+        &path,
+        json!({ "reference": "U1" }),
+    )
+    .await;
+    assert!(!result.is_error, "{result:?}");
+    let response = body(&result);
+    let units = response["units"].as_array().unwrap();
+    let mirror_of = |n: u32| {
+        let entry = units.iter().find(|u| u["unit"] == n).unwrap();
+        (entry["mirror_x"].clone(), entry["mirror_y"].clone())
+    };
+    assert_eq!(mirror_of(1), (json!(false), json!(false)), "{response}");
+    assert_eq!(mirror_of(2), (json!(false), json!(true)), "{response}");
+    assert_eq!(response["mirror_y"], false, "anchor is unit 1: {response}");
 }
