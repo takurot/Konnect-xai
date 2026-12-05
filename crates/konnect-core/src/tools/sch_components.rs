@@ -297,7 +297,11 @@ pub fn tools() -> Vec<ToolDef> {
              accounting for rotation and mirroring. Uses the canonical pin transform. \
              Each pin also reports 'orientation_degrees', the direction leading away \
              from the symbol body (0 = east) — a net label at the pin must read that \
-             way or its text runs back over the symbol's pin names — and 'length_mm'.",
+             way or its text runs back over the symbol's pin names — and 'length_mm'. \
+             Coordinates and 'orientation_degrees' already include the placement's \
+             mirror. Each 'units' entry reports its own 'mirror_x' / 'mirror_y' \
+             (KiCad's '(mirror x)' / '(mirror y)'); the top-level pair is the anchor \
+             (lowest) unit's, so join a top-level 'pins' entry to 'units' on 'unit'.",
             json!({
                 "type": "object",
                 "properties": {
@@ -311,8 +315,8 @@ pub fn tools() -> Vec<ToolDef> {
         tool!(
             "batch_get_schematic_pin_locations",
             "Get pin locations for multiple components in a single file read. Reports the \
-             same per-pin fields as get_schematic_pin_locations, including \
-             'orientation_degrees' and 'length_mm'.",
+             same fields as get_schematic_pin_locations, including \
+             'orientation_degrees', 'length_mm' and each unit's 'mirror_x' / 'mirror_y'.",
             json!({
                 "type": "object",
                 "properties": {
@@ -4069,6 +4073,9 @@ fn pin_locations_for_reference(
             "x": round6(instance.x),
             "y": round6(instance.y),
             "rotation": instance.rotation,
+            // The flags pin_transform() applied to these pins (#37).
+            "mirror_x": instance.mirror_x,
+            "mirror_y": instance.mirror_y,
             "pins": pins
         }));
     }
@@ -4082,6 +4089,8 @@ fn pin_locations_for_reference(
         "x": round6(anchor.x),
         "y": round6(anchor.y),
         "rotation": anchor.rotation,
+        "mirror_x": anchor.mirror_x,
+        "mirror_y": anchor.mirror_y,
         "unit_count": units.len(),
         "units": units,
         "pins": all_pins

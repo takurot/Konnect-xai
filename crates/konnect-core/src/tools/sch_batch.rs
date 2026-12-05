@@ -9,7 +9,7 @@ use crate::mcp::protocol::CallToolResult;
 use crate::outcome::{self, BatchOutcome, ItemFailure};
 use crate::tool;
 use crate::tools::{
-    find_all_symbol_instance_blocks, get_path, invalid_arg, opt_f64, opt_str, opt_u32,
+    find_all_symbol_instance_blocks, get_path, invalid_arg, opt_str, opt_stub_length, opt_u32,
     require_array, require_f64, require_str, schematic_rotation_arg, ToolDef,
 };
 use konnect_schematic_editor as cse;
@@ -76,7 +76,8 @@ pub fn tools() -> Vec<ToolDef> {
                     },
                     "stub_length": { "type": "number", "minimum": 0, "default": 0,
                         "description": "Length in mm of the wire stub at each pin. 0 (default) puts the \
-                                        label on the pin endpoint with no wire; connect_to_net uses 2.54." },
+                                        label on the pin endpoint with no wire; connect_to_net uses 2.54. A \
+                                        positive length below 1 nm is refused." },
                     "label_type": {
                         "type": "string",
                         "enum": ["net_label", "global_label"],
@@ -494,7 +495,10 @@ async fn handle_batch_connect_to_net(
     // Defaults are the batch tool's own output from before these options:
     // a local label on the pin endpoint and no wire (#701).
     let direction = opt_str(args, "direction").unwrap_or("auto");
-    let stub_length = opt_f64(args, "stub_length").unwrap_or(0.0);
+    let stub_length = match opt_stub_length(args, 0.0) {
+        Ok(length) => length,
+        Err(error) => return Ok(error),
+    };
     let label_type = opt_str(args, "label_type").unwrap_or("net_label");
     // Plain labels on the pin keep the string splice; anything else goes
     // through the editor model connect_to_net uses.

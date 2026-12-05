@@ -3,6 +3,30 @@
 Konnect's tool schemas are public API. This file records intentional argument
 removals and the supported replacement workflow.
 
+## Unreleased: zero-length stubs and mirrored pin locations (#37)
+
+`connect_to_net` accepts `stub_length: 0` and places the label on the pin
+endpoint with no wire and no junction, as `batch_connect_to_net` does. The
+response then omits `wire`. The net-join check still runs at the pin: a label
+of the same net already there returns `already_connected`, and another name on
+the pin's net is `would_join_nets` unless `allow_join`. This supersedes the
+#132 refusal of a zero `connect_to_net.stub_length` and the #701 note that `0`
+differed between the two tools.
+
+Both tools read `stub_length` through one parser. A non-number, a negative
+value, or a positive value that rounds to zero at KiCad's 1 nm resolution is
+refused with `invalid_argument` on `stub_length` and no write. Before, a
+sub-nanometre length wrote a zero-length wire in both tools, and
+`batch_connect_to_net` treated a non-number as `0` and drew a negative length
+backwards. The batch refuses the whole call, not per pin, and its response
+reports the rounded length.
+
+`get_schematic_pin_locations` and `batch_get_schematic_pin_locations` add
+`mirror_x` and `mirror_y` at the top level (the anchor unit) and in each
+`units` entry, with the meaning `get_schematic_component` gives them. Existing
+fields are unchanged; pin coordinates and `orientation_degrees` already
+included the mirror.
+
 ## Unreleased: annotation refuses while another sheet is unreadable (#189)
 
 `annotate_schematic` reserves the numbers used on the project's other sheets.
@@ -366,7 +390,8 @@ Schematic write tools refuse values KiCad would clamp, move or flag, with
 - Blank net names, or names containing control characters
   (`add_schematic_net_label`, `connect_passthrough`).
 - `connect_to_net.stub_length` and `add_schematic_text.size` of zero or less,
-  and zero-length bus segments.
+  and zero-length bus segments. (#37 later made `stub_length: 0` place the
+  label on the pin; see that section.)
 - `edit_sheet` resizes that leave a sheet pin off its edge.
 
 `add_no_connect` and `add_junction` are idempotent. A repeat returns
@@ -1117,6 +1142,7 @@ applies to every pin in the call, and an explicit value places exactly what
 `stub_length: 0` (label on the endpoint, no wire), `direction: "auto"` and
 `label_type: "net_label"`. `stub_length` must be `0` or more. Unlike
 `connect_to_net`, `0` draws no wire at all rather than a zero-length one.
+(Since #37 `connect_to_net` does the same.)
 
 Each pin gets its own stub wire. Where a label of the net already sits at a
 stub's end, from the file or from an earlier pin in the call, the batch reuses
