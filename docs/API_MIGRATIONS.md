@@ -18,8 +18,8 @@ value, or a positive value that rounds to zero at KiCad's 1 nm resolution is
 refused with `invalid_argument` on `stub_length` and no write. Before, a
 sub-nanometre length wrote a zero-length wire in both tools, and
 `batch_connect_to_net` treated a non-number as `0` and drew a negative length
-backwards. The batch refuses the whole call, not
-per pin, and its response reports the rounded length.
+backwards. The batch refuses the whole call, not per pin, and its response
+reports the rounded length.
 
 `get_schematic_pin_locations` and `batch_get_schematic_pin_locations` add
 `mirror_x` and `mirror_y` at the top level (the anchor unit) and in each

@@ -105,8 +105,10 @@ stays the lowest unit, first in file order (unchanged).
 - B3: on a hand-written vertical resistor with `(mirror x)` (pins 1 and 2
   swap), labels placed by coordinate (`connect_to_net` `pin_x`/`pin_y` =
   reported `x`/`y`, `stub_length: 0`) put the expected pin on each net in
-  the kicad-cli netlist. Without kicad-cli the structural assertions still
-  run and the netlist check is reported as not verified.
+  the kicad-cli netlist. This is an E2E check through the stdio server: the
+  oracle is KiCad's netlist, and Konnect's own readback would be circular.
+  The unit tests cover the structural half (B1's pin swap under
+  `(mirror x)`). Without kicad-cli, B3 is reported as not verified.
 
 ## Out of scope
 
