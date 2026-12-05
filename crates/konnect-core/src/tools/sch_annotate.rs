@@ -913,16 +913,59 @@ fn select_project(
             ),
         )
     };
+    // Naming a project cannot make unreadable files' numbers visible, so the
+    // only advice is to fix them.
+    let refuse_unreadable = |reason: String, unreadable: Vec<String>| {
+        let reason = format!(
+            "{reason} These files could not be read: {}",
+            unreadable.join("; ")
+        );
+        CallToolResult::error_kind(
+            ToolErrorKind::InvalidArgument {
+                field: "project".to_string(),
+                reason: reason.clone(),
+            },
+            format!(
+                "Cannot decide which project's instance records to annotate: {reason}. \
+                 Fix each listed file, then run the call again; nothing was written."
+            ),
+        )
+    };
     // Ownership is consulted even for an explicit project: it is what makes
-    // the other sheets' numbers visible.
+    // the other sheets' numbers visible. Unproven ownership with a named
+    // project still surveys that project's sheets when exactly one candidate
+    // `.kicad_pro` carries the name, so a broken sheet blocks the write.
+    let mut fallback = None;
     let owner = match crate::tools::resolve_schematic_ownership(path) {
         Ok(owner) => owner,
         Err(error) if requested.is_some() && !require_proven_owner => {
-            info!("[annotate] project ownership not proven ({error}); only this file's numbers are reserved");
+            fallback = requested.and_then(|project| candidate_project_file(path, project));
+            if let Some(file) = fallback.as_deref() {
+                if saved_roots(path, Some(file)).is_err() {
+                    return Err(refuse_unreadable(
+                        format!("project ownership is not proven: {error}"),
+                        vec![unreadable_project(file)],
+                    ));
+                }
+            }
+            info!(
+                "[annotate] project ownership not proven ({error}); surveying {:?}",
+                fallback.as_deref().unwrap_or(path)
+            );
             None
         }
         Err(error) => {
-            return Err(refuse(format!("project ownership is not proven: {error}")));
+            let names: Vec<&str> = requested
+                .into_iter()
+                .chain(named.iter().map(String::as_str))
+                .collect();
+            let unreadable = unreadable_in_candidates(path, &names);
+            let reason = format!("project ownership is not proven: {error}");
+            return Err(if unreadable.is_empty() {
+                refuse(reason)
+            } else {
+                refuse_unreadable(reason, unreadable)
+            });
         }
     };
     let owner_stem = owner.as_ref().map(|owner| {
@@ -945,6 +988,7 @@ fn select_project(
             .as_ref()
             .filter(|_| owner_stem.as_deref() == Some(project))
             .map(|owner| owner.project_file.clone())
+            .or_else(|| fallback.clone().filter(|_| requested == Some(project)))
     };
     if named.is_empty() && requested.is_none() {
         return Ok((
@@ -980,6 +1024,44 @@ fn select_project(
     }
 }
 
+/// The one candidate `.kicad_pro` named `project`, if exactly one exists.
+fn candidate_project_file(path: &Path, project: &str) -> Option<PathBuf> {
+    let candidates = super::schematic_project_candidates(path).ok()?;
+    let mut named = candidates
+        .into_iter()
+        .filter(|file| file.file_stem().and_then(|stem| stem.to_str()) == Some(project));
+    let file = named.next()?;
+    named.next().is_none().then_some(file)
+}
+
+fn unreadable_project(file: &Path) -> String {
+    format!("{}: is not a readable KiCad project", file.display())
+}
+
+/// `"<sheet>: <why>"` for each unreadable sheet of the candidate projects
+/// with one of `names`: what keeps ownership from being proven.
+fn unreadable_in_candidates(path: &Path, names: &[&str]) -> Vec<String> {
+    let Ok(candidates) = super::schematic_project_candidates(path) else {
+        return Vec::new();
+    };
+    candidates
+        .iter()
+        .filter_map(|file| {
+            let stem = file.file_stem()?.to_str()?;
+            if !names.contains(&stem) {
+                return None;
+            }
+            Some(match saved_roots(path, Some(file)) {
+                Ok((roots, _)) => inspect_sheets(&roots, path, stem).unreadable_reasons(),
+                Err(_) => vec![unreadable_project(file)],
+            })
+        })
+        .flatten()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
 type SheetRoot = (PathBuf, Option<String>);
 type ProjectInput = (PathBuf, String);
 
@@ -987,12 +1069,43 @@ type ProjectInput = (PathBuf, String);
 struct SheetSurvey {
     reserved: Reserved,
     consulted: Vec<String>,
-    unreadable: BTreeSet<String>,
+    /// Keyed by canonical path, so two spellings of one file count once.
+    unreadable: BTreeMap<PathBuf, UnreadableSheet>,
     unannotated: Vec<OtherSheet>,
     trees: BTreeMap<PathBuf, SexpNode>,
     sources: BTreeMap<PathBuf, String>,
     displays: BTreeMap<PathBuf, String>,
     offer_recovery: bool,
+}
+
+/// A sheet whose numbers cannot be reserved, and why.
+struct UnreadableSheet {
+    display: String,
+    reason: String,
+}
+
+impl SheetSurvey {
+    fn mark_unreadable(&mut self, canonical: PathBuf, display: String, reason: String) {
+        self.unreadable
+            .entry(canonical)
+            .or_insert(UnreadableSheet { display, reason });
+    }
+
+    fn unreadable_paths(&self) -> Vec<&str> {
+        self.unreadable
+            .values()
+            .map(|sheet| sheet.display.as_str())
+            .collect()
+    }
+
+    /// One `"<sheet>: <why>"` entry per sheet; a write is refused while any
+    /// would apply.
+    fn unreadable_reasons(&self) -> Vec<String> {
+        self.unreadable
+            .values()
+            .map(|sheet| format!("{}: {}", sheet.display, sheet.reason))
+            .collect()
+    }
 }
 
 #[derive(Serialize)]
@@ -1053,21 +1166,46 @@ fn inspect_sheets(roots: &[SheetRoot], path: &Path, project: &str) -> SheetSurve
     while let Some((file, mut ancestors)) = stack.pop() {
         let canonical = canonical_file(&file);
         let display = file.display().to_string();
-        if ancestors.len() > super::sch_hierarchy::MAX_HIERARCHY_DEPTH
-            || ancestors.contains(&canonical)
-        {
-            survey.unreadable.insert(display);
+        let parent = || {
+            ancestors
+                .last()
+                .and_then(|parent| survey.displays.get(parent))
+                .cloned()
+                .unwrap_or_default()
+        };
+        if ancestors.contains(&canonical) {
+            let reason = format!("referenced recursively from {}", parent());
+            survey.mark_unreadable(canonical, display, reason);
+            continue;
+        }
+        if ancestors.len() > super::sch_hierarchy::MAX_HIERARCHY_DEPTH {
+            let reason = format!(
+                "nested deeper than {} sheets below {}",
+                super::sch_hierarchy::MAX_HIERARCHY_DEPTH,
+                parent()
+            );
+            survey.mark_unreadable(canonical, display, reason);
             continue;
         }
         if !seen.insert(canonical.clone()) {
             continue;
         }
-        let parsed = read_consistent(&file)
+        let source = match read_consistent(&file) {
+            Ok(source) => source,
+            Err(SexpError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                survey.mark_unreadable(canonical, display, "not found".into());
+                continue;
+            }
+            Err(_) => {
+                survey.mark_unreadable(canonical, display, "cannot be read".into());
+                continue;
+            }
+        };
+        let Some(tree) = parse_sexp(&source)
             .ok()
-            .and_then(|source| parse_sexp(&source).ok().map(|tree| (source, tree)));
-        let Some((source, tree)) = parsed.filter(|(_, tree)| tree.head() == Some("kicad_sch"))
+            .filter(|tree| tree.head() == Some("kicad_sch"))
         else {
-            survey.unreadable.insert(display);
+            survey.mark_unreadable(canonical, display, "is not a KiCad schematic".into());
             continue;
         };
         ancestors.push(canonical.clone());
@@ -1109,7 +1247,11 @@ fn inspect_sheets(roots: &[SheetRoot], path: &Path, project: &str) -> SheetSurve
                     survey.consulted.push(display.clone());
                 }
                 Err(_) => {
-                    survey.unreadable.insert(display.clone());
+                    survey.mark_unreadable(
+                        canonical.clone(),
+                        display.clone(),
+                        "its symbols cannot be read".into(),
+                    );
                 }
             }
         }
@@ -1127,11 +1269,12 @@ fn reserved_on_other_sheets(
     project: &str,
 ) -> (Reserved, Vec<String>, Vec<String>) {
     let survey = inspect_sheets(&[(root.to_path_buf(), None)], target, project);
-    (
-        survey.reserved,
-        survey.consulted,
-        survey.unreadable.into_iter().collect(),
-    )
+    let unreadable = survey
+        .unreadable_paths()
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    (survey.reserved, survey.consulted, unreadable)
 }
 
 /// Numeric pages precede text pages. Compare digit runs in text naturally,
@@ -1352,6 +1495,7 @@ fn body(
     symbols: &[PlacedSymbol],
     written: bool,
 ) -> Value {
+    let blocking = blocking_reasons(plan, survey);
     let mut unresolved = json!(plan.unresolved);
     if survey.offer_recovery && survey.unreadable.is_empty() {
         let used =
@@ -1375,13 +1519,67 @@ fn body(
         "outside_project": plan.outside_project,
         "scope": "saved_schematic",
         "other_sheets_consulted": survey.consulted,
-        "other_sheets_unreadable": survey.unreadable,
+        "other_sheets_unreadable": survey.unreadable_paths(),
+        "plan_status": if blocking.is_empty() { "ready" } else { "blocked" },
+        "blocking_reasons": blocking,
         "other_sheets_unannotated": survey.unannotated,
         "unannotated_before": plan.unannotated_before,
         "duplicates_before": plan.duplicates_before,
         "assigned": plan.assignments,
         "unresolved": unresolved,
     })
+}
+
+/// Why a real run of `plan` would be refused: numbers it would assign could
+/// already be used on a sheet whose numbers were not reserved.
+fn blocking_reasons(plan: &AnnotationPlan, survey: &SheetSurvey) -> Vec<String> {
+    if plan.assignments.is_empty() {
+        Vec::new()
+    } else {
+        survey.unreadable_reasons()
+    }
+}
+
+const UNBLOCK_INSTRUCTION: &str = "Do not repeat this call until each sheet in \
+    error.reasons (or blocking_reasons) is fixed: restore a sheet that is not found or \
+    remove it from its parent sheet in KiCad, fix the permissions of one that cannot be \
+    read, repair one that is not a KiCad schematic or whose symbols cannot be read (for \
+    example from a backup), and fix a recursive or too-deep sheet reference in KiCad. \
+    Then run annotate_schematic again with the same arguments; nothing was written.";
+
+fn unblock_retry() -> Value {
+    json!({"safe": true, "scope": "whole_request", "instruction": UNBLOCK_INSTRUCTION})
+}
+
+/// A refusal before any write: another sheet's numbers could not be reserved.
+fn blocked(path: &Path, reasons: Vec<String>, requested: usize) -> CallToolResult {
+    let message = format!(
+        "Annotation refused before writing; {} is unchanged. These sheets of the project \
+         could not be read, so their designators could not be reserved and a new number \
+         could duplicate one of theirs: {}. Fix each sheet, then run annotate_schematic \
+         again.",
+        path.display(),
+        reasons.join("; ")
+    );
+    let result = CallToolResult::error_kind(
+        ToolErrorKind::PlanBlocked {
+            operation: OPERATION.to_string(),
+            reasons,
+        },
+        message,
+    );
+    outcome::attach(
+        result,
+        outcome::summary(
+            OutcomeStatus::Failed,
+            path.display().to_string(),
+            "saved_file",
+            requested,
+            0,
+            requested,
+            Some(unblock_retry()),
+        ),
+    )
 }
 
 /// Rename exactly one logical placement selected by the recovery response.
@@ -1646,11 +1844,18 @@ fn annotate_file_with_persistence(
         &placement,
         options.resolve_duplicates,
     );
+    // Recovery calls go through edit_schematic_component, which needs proven
+    // ownership; a project surveyed only because it was named does not have it.
     survey.offer_recovery = !plan.unresolved.is_empty()
-        && (project_file.is_some()
+        && ((project_file.is_some()
+            && crate::tools::resolve_schematic_ownership(path).is_ok_and(|owner| owner.is_some()))
             || super::schematic_project_candidates(path).is_ok_and(|paths| paths.is_empty()));
     let target = path.display().to_string();
     let requested = plan.assignments.len() + plan.unresolved.len();
+    let blocking = blocking_reasons(&plan, &survey);
+    if !options.dry_run && !blocking.is_empty() {
+        return blocked(path, blocking, requested);
+    }
 
     if options.dry_run || plan.assignments.is_empty() {
         let status = if plan.unresolved.is_empty() && survey.unreadable.is_empty() {
@@ -1663,8 +1868,17 @@ fn annotate_file_with_persistence(
         } else {
             "saved_file"
         };
+        let retry = match retry_for(&plan, options.resolve_duplicates) {
+            _ if !blocking.is_empty() => Some(unblock_retry()),
+            Some(_) if !survey.unreadable.is_empty() => Some(unblock_retry()),
+            retry => retry,
+        };
         let mut response = body(path, &options, &plan, &survey, &before, false);
-        response["message"] = json!(if options.dry_run {
+        response["message"] = json!(if options.dry_run && !blocking.is_empty() {
+            "Dry run: nothing was written. A real run would be refused: some other sheets \
+             could not be read (see blocking_reasons); assigned lists what it would write \
+             once they are fixed."
+        } else if options.dry_run {
             "Dry run: nothing was written; assigned lists what a real run would write."
         } else if plan.unresolved.is_empty() && !survey.unreadable.is_empty() {
             "Nothing was written: some other sheets could not be read."
@@ -1682,7 +1896,7 @@ fn annotate_file_with_persistence(
                 requested,
                 plan.assignments.len(),
                 plan.unresolved.len(),
-                retry_for(&plan, options.resolve_duplicates),
+                retry,
             ),
         );
     }
@@ -1811,10 +2025,8 @@ fn annotate_file_with_persistence(
         &placement,
         options.resolve_duplicates,
     );
-    let status = if remaining.assignments.is_empty()
-        && remaining.unresolved.is_empty()
-        && survey.unreadable.is_empty()
-    {
+    // A plan with assignments and an unreadable sheet was refused above.
+    let status = if remaining.assignments.is_empty() && remaining.unresolved.is_empty() {
         OutcomeStatus::Complete
     } else {
         OutcomeStatus::Partial
@@ -1824,8 +2036,6 @@ fn annotate_file_with_persistence(
     response["message"] = json!(match status {
         OutcomeStatus::Complete =>
             "Annotated the requested schematic. See other_sheets_unannotated for other files.",
-        _ if remaining.unresolved.is_empty() =>
-            "Annotated the requested schematic; some other sheets could not be read.",
         _ => "Annotated what could be decided; the listed groups are unresolved.",
     });
     outcome::attach(
@@ -3099,6 +3309,258 @@ mod tests {
             "{body}"
         );
         assert_eq!(std::fs::read_to_string(&a).unwrap(), a_before);
+    }
+
+    /// Annotate sheet `b` to R1, so an unreadable `b` hides a used number.
+    fn project_with_b_numbered() -> (tempfile::TempDir, PathBuf, PathBuf, String) {
+        let dir = concurrent_project();
+        let a = dir.path().join("a.kicad_sch");
+        let b = dir.path().join("b.kicad_sch");
+        let numbered = response_json(&annotate_file(&b, AnnotateOptions::default()));
+        assert_eq!(numbered["outcome"]["status"], "complete", "{numbered}");
+        assert_eq!(project_references(dir.path()), ["R?", "R1"]);
+        let b_saved = std::fs::read_to_string(&b).unwrap();
+        (dir, a, b, b_saved)
+    }
+
+    /// Insert a sheet node pointing at `file` into the schematic at `into`.
+    fn add_sheet_reference(into: &Path, file: &str) {
+        let saved = std::fs::read_to_string(into).unwrap();
+        let close = saved.trim_end().len() - 1;
+        let sheet = format!(
+            "\t(sheet (at 10 10) (size 10 10) \
+             (uuid \"7f2c3a10-0000-4000-8000-000000000189\") \
+             (property \"Sheetname\" \"loop\" (at 10 9 0)) \
+             (property \"Sheetfile\" \"{file}\" (at 10 21 0)))\n"
+        );
+        std::fs::write(
+            into,
+            format!("{}{sheet}{}", &saved[..close], &saved[close..]),
+        )
+        .unwrap();
+    }
+
+    fn named_project() -> AnnotateOptions {
+        AnnotateOptions {
+            project: Some("ordering".into()),
+            ..Default::default()
+        }
+    }
+
+    fn dry_run() -> AnnotateOptions {
+        AnnotateOptions {
+            dry_run: true,
+            ..Default::default()
+        }
+    }
+
+    /// Keep `b` a parseable schematic whose symbols cannot be read.
+    fn break_symbols(b: &Path, b_saved: &str) {
+        assert!(b_saved.contains("(reference \"R1\")"));
+        std::fs::write(
+            b,
+            b_saved.replace("(reference \"R1\")", "(designator \"R1\")"),
+        )
+        .unwrap();
+    }
+
+    /// Run a real annotation of `a` and assert it was refused untouched.
+    fn assert_blocked(a: &Path, options: AnnotateOptions, expected_reasons: &[String]) -> Value {
+        let a_before = std::fs::read_to_string(a).unwrap();
+        let result = annotate_file(a, options);
+        let body = response_json(&result);
+        assert!(result.is_error, "{body}");
+        assert_eq!(
+            extract_error_kind(&result).as_deref(),
+            Some("plan_blocked"),
+            "{body}"
+        );
+        assert_eq!(body["error"]["operation"], "annotate_schematic", "{body}");
+        assert_eq!(body["error"]["reasons"], json!(expected_reasons), "{body}");
+        assert_eq!(body["outcome"]["status"], "failed", "{body}");
+        assert_eq!(body["outcome"]["source"], "saved_file", "{body}");
+        assert_eq!(body["outcome"]["completed"], 0, "{body}");
+        assert_eq!(body["outcome"]["failed"], 1, "{body}");
+        assert_eq!(body["outcome"]["retry"]["safe"], true, "{body}");
+        assert_eq!(body["outcome"]["retry"]["scope"], "whole_request", "{body}");
+        let instruction = body["outcome"]["retry"]["instruction"].as_str().unwrap();
+        assert!(instruction.starts_with("Do not repeat"), "{body}");
+        let message = body["message"].as_str().unwrap();
+        for reason in expected_reasons {
+            assert!(message.contains(reason.as_str()), "{body}");
+        }
+        assert_eq!(std::fs::read_to_string(a).unwrap(), a_before);
+        body
+    }
+
+    /// Unproven ownership is refused, and the refusal names the broken sheet.
+    fn assert_ownership_refusal_names(a: &Path, reason: &str) {
+        let a_before = std::fs::read_to_string(a).unwrap();
+        let result = annotate_file(a, AnnotateOptions::default());
+        let body = response_json(&result);
+        assert_eq!(
+            extract_error_kind(&result).as_deref(),
+            Some("invalid_argument"),
+            "{body}"
+        );
+        let message = body["message"].as_str().unwrap();
+        assert!(message.contains(reason), "{body}");
+        assert!(!message.contains("Pass project"), "{body}");
+        assert!(message.contains("Fix each listed file"), "{body}");
+        assert_eq!(std::fs::read_to_string(a).unwrap(), a_before);
+    }
+
+    #[test]
+    fn an_unparseable_sheet_blocks_annotation_that_could_reuse_its_numbers() {
+        let (dir, a, b, b_saved) = project_with_b_numbered();
+        std::fs::write(&b, "(kicad_sch (version 20250114)").unwrap();
+        let reason = format!("{}: is not a KiCad schematic", b.display());
+
+        assert_ownership_refusal_names(&a, &reason);
+        // Naming the project used to skip every other sheet and save R1.
+        assert_blocked(&a, named_project(), std::slice::from_ref(&reason));
+        std::fs::write(&b, &b_saved).unwrap();
+        assert_eq!(project_references(dir.path()), ["R?", "R1"]);
+
+        let rerun = response_json(&annotate_file(&a, AnnotateOptions::default()));
+        assert_eq!(rerun["outcome"]["status"], "complete", "{rerun}");
+        assert_eq!(rerun["plan_status"], "ready", "{rerun}");
+        assert_eq!(rerun["blocking_reasons"], json!([]), "{rerun}");
+        assert_eq!(project_references(dir.path()), ["R2", "R1"]);
+    }
+
+    #[test]
+    fn a_missing_sheet_blocks_annotation() {
+        let (_dir, a, b, _) = project_with_b_numbered();
+        std::fs::remove_file(&b).unwrap();
+        let reason = format!("{}: not found", b.display());
+        assert_ownership_refusal_names(&a, &reason);
+        assert_blocked(&a, named_project(), &[reason]);
+    }
+
+    #[test]
+    fn a_broken_project_file_is_named_and_never_bypassed() {
+        let (dir, a, _, _) = project_with_b_numbered();
+        let project = dir.path().join("ordering.kicad_pro");
+        std::fs::write(&project, "{ not json").unwrap();
+        let reason = format!("{}: is not a readable KiCad project", project.display());
+        assert_ownership_refusal_names(&a, &reason);
+
+        let a_before = std::fs::read_to_string(&a).unwrap();
+        let result = annotate_file(&a, named_project());
+        let body = response_json(&result);
+        assert_eq!(
+            extract_error_kind(&result).as_deref(),
+            Some("invalid_argument"),
+            "{body}"
+        );
+        assert!(
+            body["message"].as_str().unwrap().contains(&reason),
+            "{body}"
+        );
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), a_before);
+    }
+
+    #[test]
+    fn a_sheet_whose_symbols_cannot_be_read_blocks_annotation() {
+        let (_dir, a, b, b_saved) = project_with_b_numbered();
+        break_symbols(&b, &b_saved);
+        let reasons = [format!("{}: its symbols cannot be read", b.display())];
+        assert_blocked(&a, AnnotateOptions::default(), &reasons);
+        assert_blocked(&a, named_project(), &reasons);
+    }
+
+    #[test]
+    fn a_recursive_sheet_reference_blocks_annotation_and_names_its_parent() {
+        let (_dir, a, b, _) = project_with_b_numbered();
+        add_sheet_reference(&b, "b.kicad_sch");
+        assert_blocked(
+            &a,
+            AnnotateOptions::default(),
+            &[format!(
+                "{}: referenced recursively from {}",
+                b.display(),
+                b.display()
+            )],
+        );
+
+        // The target itself closing the cycle names the parent to fix.
+        let (_dir, a, _, _) = project_with_b_numbered();
+        add_sheet_reference(&a, "a.kicad_sch");
+        assert_blocked(
+            &a,
+            named_project(),
+            &[format!(
+                "{}: referenced recursively from {}",
+                a.display(),
+                a.display()
+            )],
+        );
+    }
+
+    #[test]
+    fn a_dry_run_reports_the_blocking_reasons_a_real_run_refuses_with() {
+        let (dir, a, b, b_saved) = project_with_b_numbered();
+        let ready = response_json(&annotate_file(&a, dry_run()));
+        assert_eq!(ready["plan_status"], "ready", "{ready}");
+        assert_eq!(ready["blocking_reasons"], json!([]), "{ready}");
+
+        break_symbols(&b, &b_saved);
+        let a_before = std::fs::read_to_string(&a).unwrap();
+        let result = annotate_file(&a, dry_run());
+        let dry = response_json(&result);
+        assert!(!result.is_error, "{dry}");
+        assert_eq!(dry["written"], false, "{dry}");
+        assert_eq!(dry["outcome"]["status"], "partial", "{dry}");
+        assert_eq!(dry["plan_status"], "blocked", "{dry}");
+        assert!(
+            dry["message"]
+                .as_str()
+                .unwrap()
+                .contains("would be refused"),
+            "{dry}"
+        );
+        assert_eq!(
+            dry["outcome"]["retry"]["instruction"]
+                .as_str()
+                .map(|text| text.starts_with("Do not repeat")),
+            Some(true),
+            "{dry}"
+        );
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), a_before);
+
+        let reasons = [format!("{}: its symbols cannot be read", b.display())];
+        let refused = assert_blocked(&a, AnnotateOptions::default(), &reasons);
+        assert_eq!(dry["blocking_reasons"], refused["error"]["reasons"]);
+        assert_eq!(project_references_of(dir.path(), "a.kicad_sch"), ["R?"]);
+    }
+
+    #[test]
+    fn nothing_to_assign_is_not_blocked_by_an_unreadable_sheet() {
+        let (dir, a, b, b_saved) = project_with_b_numbered();
+        let first = response_json(&annotate_file(&a, AnnotateOptions::default()));
+        assert_eq!(first["outcome"]["status"], "complete", "{first}");
+        break_symbols(&b, &b_saved);
+
+        let result = annotate_file(&a, AnnotateOptions::default());
+        let body = response_json(&result);
+        assert!(!result.is_error, "{body}");
+        assert_eq!(body["written"], false, "{body}");
+        assert_eq!(body["outcome"]["status"], "partial", "{body}");
+        assert_eq!(body["plan_status"], "ready", "{body}");
+        assert_eq!(
+            body["other_sheets_unreadable"],
+            json!([b.display().to_string()]),
+            "{body}"
+        );
+        assert_eq!(project_references_of(dir.path(), "a.kicad_sch"), ["R2"]);
+    }
+
+    fn project_references_of(dir: &Path, sheet: &str) -> Vec<String> {
+        symbols_of(&std::fs::read_to_string(dir.join(sheet)).unwrap())
+            .into_iter()
+            .flat_map(|symbol| symbol.paths.into_iter().map(|row| row.reference))
+            .collect()
     }
 
     #[test]

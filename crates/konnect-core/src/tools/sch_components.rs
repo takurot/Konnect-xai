@@ -260,7 +260,12 @@ pub fn tools() -> Vec<ToolDef> {
              project file changes before the write, or an interrupted Konnect transaction is \
              pending on one of them, this annotation is not written and a retryable 'conflict' \
              asks for the call to be run again with the same arguments; repeat while it is \
-             returned. Other unannotated files are reported and stay untouched. Konnect's own \
+             returned. When another sheet of the project cannot be read (missing, unparseable, \
+             unreadable symbols, or a recursive sheet reference), its numbers cannot be \
+             reserved, so a run that would assign a number is refused with 'plan_blocked' \
+             naming each sheet and why in 'reasons'; fix the sheets, then run it again. \
+             'plan_status' and 'blocking_reasons' show the same verdict on a dry run. \
+             Other unannotated files are reported and stay untouched. Konnect's own \
              implementation \
              — kicad-cli has no annotate command. dry_run returns the plan without writing.",
             json!({
@@ -279,7 +284,7 @@ pub fn tools() -> Vec<ToolDef> {
                     },
                     "project": {
                         "type": "string",
-                        "description": "Project whose instance records to annotate, as named in the symbols' (instances (project …)) blocks. Default: the project that owns the schematic (its .kicad_pro), else the only project the file names; refused with the candidates when that is ambiguous. Other projects' records are never edited."
+                        "description": "Project whose instance records to annotate, as named in the symbols' (instances (project …)) blocks. Default: the project that owns the schematic (its .kicad_pro), else the only project the file names; refused with the candidates when that is ambiguous. When ownership cannot be proven, a named project's sheets are still consulted through the one .kicad_pro of that name beside or above the schematic. Other projects' records are never edited."
                     }
                 },
                 "required": ["schematic"]
