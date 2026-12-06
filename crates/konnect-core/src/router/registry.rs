@@ -40,7 +40,7 @@ pub static ALL_TOOLSETS: &[ToolsetMeta] = &[
     },
     ToolsetMeta {
         name: "sch_wiring",
-        description: "Wires, net labels, power symbols, junctions, no-connects, pin-to-pin connections",
+        description: "Wires, net labels, power symbols, junctions, no-connects, pin-to-pin connections (rename a placed label with sch_batch's rename_schematic_net_label)",
         category: "schematic",
         tool_count: 20,
     },
@@ -58,9 +58,9 @@ pub static ALL_TOOLSETS: &[ToolsetMeta] = &[
     },
     ToolsetMeta {
         name: "sch_batch",
-        description: "Bulk add, edit, delete, and move schematic elements in one call",
+        description: "Bulk add, edit, delete, move, and rename schematic elements in one call, including renaming a placed net label in place",
         category: "schematic",
-        tool_count: 12,
+        tool_count: 13,
     },
     ToolsetMeta {
         name: "sch_export",

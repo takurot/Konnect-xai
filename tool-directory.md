@@ -13,7 +13,7 @@ Compatibility notes for removed or narrowed arguments are recorded in
 ## Overview
 
 - **21 toolsets** organized into 10 categories
-- **231 registered tools** + **7 always-visible meta-tools** = **238 total**
+- **232 registered tools** + **7 always-visible meta-tools** = **239 total**
 - **Discovery pattern**: the server pre-loads only the **starter kit** (`project`, `config`) so baseline `tools/list` costs ~2K tokens instead of ~23K. The LLM reads `list_toolboxes` → calls `load_toolset(name)` to expose additional tools on demand; `unload_toolset(name)` prunes them. `tools/list_changed` is notified on every mutation. If the LLM calls a tool whose toolset isn't loaded, the error names the owning toolset so recovery is a single `load_toolset` hop. `load_toolset` also accepts an array of names to load several toolsets with a single `tools/list` refresh.
 - **Observability**: every `tools/call` is recorded — ring buffer of the last 100 calls + per-tool counters + JSONL at `<konnect dir>/logs/calls.jsonl`. The LLM self-diagnoses via `get_recent_calls` and `server_stats`.
 
@@ -113,7 +113,7 @@ and Windows servers do not.
 | `get_schematic_view` | Render a sheet with kicad-cli and return the path to the SVG it wrote. There is no PNG — KiCad has no schematic rasteriser. The file lands in a temp directory; use `export_schematic_svg` to choose the location. |
 
 ### `sch_wiring` · 20 tools
-**Purpose:** Wires, net labels, power symbols, junctions, no-connects, pin-to-pin connections.
+**Purpose:** Wires, net labels, power symbols, junctions, no-connects, pin-to-pin connections (rename a placed label with `sch_batch`'s `rename_schematic_net_label`).
 **Source:** [`crates/konnect-core/src/tools/sch_wiring.rs`](crates/konnect-core/src/tools/sch_wiring.rs)
 
 | Tool | Description |
@@ -172,8 +172,8 @@ and Windows servers do not.
 | `get_connected_items` | Get all wires, labels, and components connected to a given component by tracing each of its pins. |
 | `check_schematic_overlaps` | Find collisions among placed symbol bodies, pins, visible schematic text, and text over wires. |
 
-### `sch_batch` · 12 tools
-**Purpose:** Bulk add, edit, delete, and move schematic elements in one call.
+### `sch_batch` · 13 tools
+**Purpose:** Bulk add, edit, delete, move, and rename schematic elements in one call, including renaming a placed net label in place.
 **Source:** [`crates/konnect-core/src/tools/sch_batch.rs`](crates/konnect-core/src/tools/sch_batch.rs)
 
 | Tool | Description |
@@ -190,6 +190,7 @@ and Windows servers do not.
 | `validate_component_connections` | Check that every non-passive pin has at least one wire or label connected. Reports unconnected pins. |
 | `batch_place_components` | Place multiple symbols from KiCAD libraries in one write with committed-file readback. Copies each library Value and Footprint unless that entry explicitly overrides it, preserves every saved hierarchy instance, and preflights stale metadata before any placement. Pass explicit references -- there is no auto-numbering; an omitted reference becomes '?' like an eeschema-unannotated symbol, same as `add_schematic_component`. |
 | `batch_connect_pins` | Connect multiple component pin pairs by reference and pin number, in a single file read/write cycle. |
+| `rename_schematic_net_label` | Rename a placed local net label in place: only its text token changes, so uuid, position, rotation, effects and fields are kept byte-for-byte. Select by `uuid` or by current text `net` plus exact `x`/`y`; `scope: "net"` renames every local label of that name on the sheet in one write. Repeating the call is a no-op (`already_named`). A rename that would join two nets or split one (same-name labels of every kind and power symbols join on one sheet) is refused with `plan_blocked` naming the nets and pins, unless `allow_connectivity_change`, which writes and lists them in `connectivity_changes`; a rename that leaves the old name on the net is refused either way. Global and hierarchical labels, bus labels, bus members and text variables are refused. Reports `net_name_after`, `unlisted_symbols` (pins it cannot list) and ERC-style `warnings`. |
 
 ### `sch_export` · 10 tools
 **Purpose:** Export schematic to SVG/PDF/PNG/netlist, run ERC, and synchronize a live PCB.
