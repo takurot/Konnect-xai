@@ -98,8 +98,9 @@ replaced by the requested single axis.
    on; the refusal names each unresolved symbol (reference, `lib_id`) so the
    caller can fix it (for example with `update_symbols_from_library`).
    For the sheet before and the candidate after, compute a signature for every
-   placed pin of every symbol, keyed by (reference, unit, pin number,
-   occurrence), occurrence counted in library pin order so a mirror never
+   placed pin of every symbol, keyed by (reference, unit, placement uuid,
+   pin number, occurrence); two placements sharing one uuid cannot be told
+   apart and are refused with `plan_blocked`, occurrence counted in library pin order so a mirror never
    changes a key:
    - the other pins on the same net (KiCad electrical precision, the analysis
      net graph that the `find_*` tools use: wires, junctions, labels, power
@@ -122,7 +123,10 @@ replaced by the requested single axis.
    before and after (an unwired symbol) or whose pins land back on the same
    nets (e.g. `(mirror y)` on a vertical resistor) passes.
    With `allow_connectivity_change: true` the write proceeds and the response
-   lists the same per-pin changes in `connectivity_changes`.
+   lists the same per-pin changes in `connectivity_changes`. Each change
+   reports the pin's positions, nets and attachment before and after, and the
+   pins that joined or left its net as `connected_pins_added` /
+   `connected_pins_removed` (a difference, not both full sets).
 5. `write_schematic_if_unchanged` against the bytes read in step 1 (revision
    check: a concurrent edit is a conflict, nothing written).
 6. Read back: confirm carried no-connects (`observed_no_connect_moves`) and the

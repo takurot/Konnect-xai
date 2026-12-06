@@ -661,3 +661,50 @@ async fn kicad_netlist_is_unchanged_by_a_passing_mirror_and_follows_an_allowed_o
         "{sig}"
     );
 }
+
+// ─── Review follow-ups ──────────────────────────────────────────────────────
+
+/// Two placements sharing a reference (`R?` before annotation) stay apart in
+/// the guard: the wired one's mirror is a change even though a same-named,
+/// unwired placement follows it in the file.
+#[test]
+fn the_guard_keeps_placements_that_share_a_reference_apart() {
+    let wired = placed("Device:R", "R?", 127.0, 101.6).source();
+    let unwired = placed("Device:R", "R?", 152.4, 101.6)
+        .source()
+        .replace("u-R?-1", "u-R?-other");
+    let before = sheet(
+        &[],
+        &format!(
+            "{}{}{wired}{unwired}",
+            wire(127.0, 97.79, 127.0, 88.9, "w-r"),
+            label("SIG", 127.0, 88.9, "l-sig")
+        ),
+    );
+    let after = before.replacen("(at 127 101.6 0) ", "(at 127 101.6 0) (mirror x) ", 1);
+    let snapshot = |source: &str| ConnectivitySnapshot::of(source).expect("resolvable sheet");
+    let changes = connectivity_changes(&snapshot(&before), &snapshot(&after));
+    assert!(!changes.is_empty(), "the wired R? moved off SIG");
+
+    // Two placements with one uuid cannot be told apart: fail closed.
+    let ambiguous = sheet(&[], &format!("{wired}{wired}"));
+    let reasons = ConnectivitySnapshot::of(&ambiguous)
+        .err()
+        .expect("duplicate identities are refused");
+    assert!(reasons[0].contains("share one identity"), "{reasons:?}");
+}
+
+#[test]
+fn a_reflection_that_did_not_land_is_reported() {
+    let planned = std::collections::BTreeMap::from([(
+        "u-R1-1".to_owned(),
+        std::collections::BTreeMap::from([("Reference".to_owned(), (104.14, 102.87))]),
+    )]);
+    let observed = |y: f64| {
+        json!({ "units": [{ "uuid": "u-R1-1",
+            "field_placements": { "Reference": { "x": 104.14, "y": y } } }] })
+    };
+    assert!(super::sch_mirror::fields_landed(&observed(102.87), &planned).is_ok());
+    let error = super::sch_mirror::fields_landed(&observed(100.33), &planned).unwrap_err();
+    assert!(error.contains("Reference"), "{error}");
+}

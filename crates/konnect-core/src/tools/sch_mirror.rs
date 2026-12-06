@@ -315,7 +315,7 @@ fn field_positions(symbol: &cse::Symbol) -> BTreeMap<String, (f64, f64)> {
 }
 
 /// The reflected field text is in the file where the plan put it.
-fn fields_landed(
+pub(super) fn fields_landed(
     observed: &Value,
     planned: &BTreeMap<String, BTreeMap<String, (f64, f64)>>,
 ) -> Result<(), String> {
@@ -349,11 +349,14 @@ fn guard(before: &str, after: &str) -> Result<Vec<ConnectivityChange>, Vec<Strin
 // ─── The connectivity snapshot ────────────────────────────────────────────────
 
 /// One placed pin, stable across a mirror: occurrence counts repeats of a pin
-/// number within one unit in library order, never by position.
+/// number within one unit in library order, never by position. The placement
+/// UUID keeps two symbols that share a reference (`#PWR?`, `R?`, a duplicate)
+/// apart.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct PinKey {
     reference: String,
     unit: u32,
+    placement: String,
     number: String,
     occurrence: usize,
 }
@@ -446,6 +449,7 @@ impl ConnectivitySnapshot {
                 let key = PinKey {
                     reference: instance.reference.clone(),
                     unit: instance.unit,
+                    placement: instance.uuid.clone().unwrap_or_default(),
                     number: pin.number.clone(),
                     occurrence: *occurrence,
                 };
@@ -455,8 +459,16 @@ impl ConnectivitySnapshot {
             }
         }
         let mut by_root: HashMap<_, BTreeSet<PinKey>> = HashMap::new();
+        let mut identities = BTreeSet::new();
         for (key, _, root) in &placed {
             by_root.entry(*root).or_default().insert(key.clone());
+            if !identities.insert(key) {
+                return Err(vec![format!(
+                    "two placed pins share one identity ({key}, placement uuid {:?}); \
+                     give every placed symbol a unique uuid",
+                    key.placement
+                )]);
+            }
         }
         let pins = placed
             .into_iter()
@@ -515,6 +527,15 @@ fn names<T: ToString>(items: impl IntoIterator<Item = T>) -> Vec<String> {
     items.into_iter().map(|item| item.to_string()).collect()
 }
 
+/// Pins that joined and left this pin's net: the difference, not both full
+/// sets, so a pin moving off a large net is reported in one line.
+fn peer_diff(before: &Option<PinState>, after: &Option<PinState>) -> (Vec<String>, Vec<String>) {
+    let empty = BTreeSet::new();
+    let old = before.as_ref().map_or(&empty, |state| &state.peers);
+    let new = after.as_ref().map_or(&empty, |state| &state.peers);
+    (names(new.difference(old)), names(old.difference(new)))
+}
+
 impl ConnectivityChange {
     fn to_json(&self) -> Value {
         match self {
@@ -522,9 +543,7 @@ impl ConnectivityChange {
                 let nets = |state: &Option<PinState>| {
                     state.as_ref().map(|s| names(&s.nets)).unwrap_or_default()
                 };
-                let peers = |state: &Option<PinState>| {
-                    state.as_ref().map(|s| names(&s.peers)).unwrap_or_default()
-                };
+                let (added, removed) = peer_diff(before, after);
                 let attached = |state: &Option<PinState>| state.as_ref().map(|s| s.attached);
                 json!({
                     "kind": "pin",
@@ -535,8 +554,8 @@ impl ConnectivityChange {
                     "to": point_json(after.as_ref()),
                     "nets_before": nets(before),
                     "nets_after": nets(after),
-                    "connected_pins_before": peers(before),
-                    "connected_pins_after": peers(after),
+                    "connected_pins_added": added,
+                    "connected_pins_removed": removed,
                     "attached_before": attached(before),
                     "attached_after": attached(after)
                 })
@@ -555,11 +574,10 @@ impl ConnectivityChange {
             Self::Pin { key, before, after } => {
                 let describe = |state: &Option<PinState>| match state {
                     Some(state) => format!(
-                        "at ({}, {}) nets {:?}, connected pins {:?}, {}",
+                        "at ({}, {}) nets {:?}, {}",
                         round6(state.at.0),
                         round6(state.at.1),
                         names(&state.nets),
-                        names(&state.peers),
                         if state.attached {
                             "attached"
                         } else {
@@ -568,7 +586,12 @@ impl ConnectivityChange {
                     ),
                     None => "absent".to_owned(),
                 };
-                format!("{key}: {} -> {}", describe(before), describe(after))
+                let (added, removed) = peer_diff(before, after);
+                format!(
+                    "{key}: {} -> {}; connected pins added {added:?}, removed {removed:?}",
+                    describe(before),
+                    describe(after)
+                )
             }
             Self::DanglingWireEnd { at, wire } => format!(
                 "wire {} end at ({}, {}) would be left dangling",
