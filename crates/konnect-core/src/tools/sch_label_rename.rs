@@ -620,7 +620,10 @@ fn no_op(
     selected: &PlacedLabel,
     targets: Vec<&PlacedLabel>,
 ) -> CallToolResult {
-    let mut nets = SheetNets::of(source).ok();
+    let (mut nets, warnings) = match SheetNets::of(source) {
+        Ok(nets) => (Some(nets), Vec::new()),
+        Err(reason) => (None, vec![format!("net state unknown: {reason}")]),
+    };
     let net_name_after = nets
         .as_mut()
         .and_then(|nets| nets.net_name_of_label(selected.uuid.as_deref()?));
@@ -635,7 +638,7 @@ fn no_op(
         "unchanged": targets.iter().map(|label| label.to_json()).collect::<Vec<_>>(),
         "net_name_after": net_name_after,
         "unlisted_symbols": unlisted,
-        "warnings": [],
+        "warnings": warnings,
         "connectivity_changes": [],
     }))
 }

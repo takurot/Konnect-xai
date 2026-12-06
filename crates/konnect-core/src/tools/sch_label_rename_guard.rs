@@ -12,7 +12,8 @@ use super::sch_connectivity::{analysis_net_graph, analysis_net_labels, analysis_
 use super::sch_connectivity::{NetGraph, NetRoot as NetGraphRoot};
 use konnect_sexp::geometry::round6;
 use konnect_sexp::schematic::{
-    extract_symbol_instances, extract_wires, parse_at, pin_endpoint, Label, LabelKind,
+    extract_symbol_instances, extract_wires, find_lib_symbol, parse_at, pin_endpoint, Label,
+    LabelKind,
 };
 use konnect_sexp::{parse_sexp, SexpNode};
 use serde_json::{json, Value};
@@ -188,17 +189,20 @@ impl SheetNets {
     }
 
     fn add_labels(&mut self) {
+        // A uuid shared by several labels, or no uuid at all, gets an
+        // ordinal so every label stays its own item.
         let mut seen: HashMap<String, usize> = HashMap::new();
         let labels = self.labels.clone();
         for label in &labels {
-            let id = match &label.uuid {
+            let base = match &label.uuid {
                 Some(uuid) => uuid.clone(),
-                None => {
-                    let base = format!("{},{}", round6(label.x), round6(label.y));
-                    let ordinal = seen.entry(base.clone()).or_default();
-                    *ordinal += 1;
-                    format!("{base}#{ordinal}")
-                }
+                None => format!("{},{}", round6(label.x), round6(label.y)),
+            };
+            let ordinal = seen.entry(base.clone()).or_default();
+            *ordinal += 1;
+            let id = match (*ordinal, &label.uuid) {
+                (1, Some(_)) => base,
+                (ordinal, _) => format!("{base}#{ordinal}"),
             };
             let item = Item::Label {
                 kind: kind_tag(label.kind),
@@ -247,13 +251,15 @@ impl SheetNets {
 
     fn add_pins(&mut self, tree: &SexpNode) {
         let grouped = super::analysis_placed_pins_by_reference(tree);
-        let resolved: BTreeSet<Option<String>> = grouped
-            .iter()
-            .map(|(instance, _)| instance.uuid.clone())
-            .collect();
+        // Decided per placement by the same library lookup the pin listing
+        // uses, never by uuid, which can be missing or shared.
+        let library = tree
+            .find("lib_symbols")
+            .map(|node| node.find_all("symbol"))
+            .unwrap_or_default();
         self.unlisted = extract_symbol_instances(tree)
             .into_iter()
-            .filter(|instance| !resolved.contains(&instance.uuid))
+            .filter(|instance| find_lib_symbol(&library, instance).is_none())
             .map(|instance| instance.reference)
             .collect();
         for (instance, pins) in grouped {
