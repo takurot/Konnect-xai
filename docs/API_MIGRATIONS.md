@@ -3,6 +3,50 @@
 Konnect's tool schemas are public API. This file records intentional argument
 removals and the supported replacement workflow.
 
+## Unreleased: remove and rename symbol fields; honest `Value` (#37)
+
+`edit_schematic_component` gains two optional arguments, so a caller no longer
+asks the user to delete or rename a field in KiCad's Symbol Properties dialog.
+No tool is added.
+
+- `remove_fields` (array of names) deletes user fields from every placed
+  unit; `rename_fields` (`{old: new}`) renames them, changing only the name,
+  so value, position, effects and visibility are kept byte-for-byte.
+- Refused with `invalid_argument`: mandatory fields (`Reference`, `Value`,
+  `Footprint`, `Datasheet`, `Description`, any case), `ki_*` names, new names
+  that are empty, contain control characters or are `DNP`, a rename onto its
+  own name, chains and swaps, and a name also set in `fields` or moved in
+  `field_placements` in the same call; a rename where neither name is
+  present. Refused with `plan_blocked`: a rename onto a field the symbol
+  already has (case-insensitive), and removing or renaming a field that a
+  KiCad 10 variant override names.
+- The same remove twice reports `already_absent`; the same rename twice
+  reports `already_renamed` with the field's value. Neither writes.
+- When a call carries `remove_fields` or `rename_fields`, any other refused
+  part of it (for example a `value` refused on one unit) makes the whole call
+  write nothing; without them, the per-field `errors` behavior is unchanged.
+- The response adds `removed_fields`, `renamed_fields`, `already_absent`,
+  `already_renamed` and `text_variable_references` (strings on this sheet that
+  name a removed or renamed field as `${F}` or `${REF:F}`; warning only).
+- Behavior changes for existing calls:
+  - A `value`, `footprint`, `datasheet` or `fields` entry equal to what every
+    unit already holds is reported in `unchanged_fields` and is no longer
+    listed in `changes`; a call that changes nothing writes nothing and
+    succeeds. Previously it rewrote the same bytes and listed the change, and
+    an all-equal `fields` call could fail with "No fields were updated".
+  - A `value` given now also returns `library_value`, the embedded
+    `lib_symbols` default (`null` when none is embedded), which the call never
+    changes.
+  - Changing the `value` of a power symbol (embedded library symbol with
+    `(power)`, or a `#` reference) is refused with `plan_blocked`: its Value
+    is the net it drives. `batch_edit_schematic_components` refuses that item
+    (`value` or `fields.Value`) in `outcome.failures`. An equal value is
+    still accepted.
+- `batch_edit_schematic_components` refuses an edit item carrying
+  `remove_fields` or `rename_fields` with `invalid_argument` (the compiled
+  schema already rejects the unknown key at dispatch; the handler repeats it
+  for direct calls).
+
 ## Unreleased: `rename_schematic_net_label` (#37)
 
 New tool in `sch_batch`, which grows from 12 to 13 tools (`sch_wiring`, where

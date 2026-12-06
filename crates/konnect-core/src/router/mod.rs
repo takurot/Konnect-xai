@@ -221,6 +221,7 @@ mod tests {
                         matches!(path,
                         "edit_schematic_component/properties/fields" |
                         "edit_schematic_component/properties/field_placements" |
+                        "edit_schematic_component/properties/rename_fields" |
                         "batch_edit_schematic_components/properties/edits/items/properties/fields" |
                         "copy_routing_pattern/properties/net_map" |
                         "apply_template/properties/net_mappings" |

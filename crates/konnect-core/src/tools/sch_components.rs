@@ -4,6 +4,10 @@
 //! round-trip parsing.  Pin coordinate math still delegates to
 //! `konnect_sexp::geometry::transform_pin`.
 
+use super::sch_field_edit::{
+    current_values, library_value, plan_field_edits, power_value_refusal, text_variable_references,
+    FieldEditRequest,
+};
 use super::sch_references::{is_numbered, ReferenceInventory};
 use crate::mcp::{
     error::ToolErrorKind,
@@ -90,7 +94,7 @@ pub fn tools() -> Vec<ToolDef> {
         ),
         tool!(
             "edit_schematic_component",
-            "Update fields and native dnp, in_bom, on_board, exclude_from_sim and in_pos_files attributes consistently across every placed unit. Omitted attributes remain unchanged. Move or hide field text. Use uuid with new_reference to reassign one saved symbol instance instead of editing shared fields.",
+            "Update fields and native dnp, in_bom, on_board, exclude_from_sim and in_pos_files attributes consistently across every placed unit. Omitted attributes remain unchanged. Move or hide field text. remove_fields deletes user fields and rename_fields renames them on every placed unit, keeping value, position and visibility; mandatory fields (Reference, Value, Footprint, Datasheet, Description) cannot be removed or renamed, a rename onto an existing field or a field a KiCad 10 variant overrides is refused with plan_blocked, and the call is then all-or-nothing. A removed or renamed field leaves BOM columns and presets that name it. Setting a value the file already holds writes nothing (unchanged_fields); the same remove or rename twice is a no-op (already_absent, already_renamed). A power symbol's Value is its net name and cannot be changed here. Use uuid with new_reference to reassign one saved symbol instance instead of editing shared fields.",
             json!({
                 "type": "object",
                 "properties": {
@@ -112,6 +116,16 @@ pub fn tools() -> Vec<ToolDef> {
                         "type": "object",
                         "additionalProperties": true,
                         "description": "Additional property fields to set as key:value pairs"
+                    },
+                    "remove_fields": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "User field names to delete from every placed unit. A name no unit has is reported in already_absent and writes nothing."
+                    },
+                    "rename_fields": {
+                        "type": "object",
+                        "additionalProperties": { "type": "string" },
+                        "description": "Rename user fields as {old: new} on every placed unit; only the name changes. A rename whose old name is gone and new name present (a retry) is reported in already_renamed."
                     },
                     "field_placements": {
                         "type": "object",
@@ -1284,6 +1298,24 @@ impl ComponentTarget {
         expected
     }
 
+    /// The bound intent after `remove_fields`/`rename_fields`: removed names
+    /// are no longer expected, and each unit's renamed field keeps that
+    /// unit's own value under the new name.
+    fn with_field_plan(&self, absent: &[String], renames: &[(String, String)]) -> Self {
+        let mut expected = self.clone();
+        for unit in &mut expected.units {
+            for (old, new) in renames {
+                if let Some(value) = unit.fields.remove(old) {
+                    unit.fields.insert(new.clone(), value);
+                }
+            }
+            for name in absent {
+                unit.fields.remove(name);
+            }
+        }
+        expected
+    }
+
     fn with_attributes(&self, patch: SymbolAttributePatch) -> Self {
         let mut expected = self.clone();
         for unit in &mut expected.units {
@@ -1724,6 +1756,17 @@ struct ComponentMutationIntent {
     target: ComponentTarget,
     field_placements: Vec<(String, FieldPlacement)>,
     placement_unit: Option<u32>,
+    field_plan: Option<FieldPlanIntent>,
+}
+
+/// What `remove_fields`/`rename_fields` promise beyond field values: removed
+/// and old names are gone, and each renamed field sits where the original
+/// did. `before` is the pre-edit observation the placements are compared to.
+#[derive(Debug, Clone)]
+struct FieldPlanIntent {
+    absent: Vec<String>,
+    renames: Vec<(String, String)>,
+    before: serde_json::Value,
 }
 
 impl ComponentMutationIntent {
@@ -1732,7 +1775,13 @@ impl ComponentMutationIntent {
             target,
             field_placements: Vec::new(),
             placement_unit: None,
+            field_plan: None,
         }
+    }
+
+    fn with_field_plan(mut self, field_plan: Option<FieldPlanIntent>) -> Self {
+        self.field_plan = field_plan;
+        self
     }
 
     fn with_field_placements(
@@ -1785,6 +1834,17 @@ fn verify_component_mutation_intents(
     for intent in intents {
         let observed = verified_component_readback(path, schematic, &intent.target)?;
         verify_requested_field_placements(path, &observed, intent, phase)?;
+        if let Some(plan) = &intent.field_plan {
+            super::sch_field_edit::verify_field_plan(
+                &observed,
+                &plan.before,
+                &plan.absent,
+                &plan.renames,
+            )
+            .map_err(|reason| {
+                ComponentDeleteTargetError::stale(path, format!("{phase} {reason}")).into_result()
+            })?;
+        }
         observations.push(observed);
     }
     Ok(observations)
@@ -1813,6 +1873,14 @@ thread_local! {
     /// that #499 is about without altering the file on disk first.
     static COMPONENT_PROSPECTIVE_FAULT: std::cell::RefCell<Option<(String, String)>> =
         const { std::cell::RefCell::new(None) };
+}
+
+/// Arm a one-shot corruption of the next prospective command result.
+#[cfg(test)]
+pub(super) fn inject_component_prospective_fault(from: &str, to: &str) {
+    COMPONENT_PROSPECTIVE_FAULT.with(|fault| {
+        *fault.borrow_mut() = Some((from.to_owned(), to.to_owned()));
+    });
 }
 
 #[cfg(test)]
@@ -3139,6 +3207,19 @@ async fn handle_edit_schematic_component(
         Ok(patch) => patch,
         Err(error) => return Ok(error),
     };
+    let field_request =
+        match FieldEditRequest::parse(args.get("remove_fields"), args.get("rename_fields")) {
+            Ok(request) => request,
+            Err(error) => return Ok(error),
+        };
+    if let Some(request) = &field_request {
+        if let Err(error) = request.check_against(
+            args["fields"].as_object(),
+            args["field_placements"].as_object(),
+        ) {
+            return Ok(error);
+        }
+    }
     let mut content = read_consistent(&sch_path)?;
     let expected = content.clone();
     let target = match component_target_from_source(&sch_path, &expected, &reference) {
@@ -3163,28 +3244,63 @@ async fn handle_edit_schematic_component(
     };
 
     let mut errors: Vec<String> = Vec::new();
+    // Fields whose stored value already equals the request on every unit:
+    // reported, never rewritten, so a repeated call is a true no-op.
+    let mut unchanged: Vec<String> = Vec::new();
+    let field_plan = match &field_request {
+        Some(request) => {
+            match plan_field_edits(&content, &reference, &bound_blocks(&content)?, request)? {
+                Ok(plan) => Some(plan),
+                Err(error) => return Ok(error),
+            }
+        }
+        None => None,
+    };
+    let text_references = field_plan
+        .as_ref()
+        .map(|plan| text_variable_references(&expected, &reference, &plan.absent_names()))
+        .unwrap_or_default();
+    if let Some(plan) = &field_plan {
+        content = apply_edits(content, plan.edits.clone());
+        for (name, units) in &plan.removed {
+            changed.push(format!("removed {name} ({units} unit(s))"));
+        }
+        for (old, new, units) in &plan.renamed {
+            changed.push(format!("renamed {old} → {new} ({units} unit(s))"));
+        }
+    }
+    // Every bound unit already holds `value` for `field`.
+    let already_holds = |source: &str, field: &str, value: &str| -> anyhow::Result<bool> {
+        Ok(current_values(source, &bound_blocks(source)?, field)?
+            .iter()
+            .all(|current| current.as_deref() == Some(value)))
+    };
     // A macro rather than a closure: the body also needs `changed`/`errors`
     // between calls (the instances rewrite below, and the custom-field loop),
     // and a closure capturing them mutably would lock both for its lifetime.
     macro_rules! apply {
         ($field:expr, $new_val:expr) => {
-            match set_property_value_in_blocks(
-                &content,
-                &reference,
-                $field,
-                $new_val,
-                false,
-                bound_blocks(&content)?,
-            ) {
-                Ok((updated, counts)) => {
-                    content = updated;
-                    expected_fields.insert($field.to_owned(), $new_val.to_owned());
-                    changed.push(format!(
-                        "{} → {} ({} unit(s))",
-                        $field, $new_val, counts.updated
-                    ));
+            if already_holds(&content, $field, $new_val)? {
+                unchanged.push($field.to_owned());
+            } else {
+                match set_property_value_in_blocks(
+                    &content,
+                    &reference,
+                    $field,
+                    $new_val,
+                    false,
+                    bound_blocks(&content)?,
+                ) {
+                    Ok((updated, counts)) => {
+                        content = updated;
+                        expected_fields.insert($field.to_owned(), $new_val.to_owned());
+                        changed.push(format!(
+                            "{} → {} ({} unit(s))",
+                            $field, $new_val, counts.updated
+                        ));
+                    }
+                    Err(why) => errors.push(format!("{}: {}", $field, why)),
                 }
-                Err(why) => errors.push(format!("{}: {}", $field, why)),
             }
         };
     }
@@ -3218,7 +3334,15 @@ async fn handle_edit_schematic_component(
             }
         }
     }
-    if let Some(val) = opt_str(args, "value") {
+    let requested_value = opt_str(args, "value");
+    if let Some(val) = requested_value {
+        if !already_holds(&content, "Value", val)? {
+            if let Some(reason) =
+                power_value_refusal(&content, &reference, &bound_blocks(&content)?)?
+            {
+                return Ok(super::sch_field_edit::plan_blocked(vec![reason]));
+            }
+        }
         apply!("Value", val);
     }
     if let Some(fp) = opt_str(args, "footprint") {
@@ -3244,6 +3368,10 @@ async fn handle_edit_schematic_component(
                     "{name}: set this through the '{}' parameter, not 'fields'",
                     name.to_ascii_lowercase()
                 ));
+                continue;
+            }
+            if already_holds(&content, name, value)? {
+                unchanged.push(name.clone());
                 continue;
             }
             match set_property_value_in_blocks(
@@ -3374,7 +3502,18 @@ async fn handle_edit_schematic_component(
     // what made a fields-only call report success while dropping every field
     // (#158): with `fields` unread, both `changed` and `errors` came back
     // empty and this guard never fired.
+    // Structural edits are all-or-nothing with the rest of the call, as
+    // native attributes are below: committing a removal next to a refused
+    // value would leave the caller to work out which half landed.
+    if field_request.is_some() && !errors.is_empty() {
+        return Ok(CallToolResult::error(format!(
+            "No fields were updated on '{reference}': {}",
+            errors.join("; ")
+        )));
+    }
+    let handled_without_change = !unchanged.is_empty() || field_plan.is_some();
     if changed.is_empty()
+        && !handled_without_change
         && (custom_fields.is_some_and(|f| !f.is_empty())
             || placements.is_some_and(|p| !p.is_empty()))
         && errors.is_empty()
@@ -3409,12 +3548,42 @@ async fn handle_edit_schematic_component(
         };
         changed.push("native symbol attributes".to_owned());
     }
+    let field_plan_intent = match &field_plan {
+        Some(plan) if plan.changes_anything() => {
+            let before = match cse::Schematic::from_source(&sch_path, expected.as_str()) {
+                Ok(schematic) => {
+                    match component_mutation_readback_from_schematic(
+                        &sch_path,
+                        &schematic,
+                        &target.uuids(),
+                        Some(&target.reference),
+                    ) {
+                        Ok(observed) => observed,
+                        Err(error) => return Ok(error),
+                    }
+                }
+                Err(error) => anyhow::bail!("schematic is not readable: {error}"),
+            };
+            Some(FieldPlanIntent {
+                absent: plan.absent_names(),
+                renames: plan.renames(),
+                before,
+            })
+        }
+        _ => None,
+    };
+    let (absent, renames) = field_plan
+        .as_ref()
+        .map(|plan| (plan.absent_names(), plan.renames()))
+        .unwrap_or_default();
     let intent = ComponentMutationIntent::new(
         target
+            .with_field_plan(&absent, &renames)
             .with_fields(&expected_fields)
             .with_attributes(attribute_patch),
     )
-    .with_field_placements(applied_placements, placement_unit);
+    .with_field_placements(applied_placements, placement_unit)
+    .with_field_plan(field_plan_intent);
     let observed = if !changed.is_empty() {
         let item_ids = match target.item_ids() {
             Ok(item_ids) => item_ids,
@@ -3465,6 +3634,16 @@ async fn handle_edit_schematic_component(
     copy_component_observation(&mut result, &observed);
     if !errors.is_empty() {
         result["errors"] = json!(errors);
+    }
+    if !unchanged.is_empty() {
+        result["unchanged_fields"] = json!(unchanged);
+    }
+    if requested_value.is_some() {
+        result["library_value"] = json!(library_value(&expected, &bound_blocks(&expected)?)?);
+    }
+    if let Some(plan) = &field_plan {
+        plan.report(&mut result);
+        result["text_variable_references"] = json!(text_references);
     }
     Ok(CallToolResult::json(&result))
 }
