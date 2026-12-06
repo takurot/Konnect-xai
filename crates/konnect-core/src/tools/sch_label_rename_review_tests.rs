@@ -149,3 +149,34 @@ async fn a_target_whose_uuid_is_shared_is_refused_before_planning() {
     .await;
     assert!(error["reasons"].to_string().contains("dup"), "{error}");
 }
+
+/// Two uuid-less placements sharing a reference keep separate pin items, so
+/// both appear in a reason.
+#[tokio::test]
+async fn placements_sharing_a_reference_without_uuids_are_both_listed() {
+    let strip = |items: Vec<String>, reference: &str| -> Vec<String> {
+        items
+            .into_iter()
+            .map(|item| {
+                item.replace(&format!("(uuid \"u-{reference}\")"), "")
+                    .replace(&format!("\"{reference}\""), "\"R?\"")
+            })
+            .collect()
+    };
+    let mut items = strip(labelled_resistor("R1", 101.6, "SIG", "l-1"), "R1");
+    items.extend(strip(labelled_resistor("R2", 127.0, "SIG", "l-2"), "R2"));
+    let (_dir, path) = fixture(&sheet(&items));
+    let error = assert_refused(
+        &path,
+        json!({ "uuid": "l-1", "new_name": "DATA" }),
+        "plan_blocked",
+        None,
+    )
+    .await;
+    let reasons = error["reasons"].to_string();
+    let split = reasons
+        .split("; ")
+        .find(|r| r.contains("split"))
+        .unwrap_or(&reasons);
+    assert_eq!(split.matches("R? pin 1").count(), 4, "{split}");
+}

@@ -261,7 +261,12 @@ impl SheetNets {
             .into_iter()
             .filter(|instance| find_lib_symbol(&library, instance).is_none())
             .map(|instance| instance.reference)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
             .collect();
+        // Ordinals span placements: two placements without uuids that share
+        // a reference (or share a uuid) must not overwrite each other's pins.
+        let mut seen: HashMap<(String, String), usize> = HashMap::new();
         for (instance, pins) in grouped {
             if super::is_power_symbol_reference(&instance.reference) {
                 continue;
@@ -270,9 +275,10 @@ impl SheetNets {
                 .uuid
                 .clone()
                 .unwrap_or_else(|| instance.reference.clone());
-            let mut seen: HashMap<String, usize> = HashMap::new();
             for (pin, transform) in pins {
-                let ordinal = seen.entry(pin.number.clone()).or_default();
+                let ordinal = seen
+                    .entry((placement.clone(), pin.number.clone()))
+                    .or_default();
                 let item = Item::Pin {
                     placement: placement.clone(),
                     number: pin.number.clone(),

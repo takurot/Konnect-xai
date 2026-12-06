@@ -624,6 +624,13 @@ fn no_op(
         Ok(nets) => (Some(nets), Vec::new()),
         Err(reason) => (None, vec![format!("net state unknown: {reason}")]),
     };
+    let mut warnings = warnings;
+    if selected.uuid.is_none() {
+        warnings.push(format!(
+            "{} has no uuid, so net_name_after is unknown",
+            selected.describe()
+        ));
+    }
     let net_name_after = nets
         .as_mut()
         .and_then(|nets| nets.net_name_of_label(selected.uuid.as_deref()?));
