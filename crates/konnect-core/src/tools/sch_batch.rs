@@ -1529,7 +1529,7 @@ async fn handle_batch_edit(
                 errors.push(format!("Field '{}' not found on '{}'", field, reference));
                 continue;
             }
-            if field == "Value" {
+            if field.eq_ignore_ascii_case("Value") {
                 match super::sch_field_edit::power_value_change_refusal(
                     &content, reference, &new_val,
                 ) {

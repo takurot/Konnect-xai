@@ -461,7 +461,10 @@ pub(super) fn plan_field_edits(
         }
         for unit in &units {
             for property in &unit.properties {
-                if property.name != *old && property.name.eq_ignore_ascii_case(new) {
+                if property.name != *old
+                    && property.name.eq_ignore_ascii_case(new)
+                    && !request.removes.contains(&property.name)
+                {
                     blocked.push(format!(
                         "'{reference}' already has a '{}' field; renaming '{old}' to '{new}' \
                          would collide with it",
@@ -493,30 +496,35 @@ pub(super) fn plan_field_edits(
 }
 
 /// Quoted strings in `content` that name a removed or renamed field as a
-/// text variable: `${NAME}` inside the symbol, or `${REF:NAME}` anywhere.
+/// text variable: `${NAME}` inside the bound unit blocks (KiCad resolves a
+/// bare name against the symbol's own fields), or `${REF:NAME}` anywhere.
 pub(super) fn text_variable_references(
     content: &str,
     reference: &str,
+    blocks: &[(usize, usize)],
     names: &[String],
 ) -> Vec<String> {
-    let patterns: Vec<String> = names
+    let escaped_reference = escaped_string(reference);
+    let qualified: Vec<String> = names
         .iter()
-        .flat_map(|name| {
-            let name = escaped_string(name);
-            [
-                format!("${{{name}}}"),
-                format!("${{{}:{name}}}", escaped_string(reference)),
-            ]
-        })
+        .map(|name| format!("${{{escaped_reference}:{}}}", escaped_string(name)))
+        .collect();
+    let bare: Vec<String> = names
+        .iter()
+        .map(|name| format!("${{{}}}", escaped_string(name)))
         .collect();
     let mut found = BTreeSet::new();
     let mut search = 0;
     while let Some((start, end)) = quoted_span(content, search) {
         let text = &content[start + 1..end - 1];
-        if patterns
+        let inside = blocks
+            .iter()
+            .any(|&(block_start, block_end)| start >= block_start && end <= block_end);
+        let names_field = qualified
             .iter()
             .any(|pattern| text.contains(pattern.as_str()))
-        {
+            || (inside && bare.iter().any(|pattern| text.contains(pattern.as_str())));
+        if names_field {
             found.insert(text.to_owned());
         }
         search = end;

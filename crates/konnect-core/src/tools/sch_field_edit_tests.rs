@@ -575,3 +575,144 @@ async fn uuid_selector_refuses_rename_fields_too() {
     )
     .await;
 }
+
+/// A local power symbol with an ordinary reference, drawn through a
+/// `lib_name` that differs from its `lib_id`, so only the embedded
+/// library symbol's `(power local)` marks it as a power symbol.
+const LOCAL_POWER_SHEET: &str = "(kicad_sch\n  (version 20260306)\n  (generator \"eeschema\")\n  (uuid \"root\")\n  (lib_symbols\n    (symbol \"VLOCAL_1\"\n      (power local)\n      (property \"Value\" \"VLOCAL\" (at 0 0 0))\n      (symbol \"VLOCAL_1_1_1\"\n        (pin power_in line (at 0 0 270) (length 0) (name \"\") (number \"1\"))\n      )\n    )\n  )\n  (symbol\n    (lib_name \"VLOCAL_1\")\n    (lib_id \"power:VLOCAL\")\n    (at 100 110 0)\n    (unit 1)\n    (uuid \"p1\")\n    (property \"Reference\" \"P1\" (at 100 110 0))\n    (property \"Value\" \"VLOCAL\" (at 100 110 0))\n  )\n  (sheet_instances (path \"/\" (page \"1\")))\n)\n";
+
+// Review: the library `(power local)` marker, reached through lib_name, is
+// enough on its own (no `#` reference) in both tools.
+#[tokio::test]
+async fn local_power_symbol_found_through_lib_name_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = sheet(&dir, LOCAL_POWER_SHEET);
+    assert_refused(
+        &path,
+        json!({"reference": "P1", "value": "VOTHER"}),
+        "plan_blocked",
+        None,
+    )
+    .await;
+    let batch = call(
+        "batch_edit_schematic_components",
+        &path,
+        json!({"edits": [{"reference": "P1", "fields": {"value": "VOTHER"}}]}),
+    )
+    .await;
+    assert!(batch.is_error, "{batch:?}");
+    let batch = call(
+        "batch_edit_schematic_components",
+        &path,
+        json!({"edits": [{"reference": "P1", "value": "VOTHER"}]}),
+    )
+    .await;
+    assert!(batch.is_error, "{batch:?}");
+    assert_eq!(read(&path), LOCAL_POWER_SHEET);
+}
+
+// Review: a private property renames and removes by its name token only.
+#[tokio::test]
+async fn private_property_renames_and_removes_byte_exactly() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = SHEET.replace(
+        "(property \"MPN\" \"MPN-679-R1\"",
+        "(property private \"MPN\" \"MPN-679-R1\"",
+    );
+    let path = sheet(&dir, &source);
+    let renamed = edit(
+        &path,
+        json!({"reference": "R1", "rename_fields": {"MPN": "Part"}}),
+    )
+    .await;
+    assert!(!renamed.is_error, "{renamed:?}");
+    let expected = source.replace(
+        "(property private \"MPN\" \"MPN-679-R1\"",
+        "(property private \"Part\" \"MPN-679-R1\"",
+    );
+    assert_eq!(read(&path), expected);
+    let removed = edit(&path, json!({"reference": "R1", "remove_fields": ["Part"]})).await;
+    assert!(!removed.is_error, "{removed:?}");
+    let at = expected.find("(property private \"Part\"").unwrap();
+    let (start, end) =
+        konnect_sexp::writer::find_block_with_leading_whitespace(&expected, at).unwrap();
+    let mut gone = expected.clone();
+    gone.replace_range(start..end, "");
+    assert_eq!(read(&path), gone);
+}
+
+// Review: a CRLF file keeps its line endings and loses exactly the block.
+#[tokio::test]
+async fn crlf_file_removes_and_renames_byte_exactly() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = SHEET.replace('\n', "\r\n");
+    let path = sheet(&dir, &source);
+    let result = edit(
+        &path,
+        json!({"reference": "R1", "remove_fields": ["MPN"], "rename_fields": {"LCSC": "JLC"}}),
+    )
+    .await;
+    assert!(!result.is_error, "{result:?}");
+    let at = source.find("(property \"MPN\" \"MPN-679-R1\"").unwrap();
+    let (start, end) =
+        konnect_sexp::writer::find_block_with_leading_whitespace(&source, at).unwrap();
+    let mut expected = source.clone();
+    expected.replace_range(start..end, "");
+    let expected = expected.replace(
+        "(property \"LCSC\" \"C679001\"",
+        "(property \"JLC\" \"C679001\"",
+    );
+    assert_eq!(read(&path), expected);
+}
+
+// Review: `${NAME}` only counts inside the symbol; `${REF:NAME}` anywhere.
+#[tokio::test]
+async fn bare_text_variables_count_only_inside_the_symbol() {
+    let dir = tempfile::tempdir().unwrap();
+    // The library copy (first) gets a bare `${MPN}`, U1's unit 2 (second) a
+    // qualified `${R1:MPN}`; only the qualified one names R1's field.
+    let source = SHEET
+        .replacen(
+            "(property \"Description\" \"Low-Power, Dual",
+            "(property \"Description\" \"${MPN} Low-Power, Dual",
+            1,
+        )
+        .replacen(
+            "\t\t(property \"Description\" \"Low-Power, Dual",
+            "\t\t(property \"Description\" \"${R1:MPN} Low-Power, Dual",
+            1,
+        );
+    assert_eq!(source.matches("MPN} Low-Power").count(), 2);
+    let path = sheet(&dir, &source);
+    let result = edit(&path, json!({"reference": "R1", "remove_fields": ["MPN"]})).await;
+    assert!(!result.is_error, "{result:?}");
+    let refs = body(&result)["text_variable_references"].clone();
+    let refs = refs.as_array().unwrap();
+    assert_eq!(refs.len(), 1, "{refs:?}");
+    assert!(refs[0].as_str().unwrap().contains("${R1:MPN}"));
+}
+
+// Review: a name removed in the same call does not block a rename onto it.
+#[tokio::test]
+async fn rename_onto_a_name_removed_in_the_same_call_is_allowed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = sheet(&dir, SHEET);
+    let result = edit(
+        &path,
+        json!({"reference": "R1", "remove_fields": ["mpn_old"], "rename_fields": {"LCSC": "Part"}}),
+    )
+    .await;
+    assert!(!result.is_error, "{result:?}");
+    let source = SHEET.replace(
+        "(property \"MPN\" \"MPN-679-R1\"",
+        "(property \"mpn\" \"MPN-679-R1\"",
+    );
+    let path = sheet(&dir, &source);
+    let result = edit(
+        &path,
+        json!({"reference": "R1", "remove_fields": ["mpn"], "rename_fields": {"LCSC": "MPN"}}),
+    )
+    .await;
+    assert!(!result.is_error, "{result:?}");
+    assert_eq!(body(&result)["fields"]["MPN"], "C679001");
+}

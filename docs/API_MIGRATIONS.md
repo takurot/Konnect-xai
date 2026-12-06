@@ -34,13 +34,18 @@ No tool is added.
     listed in `changes`; a call that changes nothing writes nothing and
     succeeds. Previously it rewrote the same bytes and listed the change, and
     an all-equal `fields` call could fail with "No fields were updated".
+    A `new_reference` equal to the current one is likewise listed in
+    `unchanged_fields` (its instance-path entry still appears in `changes`).
+    A unit holding a property with no name is now refused as malformed by any
+    `value`/`fields` edit instead of being skipped.
   - A `value` given now also returns `library_value`, the embedded
     `lib_symbols` default (`null` when none is embedded), which the call never
     changes.
   - Changing the `value` of a power symbol (embedded library symbol with
     `(power)`, or a `#` reference) is refused with `plan_blocked`: its Value
     is the net it drives. `batch_edit_schematic_components` refuses that item
-    (`value` or `fields.Value`) in `outcome.failures`. An equal value is
+    (`value` or `fields.Value`, any case) in `outcome.failures`. A `PWR_FLAG`
+    (`#FLG`) is refused too, conservatively. An equal value is
     still accepted.
 - `batch_edit_schematic_components` refuses an edit item carrying
   `remove_fields` or `rename_fields` with `invalid_argument` (the compiled

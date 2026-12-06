@@ -3258,7 +3258,15 @@ async fn handle_edit_schematic_component(
     };
     let text_references = field_plan
         .as_ref()
-        .map(|plan| text_variable_references(&expected, &reference, &plan.absent_names()))
+        .map(|plan| -> anyhow::Result<Vec<String>> {
+            Ok(text_variable_references(
+                &expected,
+                &reference,
+                &bound_blocks(&expected)?,
+                &plan.absent_names(),
+            ))
+        })
+        .transpose()?
         .unwrap_or_default();
     if let Some(plan) = &field_plan {
         content = apply_edits(content, plan.edits.clone());
@@ -3335,6 +3343,11 @@ async fn handle_edit_schematic_component(
         }
     }
     let requested_value = opt_str(args, "value");
+    // Read before any write: a failure here must not follow a landed commit.
+    let requested_library_value = match requested_value {
+        Some(_) => Some(library_value(&expected, &bound_blocks(&expected)?)?),
+        None => None,
+    };
     if let Some(val) = requested_value {
         if !already_holds(&content, "Value", val)? {
             if let Some(reason) =
@@ -3638,8 +3651,8 @@ async fn handle_edit_schematic_component(
     if !unchanged.is_empty() {
         result["unchanged_fields"] = json!(unchanged);
     }
-    if requested_value.is_some() {
-        result["library_value"] = json!(library_value(&expected, &bound_blocks(&expected)?)?);
+    if let Some(library_value) = requested_library_value {
+        result["library_value"] = json!(library_value);
     }
     if let Some(plan) = &field_plan {
         plan.report(&mut result);
