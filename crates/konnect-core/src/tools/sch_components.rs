@@ -37,6 +37,11 @@ use konnect_sexp::{
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// The `mirror` vocabulary, eeschema's own: `x` writes `(mirror x)`, `y`
+/// writes `(mirror y)`, `none` removes the token. One list for every schema
+/// that advertises it and for [`mirror_arg`], so they cannot drift.
+pub(crate) const MIRROR_AXES: [&str; 3] = ["x", "y", "none"];
+
 pub fn tools() -> Vec<ToolDef> {
     vec![
         tool!(
@@ -54,7 +59,7 @@ pub fn tools() -> Vec<ToolDef> {
                     "x": { "type": "number", "description": "X position in mm" },
                     "y": { "type": "number", "description": "Y position in mm" },
                     "rotation": { "type": "number", "description": "Multiple of 90 degrees, normalized modulo 360", "default": 0 },
-                    "mirror": { "type": "string", "enum": ["x", "y", "none"], "description": "Reflect the placed symbol about an axis, using eeschema's own vocabulary: 'x' negates screen-Y, 'y' negates screen-X. Omit (or 'none') for an unmirrored symbol. Mirroring is applied after rotation, and is not interchangeable with rotation 180 for a symbol whose pins are not symmetric." },
+                    "mirror": { "type": "string", "enum": MIRROR_AXES, "description": "Reflect the placed symbol about an axis, using eeschema's own vocabulary: 'x' negates screen-Y, 'y' negates screen-X. Omit (or 'none') for an unmirrored symbol. Mirroring is applied after rotation, and is not interchangeable with rotation 180 for a symbol whose pins are not symmetric." },
                     "reference": { "type": "string", "description": "Optional reference designator. Default: the library prefix plus '?' (e.g. 'R?', '#FLG?'), which annotate_schematic numbers" },
                     "value": { "type": "string", "description": "Optional override for the library symbol's Value" },
                     "footprint": { "type": "string", "description": "Optional override for the library symbol's Footprint" },
@@ -203,6 +208,7 @@ pub fn tools() -> Vec<ToolDef> {
             }),
             |args, ctx| async move { handle_rotate_schematic_component(args, ctx).await }
         ),
+        super::sch_mirror::tool(),
         tool!(
             "move_connected",
             "REFUSED until implemented: moving a symbol while stretching its connected              wires is not built yet. Calling this returns an error naming              move_schematic_component as the working alternative — it moves the symbol              only, leaving wires where they are.",
@@ -870,15 +876,13 @@ pub(crate) fn mirror_arg<'a>(
 ) -> Result<Option<&'a str>, CallToolResult> {
     match &args[key] {
         serde_json::Value::Null => Ok(None),
-        serde_json::Value::String(axis) => match axis.as_str() {
-            "x" => Ok(Some("x")),
-            "y" => Ok(Some("y")),
-            "none" => Ok(None),
-            other => Err(crate::tools::invalid_arg(
-                key,
-                &format!("expected \"x\", \"y\" or \"none\", got {other:?}"),
-            )),
-        },
+        serde_json::Value::String(axis) if MIRROR_AXES.contains(&axis.as_str()) => {
+            Ok((axis != "none").then_some(axis.as_str()))
+        }
+        serde_json::Value::String(other) => Err(crate::tools::invalid_arg(
+            key,
+            &format!("expected \"x\", \"y\" or \"none\", got {other:?}"),
+        )),
         _ => Err(crate::tools::invalid_arg(
             key,
             "expected a string: \"x\", \"y\" or \"none\"",
@@ -1069,8 +1073,8 @@ pub(crate) struct PlacedComponent {
 
 #[derive(Debug, Clone)]
 pub(crate) struct ComponentTargetUnit {
-    uuid: String,
-    unit: u32,
+    pub(super) uuid: String,
+    pub(super) unit: u32,
     fields: BTreeMap<String, String>,
     lib_id: String,
     x: f64,
@@ -1078,7 +1082,7 @@ pub(crate) struct ComponentTargetUnit {
     rotation: f64,
     /// The placement's `(mirror ...)` axis, bound like rotation so a
     /// reflection that fails to reach the file cannot pass the readback.
-    mirror: Option<String>,
+    pub(super) mirror: Option<String>,
     instances: Vec<(String, String)>,
     attributes: cse::SymbolAttributes,
 }
@@ -1263,9 +1267,9 @@ fn verify_component_expectations(
 }
 
 #[derive(Debug, Clone)]
-struct ComponentTarget {
-    reference: String,
-    units: Vec<ComponentTargetUnit>,
+pub(super) struct ComponentTarget {
+    pub(super) reference: String,
+    pub(super) units: Vec<ComponentTargetUnit>,
 }
 
 impl ComponentTarget {
@@ -1305,7 +1309,7 @@ impl ComponentTarget {
     }
 }
 
-fn component_target_from_source(
+pub(super) fn component_target_from_source(
     path: &std::path::Path,
     content: &str,
     reference: &str,
@@ -1700,7 +1704,7 @@ fn load_component_mutation_readback(
 /// Read a component back after `operation` has written it. The write has
 /// landed, so neither a failed reload nor a readback that disagrees with the
 /// request may read as "nothing happened".
-fn read_back_committed_component(
+pub(super) fn read_back_committed_component(
     path: &std::path::Path,
     operation: &str,
     expected: &ComponentTarget,
@@ -1895,7 +1899,7 @@ fn commit_verified_component_mutation_with_references(
     }
 }
 
-fn verified_component_readback(
+pub(super) fn verified_component_readback(
     path: &std::path::Path,
     committed: &cse::Schematic,
     expected: &ComponentTarget,
@@ -1910,7 +1914,10 @@ fn verified_component_readback(
     Ok(observed)
 }
 
-fn copy_component_observation(result: &mut serde_json::Value, observed: &serde_json::Value) {
+pub(super) fn copy_component_observation(
+    result: &mut serde_json::Value,
+    observed: &serde_json::Value,
+) {
     for key in [
         "schematic",
         "reference",
