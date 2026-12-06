@@ -3,6 +3,31 @@
 Konnect's tool schemas are public API. This file records intentional argument
 removals and the supported replacement workflow.
 
+## Unreleased: `rename_schematic_net_label` (#37)
+
+New tool in `sch_batch`, which grows from 12 to 13 tools (`sch_wiring`, where
+the other label tools live, is at the 20-tool cap; its toolset description
+now names this tool). It renames a placed local label in place, so a caller no
+longer deletes the label and adds a new one, which lost its uuid, effects and
+fields.
+
+- Select the label by `uuid`, or by its current text `net` with exact `x` and
+  `y`; `new_name` is required. `scope: "net"` renames every local label on the
+  sheet with the same name in one write; the default `"label"` renames one.
+- Only the label's text token changes; every other byte of the file is kept.
+- The same call twice writes nothing and returns `already_named: true`.
+- A rename that would join two nets or split one is refused with
+  `plan_blocked` and nothing is written, unless
+  `allow_connectivity_change: true`; the response then lists the changes in
+  `connectivity_changes`. A rename that would leave the old name on the net is
+  refused regardless.
+- Global and hierarchical labels, bus labels, bus members and text variables
+  are refused.
+- A failed read after the write is `mutation_outcome_uncertain`; inspect the
+  file before retrying.
+
+No existing tool's arguments or responses change.
+
 ## Unreleased: `mirror_schematic_component` (#37)
 
 New tool in `sch_components`, which grows from 18 to 19 tools (the slot the
