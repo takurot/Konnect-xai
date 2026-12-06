@@ -3,6 +3,30 @@
 Konnect's tool schemas are public API. This file records intentional argument
 removals and the supported replacement workflow.
 
+## Unreleased: `mirror_schematic_component` (#37)
+
+New tool in `sch_components`, which grows from 18 to 19 tools (the slot the
+#450 note reserved). It sets the mirror of an already-placed symbol, so a
+caller no longer deletes and re-places a symbol with `add_schematic_component`'s
+`mirror` to reflect it.
+
+- `mirror` (required) is the absolute saved state: `"x"`, `"y"` or `"none"`,
+  the same vocabulary as `add_schematic_component`. Rotation and position are
+  kept. `unit` restricts the change to one placed unit; omitted, every unit is
+  set.
+- The same call twice writes nothing and returns `already_mirrored: true`.
+- Wires are not moved. A mirror that changes what any pin on the sheet
+  connects to is refused with `plan_blocked` and nothing is written, unless
+  `allow_connectivity_change: true`; the response then lists the changes in
+  `connectivity_changes`. A sheet whose library pin geometry cannot be resolved
+  is refused regardless.
+- A failed read after the write is `mutation_outcome_uncertain`; inspect the
+  file before retrying.
+
+No existing tool's arguments or responses change. `add_schematic_component`
+now takes its `mirror` enum from the same constant; the accepted values are
+unchanged.
+
 ## Unreleased: zero-length stubs and mirrored pin locations (#37)
 
 `connect_to_net` accepts `stub_length: 0` and places the label on the pin

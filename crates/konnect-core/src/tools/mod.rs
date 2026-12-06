@@ -52,6 +52,9 @@ pub mod sch_components;
 pub(crate) mod sch_connectivity;
 pub mod sch_export;
 pub mod sch_hierarchy;
+mod sch_mirror;
+#[cfg(test)]
+mod sch_mirror_tests;
 mod sch_overlap;
 mod sch_project_netlist;
 mod sch_references;
