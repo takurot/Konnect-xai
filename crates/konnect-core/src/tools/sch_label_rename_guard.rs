@@ -301,13 +301,14 @@ impl SheetNets {
     }
 
     /// Labels other than `renamed` on the net of label `uuid` that still carry
-    /// `old` (compared through `analysis_net_name`), described for a reason.
+    /// `old` (compared through `analysis_net_name`), each as (whether it is a
+    /// local label, which `scope: "net"` can rename; its description).
     pub(crate) fn old_name_holders(
         &mut self,
         uuid: &str,
         old: &str,
         renamed: &BTreeSet<String>,
-    ) -> Vec<String> {
+    ) -> Vec<(bool, String)> {
         let Some(root) = self.label_root(uuid) else {
             return Vec::new();
         };
@@ -326,13 +327,14 @@ impl SheetNets {
             .into_iter()
             .filter(|&(_, _, x, y)| self.graph.root_at(x, y) == root)
             .map(|(kind, uuid, x, y)| {
-                format!(
+                let text = format!(
                     "{} '{old}' (uuid {}) at ({}, {})",
                     kind_tag(kind),
                     uuid.as_deref().unwrap_or("none"),
                     round6(x),
                     round6(y)
-                )
+                );
+                (kind == LabelKind::NetLabel, text)
             })
             .collect()
     }
@@ -383,6 +385,7 @@ impl SheetNets {
             names: self.graph.aliases_of_root(root).into_iter().collect(),
             pins,
             off_sheet,
+            unlisted: !self.unlisted.is_empty(),
         }
     }
 }
@@ -395,6 +398,9 @@ pub(crate) struct NetView {
     names: Vec<String>,
     pins: Vec<String>,
     off_sheet: Vec<String>,
+    /// Some symbol on the sheet has pins nobody can list, so an empty `pins`
+    /// is unknown rather than none.
+    unlisted: bool,
 }
 
 impl NetView {
@@ -403,7 +409,9 @@ impl NetView {
             [] => "an unnamed net".to_owned(),
             names => format!("net {}", names.join("/")),
         };
-        let pins = if self.pins.is_empty() {
+        let pins = if self.pins.is_empty() && self.unlisted {
+            "no listed pins on this sheet".to_owned()
+        } else if self.pins.is_empty() {
             "no pins on this sheet".to_owned()
         } else if self.pins.len() > PIN_LIST_LIMIT {
             format!(

@@ -100,7 +100,8 @@ hierarchical label is refused with `plan_blocked` and nothing is written:
   guard compares raw text.
 - A selected label (or any `scope: "net"` target) without a `(uuid …)` is
   `plan_blocked` (KiCad always writes one; open and save the sheet in
-  eeschema): readback and identity rely on it.
+  eeschema): readback and identity rely on it. So is a target whose uuid
+  another label block shares.
 - The schema refuses a non-enum `scope`, non-string `new_name` and
   non-boolean `allow_connectivity_change` at dispatch; the handler repeats
   each check for direct calls, and tests reach the handler guards directly.
@@ -137,7 +138,8 @@ name (konnect-kicad-semantics).
    and position no longer finds `net` after the first call; when no label
    matches `net` at (`x`, `y`) but exactly one local label there has text
    `new_name` byte-for-byte, that is the same no-op (`already_named: true`), not
-   `stale_target`.
+   `stale_target`; with `scope: "net"` only when no label of the old name is
+   left on the sheet. In every no-op `old_name` is the label's current text.
 3. Candidate: replace only each target's text token (`SexpEdit::replace`) with
    the quoted new text. Every other byte of the file, including each target's
    `(at …)`, `(uuid …)`, effects, fields and properties, is unchanged.
@@ -171,9 +173,11 @@ name (konnect-kicad-semantics).
      net, e.g. a second local label on the same wire, a hierarchical label).
      The net would then carry two names and KiCad picks one by priority, so
      the rename might not rename the net. Refused with `plan_blocked` naming
-     the labels that still carry the old name and suggesting `scope: "net"` or
-     deleting them. Not overridable by `allow_connectivity_change` (it is not
-     a connectivity change; the call would not do what it says). Skipped when
+     the labels that still carry the old name; local ones can be renamed
+     with `scope: "net"`, while global, hierarchical and power holders must be
+     renamed or deleted first (the reason says so). Not overridable by
+     `allow_connectivity_change` (it is not a connectivity change; the call
+     would not do what it says). Skipped when
      old and new names are the same name under `analysis_net_name`.
    - Merges and splits are refused with `plan_blocked`
      (`operation: "rename_schematic_net_label"`, one reason each) unless
@@ -209,6 +213,10 @@ Read back from the written file, never echoed from the request:
   net after the write (KiCad's driver priority, as `name_of_root`); it can
   differ from `new_name` when a higher-priority driver such as a power symbol
   or global label sits on the same net.
+- `unlisted_symbols`: references of symbols whose library pin geometry does
+  not resolve; their pins are missing from `connectivity_changes` and the
+  reasons (a side with none listed reads "no listed pins", never "no pins"),
+  and a write with changes adds a warning naming them.
 - `warnings`: `[]` or advisory strings for what KiCad ERC flags but the
   guard does not refuse: the new name equals a global label or power symbol
   name on this sheet (ERC "same local/global label"), or differs only by case

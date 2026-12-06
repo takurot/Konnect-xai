@@ -358,12 +358,19 @@ fn select<'l>(labels: &'l [PlacedLabel], request: &RenameRequest) -> Selection<'
         [one] => Ok(Ok(one)),
         [] => {
             if let Selector::At { net, x, y } = &request.selector {
+                // A repeat by the old text finds the label renamed. With
+                // scope "net" it is done only when no label of the old name
+                // is left anywhere on the sheet.
+                let old = analysis_net_name(net);
+                let left = labels.iter().any(|l| analysis_net_name(&l.text) == old);
                 let done: Vec<&PlacedLabel> = labels
                     .iter()
                     .filter(|l| l.tag == "label" && l.text == request.new_name && l.at(*x, *y))
                     .collect();
                 if let [label] = done.as_slice() {
-                    return Ok(Err(label));
+                    if !(request.whole_net && left) {
+                        return Ok(Err(label));
+                    }
                 }
                 let named: Vec<String> = labels
                     .iter()
@@ -385,6 +392,8 @@ fn select<'l>(labels: &'l [PlacedLabel], request: &RenameRequest) -> Selection<'
 }
 
 /// Why the selected label cannot be renamed by this tool, if it cannot.
+/// Everything past this check is a plain local label whose name the
+/// per-sheet guard can follow.
 fn unsupported(label: &PlacedLabel) -> Option<String> {
     let reason = match label.tag {
         "global_label" => format!(
@@ -474,6 +483,23 @@ pub(crate) fn rename_label(
     if !missing.is_empty() {
         return Ok(plan_blocked(missing));
     }
+    let shared: Vec<String> = targets
+        .iter()
+        .filter_map(|target| target.uuid.as_deref())
+        .filter(|uuid| {
+            labels
+                .iter()
+                .filter(|l| l.uuid.as_deref() == Some(*uuid))
+                .count()
+                > 1
+        })
+        .map(|uuid| {
+            format!("uuid {uuid} is shared by several labels; give each label its own uuid")
+        })
+        .collect();
+    if !shared.is_empty() {
+        return Ok(plan_blocked(shared));
+    }
     if targets.iter().all(|label| label.text == request.new_name) {
         return Ok(no_op(before, request, selected, targets));
     }
@@ -497,7 +523,10 @@ pub(crate) fn rename_label(
     check_plan(&labels, &candidate, &renamed, &request.new_name)?;
 
     let selected_uuid = selected.uuid.clone().unwrap_or_default();
-    let before_nets = SheetNets::of(before).map_err(anyhow::Error::msg)?;
+    let before_nets = match SheetNets::of(before) {
+        Ok(nets) => nets,
+        Err(reason) => return Ok(plan_blocked(vec![reason])),
+    };
     let mut after_nets = match SheetNets::of(&candidate) {
         Ok(nets) => nets,
         Err(reason) => return Ok(plan_blocked(vec![reason])),
@@ -513,12 +542,27 @@ pub(crate) fn rename_label(
         after_nets.old_name_holders(&selected_uuid, &old_name, &renamed)
     };
     let mut reasons: Vec<String> = Vec::new();
-    if !holders.is_empty() {
+    let (local, other): (Vec<_>, Vec<_>) = holders.iter().partition(|(local, _)| *local);
+    let texts = |list: &[&(bool, String)]| {
+        list.iter()
+            .map(|(_, text)| text.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    if !local.is_empty() {
         reasons.push(format!(
             "the net would still carry the old name '{old_name}' through {}, and KiCad names \
              a net with two names by priority, so the rename may not rename it; rename them \
              too with scope: \"net\" or delete them",
-            holders.join(", ")
+            texts(&local)
+        ));
+    }
+    if !other.is_empty() {
+        reasons.push(format!(
+            "the net would still carry the old name '{old_name}' through {}; scope: \"net\" \
+             does not rename global labels, hierarchical labels or power symbols, so rename or \
+             delete them first (eeschema, or edit_sheet_pin for a sheet interface)",
+            texts(&other)
         ));
     }
     if !changes.is_empty() && (!request.allow_connectivity_change || !reasons.is_empty()) {
@@ -541,7 +585,14 @@ pub(crate) fn rename_label(
         return Ok(plan_blocked(reasons));
     }
 
-    let warnings = warnings(&after_nets, &request.new_name);
+    let mut warnings = warnings(&after_nets, &request.new_name);
+    let unlisted = after_nets.unlisted().to_vec();
+    if !changes.is_empty() && !unlisted.is_empty() {
+        warnings.push(format!(
+            "connectivity_changes does not list pins of symbols without library pin geometry: {}",
+            unlisted.join(", ")
+        ));
+    }
     let net_name_after = after_nets.net_name_of_label(&selected_uuid);
     write_schematic_if_unchanged(path, before, &candidate)?;
     let committed = match read_back(path, &candidate, &renamed, &request.new_name) {
@@ -556,6 +607,7 @@ pub(crate) fn rename_label(
         "renamed_count": committed.len(),
         "renamed": committed.iter().map(PlacedLabel::to_json).collect::<Vec<_>>(),
         "net_name_after": net_name_after,
+        "unlisted_symbols": unlisted,
         "warnings": warnings,
         "connectivity_changes": changes.iter().map(NetChange::to_json).collect::<Vec<_>>(),
     })))
@@ -568,9 +620,11 @@ fn no_op(
     selected: &PlacedLabel,
     targets: Vec<&PlacedLabel>,
 ) -> CallToolResult {
-    let net_name_after = SheetNets::of(source)
-        .ok()
-        .and_then(|mut nets| nets.net_name_of_label(selected.uuid.as_deref()?));
+    let mut nets = SheetNets::of(source).ok();
+    let net_name_after = nets
+        .as_mut()
+        .and_then(|nets| nets.net_name_of_label(selected.uuid.as_deref()?));
+    let unlisted = nets.map(|nets| nets.unlisted().to_vec());
     CallToolResult::json(&json!({
         "old_name": selected.text,
         "new_name": request.new_name,
@@ -580,6 +634,7 @@ fn no_op(
         "renamed": [],
         "unchanged": targets.iter().map(|label| label.to_json()).collect::<Vec<_>>(),
         "net_name_after": net_name_after,
+        "unlisted_symbols": unlisted,
         "warnings": [],
         "connectivity_changes": [],
     }))

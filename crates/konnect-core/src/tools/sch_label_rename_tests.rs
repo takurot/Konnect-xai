@@ -691,113 +691,78 @@ fn the_guard_compares_groupings_not_names() {
     assert_eq!(merge[0].kind(), "merge");
 }
 
-// ─── R4, R5, R6, R13, R14: KiCad's netlister is the oracle ──────────────────
+// ─── Review follow-ups ──────────────────────────────────────────────────────
 
-/// Each net of the kicad-cli netlist as (name, sorted "REF:PIN" nodes).
-async fn kicad_nets(path: &Path) -> Vec<(String, Vec<String>)> {
-    let output = path.with_extension("net");
-    let cli = crate::kicad_install::find_cli("").expect("installed kicad-cli");
-    crate::tools::cli::export_netlist(&cli.display().to_string(), path, &output, "kicadsexpr")
-        .await
-        .unwrap();
-    let netlist = konnect_sexp::parse_sexp(&std::fs::read_to_string(output).unwrap()).unwrap();
-    let mut nets: Vec<(String, Vec<String>)> = netlist
-        .find("nets")
-        .expect("nets section")
-        .find_all("net")
-        .into_iter()
-        .map(|net| {
-            let mut nodes: Vec<String> = net
-                .find_all("node")
-                .into_iter()
-                .map(|node| {
-                    format!(
-                        "{}:{}",
-                        node.find_str("ref").unwrap_or_default(),
-                        node.find_str("pin").unwrap_or_default()
-                    )
-                })
-                .collect();
-            nodes.sort();
-            (net.find_str("name").unwrap_or_default().to_owned(), nodes)
-        })
-        .collect();
-    nets.sort();
-    nets
-}
+/// Pins of a symbol without library geometry are unknown, never "no pins".
+#[tokio::test]
+async fn symbols_without_pin_geometry_are_reported_not_hidden() {
+    let mut items = labelled_resistor("R1", 101.6, "SIG", "l-1");
+    items.push(label("SIG", 150.0, 50.0, "l-2"));
+    items.push(resistor("U9", 150.0).replace("Device:R", "Missing:Part"));
+    let (_dir, path) = fixture(&sheet(&items));
+    let args = json!({ "uuid": "l-1", "new_name": "DATA" });
+    let error = assert_refused(&path, args.clone(), "plan_blocked", None).await;
+    let reasons = error["reasons"].to_string();
+    assert!(reasons.contains("no listed pins"), "{reasons}");
+    assert!(!reasons.contains("no pins on this sheet"), "{reasons}");
 
-fn net_of<'n>(nets: &'n [(String, Vec<String>)], node: &str) -> &'n (String, Vec<String>) {
-    nets.iter()
-        .find(|(_, nodes)| nodes.iter().any(|n| n == node))
-        .unwrap_or_else(|| panic!("{node} in {nets:?}"))
+    let mut allowed = args;
+    allowed["allow_connectivity_change"] = json!(true);
+    let response = renamed(&path, allowed).await;
+    assert_eq!(response["unlisted_symbols"], json!(["U9"]), "{response}");
+    assert!(
+        response["warnings"].to_string().contains("U9"),
+        "{response}"
+    );
 }
 
 #[tokio::test]
-#[ignore = "needs an installed KiCad 10 kicad-cli"]
-async fn kicad_netlist_follows_a_plain_rename_a_scope_net_rename_and_an_allowed_split() {
-    // R14: same partition, the net renamed.
-    let (_dir, path) = fixture(&sheet(&labelled_resistor("R1", 101.6, "SIG", "l-1")));
-    renamed(&path, json!({ "uuid": "l-1", "new_name": "DATA" })).await;
-    assert_eq!(net_of(&kicad_nets(&path).await, "R1:1").0, "/DATA");
+async fn a_stale_position_is_a_no_op_only_when_nothing_of_that_name_is_left() {
+    let mut items = labelled_resistor("R1", 101.6, "DATA", "l-1");
+    items.extend(labelled_resistor("R2", 127.0, "SIG", "l-2"));
+    let (_dir, path) = fixture(&sheet(&items));
+    let at = json!({ "net": "SIG", "x": 101.6, "y": 88.9, "new_name": "DATA" });
+    let mut whole = at.clone();
+    whole["scope"] = json!("net");
+    assert_refused(&path, whole, "stale_target", None).await;
+    assert_eq!(renamed(&path, at).await["already_named"], true);
+}
 
-    // R5: both labels renamed, the two pins stay on one net.
-    let (_dir, path) = fixture(&split_sheet());
-    let before = kicad_nets(&path).await;
-    assert_eq!(net_of(&before, "R1:1").1, ["R1:1", "R2:1"]);
-    renamed(
+#[tokio::test]
+async fn an_old_name_held_by_a_hierarchical_label_is_not_offered_scope_net() {
+    let mut items = labelled_resistor("R1", 101.6, "SIG", "l-1");
+    items.push(wire(101.6, 88.9, 114.3, 88.9, "w-ext"));
+    items.push(hierarchical("SIG", 114.3, 88.9, "h-1"));
+    let (_dir, path) = fixture(&sheet(&items));
+    let error = assert_refused(
         &path,
         json!({ "uuid": "l-1", "new_name": "DATA", "scope": "net" }),
+        "plan_blocked",
+        None,
     )
     .await;
-    let after = kicad_nets(&path).await;
-    assert_eq!(net_of(&after, "R1:1").0, "/DATA");
-    assert_eq!(net_of(&after, "R1:1").1, ["R1:1", "R2:1"]);
-
-    // R4: the allowed split leaves two nets.
-    let (_dir, path) = fixture(&split_sheet());
-    renamed(
-        &path,
-        json!({ "uuid": "l-1", "new_name": "DATA", "allow_connectivity_change": true }),
-    )
-    .await;
-    let after = kicad_nets(&path).await;
-    assert_eq!(net_of(&after, "R1:1").1, ["R1:1"]);
-    assert_eq!(net_of(&after, "R2:1").1, ["R2:1"]);
+    let reasons = error["reasons"].to_string();
+    assert!(reasons.contains("h-1"), "{reasons}");
+    assert!(reasons.contains("does not rename"), "{reasons}");
 }
 
 #[tokio::test]
-#[ignore = "needs an installed KiCad 10 kicad-cli"]
-async fn kicad_netlist_confirms_every_merge_the_guard_refuses() {
-    // R6 and R13: what the guard calls a merge, KiCad merges when written.
-    let others = [
-        label("VBUS", 127.0, 88.9, "l-2"),
-        global("VBUS", 127.0, 88.9, "g-1"),
-        hierarchical("VBUS", 127.0, 88.9, "h-1"),
-        power("#PWR01", "VBUS", 127.0, 88.9),
-    ];
-    for other in others {
-        let mut items = labelled_resistor("R1", 101.6, "SIG", "l-1");
-        items.extend([
-            resistor("R2", 127.0),
-            wire(127.0, 97.79, 127.0, 88.9, "w-R2"),
-            other.clone(),
-        ]);
-        let (_dir, path) = fixture(&sheet(&items));
-        let before = kicad_nets(&path).await;
-        assert_eq!(net_of(&before, "R1:1").1, ["R1:1"], "{other}");
-        assert_refused(
-            &path,
-            json!({ "uuid": "l-1", "new_name": "VBUS" }),
-            "plan_blocked",
-            None,
-        )
-        .await;
-        renamed(
-            &path,
-            json!({ "uuid": "l-1", "new_name": "VBUS", "allow_connectivity_change": true }),
-        )
-        .await;
-        let after = kicad_nets(&path).await;
-        assert_eq!(net_of(&after, "R1:1").1, ["R1:1", "R2:1"], "{other}");
-    }
+async fn a_target_whose_uuid_is_shared_is_refused_before_planning() {
+    let (_dir, path) = fixture(&sheet(&[
+        label("A", 10.0, 10.0, "dup"),
+        label("B", 20.0, 10.0, "dup"),
+    ]));
+    let error = assert_refused(
+        &path,
+        json!({ "net": "A", "x": 10.0, "y": 10.0, "new_name": "C" }),
+        "plan_blocked",
+        None,
+    )
+    .await;
+    assert!(error["reasons"].to_string().contains("dup"), "{error}");
 }
+
+// ─── R4, R5, R6, R13, R14: KiCad's netlister is the oracle ──────────────────
+
+#[path = "sch_label_rename_kicad_tests.rs"]
+mod kicad_oracle;
