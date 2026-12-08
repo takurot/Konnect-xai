@@ -51,6 +51,9 @@ pub mod sch_bus;
 pub mod sch_components;
 pub(crate) mod sch_connectivity;
 pub mod sch_export;
+mod sch_field_edit;
+#[cfg(test)]
+mod sch_field_edit_tests;
 pub mod sch_hierarchy;
 mod sch_label_rename;
 mod sch_label_rename_guard;

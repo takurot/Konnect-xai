@@ -1408,6 +1408,17 @@ async fn handle_batch_edit(
     let mut attribute_patches = Vec::new();
     let mut prepared_edits = Vec::new();
     for edit in &edits_arr {
+        // Structural field edits need the verified readback only
+        // edit_schematic_component has; an unknown key would otherwise be
+        // ignored and the call would report success.
+        for key in ["remove_fields", "rename_fields"] {
+            if edit.get(key).is_some() {
+                return Ok(invalid_arg(
+                    key,
+                    "batch edits cannot remove or rename fields; use edit_schematic_component",
+                ));
+            }
+        }
         let patch = match super::sch_components::SymbolAttributePatch::parse(edit) {
             Ok(patch) => patch,
             Err(error) => return Ok(error),
@@ -1517,6 +1528,21 @@ async fn handle_batch_edit(
             if !may_create && field_value_ranges(&content, reference, &field).is_empty() {
                 errors.push(format!("Field '{}' not found on '{}'", field, reference));
                 continue;
+            }
+            if field.eq_ignore_ascii_case("Value") {
+                match super::sch_field_edit::power_value_change_refusal(
+                    &content, reference, &new_val,
+                ) {
+                    Ok(None) => {}
+                    Ok(Some(reason)) => {
+                        errors.push(reason);
+                        continue;
+                    }
+                    Err(error) => {
+                        errors.push(format!("Value on '{reference}': {error}"));
+                        continue;
+                    }
+                }
             }
 
             let (next, counts) =
