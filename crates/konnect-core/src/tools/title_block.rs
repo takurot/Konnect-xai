@@ -203,20 +203,23 @@ impl TitleBlockRequest {
     }
 }
 
-fn refuse_unknown_keys(args: &Value, allowed: &str) -> Result<(), CallToolResult> {
+/// Refuse any key but `allowed` (and the fields, for a setter).
+fn refuse_unknown_keys(args: &Value, allowed: &str, fields: bool) -> Result<(), CallToolResult> {
     let Some(object) = args.as_object() else {
         return Ok(());
     };
-    match object
-        .keys()
-        .find(|key| *key != allowed && !FIELDS.contains(&key.as_str()))
-    {
-        Some(key) => Err(invalid_arg(
+    let accepted = |key: &str| key == allowed || fields && FIELDS.contains(&key);
+    match object.keys().find(|key| !accepted(key)) {
+        Some(key) if fields => Err(invalid_arg(
             key,
             &format!(
                 "unknown argument; accepted: {allowed}, {}",
                 FIELDS.join(", ")
             ),
+        )),
+        Some(key) => Err(invalid_arg(
+            key,
+            &format!("unknown argument; this reader takes only {allowed}"),
         )),
         None => Ok(()),
     }
@@ -561,7 +564,7 @@ fn write(document: Document, path: &Path, before: &str, candidate: &str) -> anyh
 
 /// Re-read the written file and confirm it holds the plan. `Err` is the reason
 /// for an uncertain outcome.
-fn read_back(
+pub(crate) fn read_back(
     path: &Path,
     candidate: &str,
     document: Document,
@@ -680,7 +683,7 @@ fn plan_and_write(
 // ─── Handlers ─────────────────────────────────────────────────────────────────
 
 async fn handle_get_schematic(args: &Value) -> anyhow::Result<CallToolResult> {
-    if let Err(error) = refuse_unknown_keys(args, "schematic") {
+    if let Err(error) = refuse_unknown_keys(args, "schematic", false) {
         return Ok(error);
     }
     let path = match document_path(args, Document::Schematic)? {
@@ -732,7 +735,10 @@ async fn handle_set_board(args: &Value, ctx: &ToolContext) -> anyhow::Result<Cal
     Ok(
         match plan_and_write(&path, &before, Document::Board, &request)? {
             Ok(mut body) => {
-                body["warning"] = json!(super::pcb_board::FILE_ONLY_EDIT_WARNING);
+                // Only a write edited the saved file; a no-op claims nothing.
+                if body["changed"] == json!(true) {
+                    body["warning"] = json!(super::pcb_board::FILE_ONLY_EDIT_WARNING);
+                }
                 CallToolResult::json(&body)
             }
             Err(error) => error,
@@ -743,7 +749,7 @@ async fn handle_set_board(args: &Value, ctx: &ToolContext) -> anyhow::Result<Cal
 type Parsed = Result<(std::path::PathBuf, TitleBlockRequest), CallToolResult>;
 
 fn parse_set(args: &Value, document: Document) -> anyhow::Result<Parsed> {
-    if let Err(error) = refuse_unknown_keys(args, document.argument()) {
+    if let Err(error) = refuse_unknown_keys(args, document.argument(), true) {
         return Ok(Err(error));
     }
     let path = match document_path(args, document)? {

@@ -544,22 +544,77 @@ async fn failed_readback_after_the_write_is_uncertain() {
 
 #[tokio::test]
 async fn a_board_open_in_kicad_is_refused_without_writing() {
-    let (_dir, path) = copy(BOARD_NO_BLOCK);
+    // A change, and a call that would be a no-op on the saved file: the live
+    // guard runs first, so neither reports the possibly stale file as current.
+    let (_dir, path) = copy(BOARD_WITH_BLOCK);
     let before = read(&path);
-    let server = pcb_board::board_mock::spawn_kicad_holding_board(&path, |_| None);
-    let ctx = Arc::new(pcb_board::board_mock::ctx_talking_to(
-        server.address().to_string(),
-    ));
-    let result = call_with(
-        "set_board_title_block",
-        "board",
-        &path,
+    for args in [
         json!({ "title": "x" }),
-        ctx,
-    )
-    .await;
-    assert!(result.is_error, "{result:?}");
-    assert_eq!(read(&path), before);
+        json!({ "title": "Board source divergence" }),
+    ] {
+        let server = pcb_board::board_mock::spawn_kicad_holding_board(&path, |_| None);
+        let ctx = Arc::new(pcb_board::board_mock::ctx_talking_to(
+            server.address().to_string(),
+        ));
+        let result = call_with("set_board_title_block", "board", &path, args.clone(), ctx).await;
+        let message = match result.content.first() {
+            Some(ToolContent::Text { text }) => text.clone(),
+            other => panic!("expected text, got {other:?}"),
+        };
+        assert!(result.is_error, "{args}: {message}");
+        assert!(
+            message.contains("KiCAD currently holds this board open"),
+            "{args}: {message}"
+        );
+        assert_eq!(read(&path), before, "{args}");
+    }
+}
+
+#[tokio::test]
+async fn a_board_no_op_does_not_claim_an_edit() {
+    let (_dir, path) = copy(BOARD_WITH_BLOCK);
+    let response = ok(set_board(&path, json!({ "title": "Board source divergence" })).await);
+    assert_eq!(response["changed"], false);
+    assert!(response.get("warning").is_none(), "{response}");
+}
+
+// ─── Readback mismatches are uncertain ──────────────────────────────────────
+
+#[test]
+fn a_readback_that_differs_from_the_plan_is_an_uncertain_reason() {
+    use super::title_block::{read_back, TitleBlock};
+    let (_dir, path) = copy(WITH_BLOCK);
+    let on_disk = read(&path);
+    let planned = TitleBlock::parse_document(&on_disk).unwrap();
+    read_back(&path, &on_disk, Document::Schematic, &planned).expect("the plan landed");
+
+    // Other bytes than the candidate.
+    let candidate = on_disk.replace("Sensor board", "Other");
+    let reason = read_back(&path, &candidate, Document::Schematic, &planned).unwrap_err();
+    assert!(reason.contains("planned bytes"), "{reason}");
+
+    // The planned bytes, but not the planned block.
+    let request = TitleBlockRequest::parse(&json!({ "title": "Other" })).unwrap();
+    let other = planned.merged(&request);
+    let reason = read_back(&path, &on_disk, Document::Schematic, &other).unwrap_err();
+    assert!(reason.contains("read back as planned"), "{reason}");
+}
+
+#[tokio::test]
+async fn the_reader_refuses_setter_fields_at_the_handler() {
+    let (_dir, path) = copy(WITH_BLOCK);
+    let error = error_of(
+        &call_with(
+            "get_schematic_title_block",
+            "schematic",
+            &path,
+            json!({ "title": "X" }),
+            offline(),
+        )
+        .await,
+    );
+    assert_eq!(error["kind"], "invalid_argument");
+    assert_eq!(error["field"], "title");
 }
 
 // ─── T11: get_board_info reports comments ───────────────────────────────────
