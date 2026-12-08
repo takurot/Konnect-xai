@@ -331,6 +331,8 @@ pub struct IpcTitleBlock {
     pub date: String,
     pub revision: String,
     pub company: String,
+    /// `comment1` … `comment9`, in order; `""` where KiCad holds none.
+    pub comments: [String; 9],
 }
 
 /// Complete target placement for one existing footprint.

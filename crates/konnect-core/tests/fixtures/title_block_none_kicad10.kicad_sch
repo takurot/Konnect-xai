@@ -1,0 +1,23 @@
+(kicad_sch
+	(version 20260306)
+	(generator "eeschema")
+	(generator_version "10.0")
+	(uuid "5c1e0b5a-2f0e-4c8e-9a52-7d1e2c3b4a11")
+	(paper "A4")
+	(lib_symbols)
+	(text "Title is ${TITLE}"
+		(exclude_from_sim no)
+		(at 50.8 50.8 0)
+		(effects
+			(font
+				(size 1.27 1.27)
+			)
+		)
+		(uuid "5c1e0b5a-2f0e-4c8e-9a52-7d1e2c3b4a12")
+	)
+	(sheet_instances
+		(path "/"
+			(page "1")
+		)
+	)
+)

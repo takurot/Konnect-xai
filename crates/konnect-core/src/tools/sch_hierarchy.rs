@@ -315,6 +315,9 @@ pub fn tools() -> Vec<ToolDef> {
             |args, ctx| async move { handle_validate_sheet_pins(args, ctx).await }
         ),
     ]
+    .into_iter()
+    .chain(super::title_block::schematic_tools())
+    .collect()
 }
 
 pub(crate) async fn handle_create_schematic(

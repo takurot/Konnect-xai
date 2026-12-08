@@ -465,7 +465,7 @@ pub(crate) const DEFAULT_ZONE_MIN_WIDTH_MM: f64 = 0.2;
 
 /// Warning for a board operation that has no live IPC implementation. Its
 /// preflight established only that no live KiCad is holding this board.
-const FILE_ONLY_EDIT_WARNING: &str =
+pub(crate) const FILE_ONLY_EDIT_WARNING: &str =
     "No live KiCad is holding this board, and it has not been observed live during the current \
      Konnect server session, and no KiCad sibling lock was present, so Konnect edited the saved \
      board file directly. If KiCad crashed or was force-quit before this server started without \
@@ -1268,7 +1268,8 @@ pub fn tools() -> Vec<ToolDef> {
         .with_board_access(crate::tools::BoardAccess::LivePreferredWithFallback),
         tool!(
             "get_board_info",
-            "Return metadata about the PCB: title, revision, company, layer count, paper size, \
+            "Return metadata about the PCB: title, date, revision, company, comment1..comment9 \
+             (set them with set_board_title_block), layer count, paper size, \
              and the number of distinct nets (excluding the unconnected pseudo-net). \
              Reads the board open in KiCad when it is reachable, else the file — \
              'source' says which. Paper size always comes from the file, and is null \
@@ -1493,6 +1494,7 @@ pub fn tools() -> Vec<ToolDef> {
         )
         .with_board_access(crate::tools::BoardAccess::LivePreferredWithFallback),
         super::board_stackup::tool(),
+        super::title_block::board_tool(),
     ]
 }
 
@@ -1868,22 +1870,26 @@ async fn handle_get_board_info(
         // settings — through the same parsed-tree helpers the file path uses,
         // so a custom User size reports its dimensions on both paths (#219).
         let paper_tree = parsed_board(&board_path);
-        return Ok(CallToolResult::json(&json!({
-            "file": board_path.display().to_string(),
-            "title": title_block.title,
-            "date": title_block.date,
-            "revision": title_block.revision,
-            "company": title_block.company,
-            "paper": paper_tree.as_ref().map(paper_name),
-            "paper_size_mm": paper_tree
-                .as_ref()
-                .and_then(paper_size_mm)
-                .map(|(w, h)| json!({"width": w, "height": h})),
-            "layer_count": enabled.layers.len(),
-            "copper_layer_count": enabled.copper_layer_count,
-            "net_count": nets,
-            "source": "ipc"
-        })));
+        let comments = title_block.comments.clone();
+        return Ok(CallToolResult::json(&with_comments(
+            json!({
+                "file": board_path.display().to_string(),
+                "title": title_block.title,
+                "date": title_block.date,
+                "revision": title_block.revision,
+                "company": title_block.company,
+                "paper": paper_tree.as_ref().map(paper_name),
+                "paper_size_mm": paper_tree
+                    .as_ref()
+                    .and_then(paper_size_mm)
+                    .map(|(w, h)| json!({"width": w, "height": h})),
+                "layer_count": enabled.layers.len(),
+                "copper_layer_count": enabled.copper_layer_count,
+                "net_count": nets,
+                "source": "ipc"
+            }),
+            comments,
+        )));
     }
 
     // One read+parse feeds every field of the file answer. An unreadable or
@@ -1935,17 +1941,46 @@ async fn handle_get_board_info(
     // are and de-duplicate; see konnect_sexp::net.
     let net_count = konnect_sexp::net::count_distinct_nets(&tree);
 
-    Ok(CallToolResult::json(&json!({
-        "file": board_path.display().to_string(),
-        "title": title, "date": date, "revision": rev, "company": company,
-        "paper": paper,
-        "paper_size_mm": paper_size_mm(&tree)
-            .map(|(w, h)| json!({"width": w, "height": h})),
-        "layer_count": layer_count,
-        "copper_layer_count": copper_layer_count,
-        "net_count": net_count,
-        "source": "file"
-    })))
+    let comments = file_comments(tb);
+    Ok(CallToolResult::json(&with_comments(
+        json!({
+            "file": board_path.display().to_string(),
+            "title": title, "date": date, "revision": rev, "company": company,
+            "paper": paper,
+            "paper_size_mm": paper_size_mm(&tree)
+                .map(|(w, h)| json!({"width": w, "height": h})),
+            "layer_count": layer_count,
+            "copper_layer_count": copper_layer_count,
+            "net_count": net_count,
+            "source": "file"
+        }),
+        comments,
+    )))
+}
+
+/// `get_board_info` with `comment1` … `comment9` added.
+fn with_comments(mut body: serde_json::Value, comments: [String; 9]) -> serde_json::Value {
+    for (index, comment) in comments.into_iter().enumerate() {
+        body[format!("comment{}", index + 1)] = json!(comment);
+    }
+    body
+}
+
+/// Comment N of a saved title block: the first `(comment N "…")` child, `""`
+/// when there is none. Lenient like the other title-block fields here, so one
+/// odd child does not fail a whole board summary.
+fn file_comments(title_block: Option<&konnect_sexp::SexpNode>) -> [String; 9] {
+    std::array::from_fn(|index| {
+        let number = (index + 1).to_string();
+        title_block
+            .into_iter()
+            .flat_map(|block| block.find_all("comment"))
+            .find(|comment| comment.get(1).and_then(|n| n.as_str()) == Some(number.as_str()))
+            .and_then(|comment| comment.get(2))
+            .and_then(|value| value.as_str())
+            .unwrap_or("")
+            .to_owned()
+    })
 }
 
 async fn handle_get_board_extents(
@@ -6324,6 +6359,7 @@ mod board_info_source_tests {
                     &kiapi::common::types::TitleBlockInfo {
                         title: "Live title".to_string(),
                         revision: "B".to_string(),
+                        comment3: "Live comment".to_string(),
                         ..Default::default()
                     },
                     "kiapi.common.types.TitleBlockInfo",
@@ -6388,6 +6424,8 @@ mod board_info_source_tests {
         assert_eq!(info["net_count"], json!(99));
         assert_eq!(info["title"], json!("Live title"));
         assert_eq!(info["revision"], json!("B"));
+        assert_eq!(info["comment3"], json!("Live comment"));
+        assert_eq!(info["comment1"], json!(""));
         // Page size has no IPC equivalent, so it stays a file reading.
         assert_eq!(info["paper"], json!("A3"));
     }

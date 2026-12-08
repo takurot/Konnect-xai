@@ -3,6 +3,33 @@
 Konnect's tool schemas are public API. This file records intentional argument
 removals and the supported replacement workflow.
 
+## Unreleased: title block on sheets and the board (#37)
+
+Three new tools, so a caller no longer asks the user to open Page Settings in
+eeschema or pcbnew. `sch_hierarchy` grows from 15 to 17 tools and `pcb_board`
+from 13 to 14.
+
+- `get_schematic_title_block` and `set_schematic_title_block` read and set one
+  sheet file's title block; `set_board_title_block` sets the board's. Fields:
+  `title`, `date`, `revision`, `company`, `comment1` … `comment9`.
+- A string sets a field, `""` clears it, `null` or absent leaves it unchanged;
+  at least one field is required, and any other key is `invalid_argument`.
+  Control characters other than a newline are refused. `date` is free text; a
+  non-`YYYY-MM-DD` date adds a warning.
+- The schematic title block belongs to the sheet file: every instance of a
+  reused sheet shows it, and other sheet files are not changed.
+- `set_board_title_block` edits the file only and is refused, nothing written,
+  while KiCad holds the board open.
+- Only the `(title_block …)` section changes, written in KiCad's layout after
+  `(paper …)`; an all-empty block is removed. The same call twice writes
+  nothing (`changed: false`). A block holding anything KiCad's title block
+  does not is refused with `plan_blocked`.
+- A failed read after the write is `mutation_outcome_uncertain`; inspect the
+  file before retrying.
+
+Changed response: `get_board_info` adds `comment1` … `comment9` (`""` when
+absent) on both its live and file paths. No existing argument changes.
+
 ## Unreleased: remove and rename symbol fields; honest `Value` (#37)
 
 `edit_schematic_component` gains two optional arguments, so a caller no longer
