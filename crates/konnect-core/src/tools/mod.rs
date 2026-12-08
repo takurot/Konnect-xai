@@ -75,6 +75,9 @@ pub mod schematic_builder;
 mod schematic_placement_tests;
 pub mod svg_import;
 pub mod templates;
+mod title_block;
+#[cfg(test)]
+mod title_block_tests;
 pub mod verification;
 
 use crate::mcp::protocol::{CallToolResult, McpToolDescription};

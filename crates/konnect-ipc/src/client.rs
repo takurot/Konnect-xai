@@ -2873,6 +2873,17 @@ impl KiCadIpcClient {
             date: info.date,
             revision: info.revision,
             company: info.company,
+            comments: [
+                info.comment1,
+                info.comment2,
+                info.comment3,
+                info.comment4,
+                info.comment5,
+                info.comment6,
+                info.comment7,
+                info.comment8,
+                info.comment9,
+            ],
         })
     }
 

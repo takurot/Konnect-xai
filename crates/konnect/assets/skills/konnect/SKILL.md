@@ -34,7 +34,7 @@ For design review, BOM analysis, net tracing — use export tools or parse expor
 
 ### Channel 3: Read-only file inspection (last resort)
 
-Only to answer questions not available through exports (sheet hierarchy, title block metadata, annotations). Read with file-reading tools, but never modify.
+Only to answer questions not available through exports (sheet hierarchy, annotations). Read with file-reading tools, but never modify. Title blocks have tools: `get_schematic_title_block` / `set_schematic_title_block` (`sch_hierarchy`) and `get_board_info` / `set_board_title_block` (`pcb_board`).
 
 ## Standard Workflow
 
