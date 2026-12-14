@@ -697,3 +697,101 @@ async fn rename_onto_a_name_removed_in_the_same_call_is_allowed() {
     assert!(!result.is_error, "{result:?}");
     assert_eq!(body(&result)["fields"]["MPN"], "C679001");
 }
+
+// #231: a `fields` entry differing only in case from an existing field would
+// leave two fields that exports and BOM presets cannot tell apart.
+#[tokio::test]
+async fn a_field_differing_only_in_case_is_plan_blocked() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = sheet(&dir, SHEET);
+    for (args, existing) in [
+        (json!({"reference": "U1", "fields": {"mpn": "v"}}), "MPN"),
+        (json!({"reference": "R1", "fields": {"Lcsc": "v"}}), "LCSC"),
+        (
+            json!({"reference": "R1", "fields": {"Note": "landed?", "mpn": "v"}}),
+            "MPN",
+        ),
+        (
+            json!({"reference": "R1", "value": "4k7", "fields": {"mpn": "v"}}),
+            "MPN",
+        ),
+    ] {
+        let error = assert_refused(&path, args.clone(), "plan_blocked", None).await;
+        assert_eq!(error["operation"], "edit_schematic_component", "{error}");
+        let reasons = error["reasons"].to_string();
+        assert!(
+            reasons.contains(&format!("'{existing}'")),
+            "{args}: {error}"
+        );
+    }
+    assert_eq!(read(&path), SHEET);
+}
+
+#[tokio::test]
+async fn an_exact_field_name_still_updates_in_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = sheet(&dir, SHEET);
+    let result = edit(&path, json!({"reference": "U1", "fields": {"MPN": "NEW"}})).await;
+    assert!(!result.is_error, "{result:?}");
+    assert_eq!(
+        read(&path),
+        SHEET.replace(
+            "(property \"MPN\" \"MPN-679-U1\"",
+            "(property \"MPN\" \"NEW\""
+        )
+    );
+}
+
+// #231: the other writers that create a field share the refusal.
+#[tokio::test]
+async fn annotation_and_group_writers_refuse_a_case_variant() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = SHEET.replace(
+        "(property \"MPN\" \"MPN-679-R1\"",
+        "(property \"group\" \"MPN-679-R1\"",
+    );
+    let path = sheet(&dir, &source);
+    for (tool, args) in [
+        (
+            "add_component_annotation",
+            json!({"reference": "R1", "key": "Lcsc", "value": "v"}),
+        ),
+        (
+            "group_components",
+            json!({"group_name": "G", "references": ["R1"]}),
+        ),
+    ] {
+        let result = call(tool, &path, args).await;
+        assert!(result.is_error, "{tool}: {result:?}");
+        assert!(
+            body(&result).to_string().contains("would collide"),
+            "{tool}: {result:?}"
+        );
+        assert_eq!(read(&path), source, "{tool} changed the file");
+    }
+}
+
+#[tokio::test]
+async fn group_components_refuses_only_the_colliding_component() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = SHEET.replace(
+        "(property \"MPN\" \"MPN-679-R1\"",
+        "(property \"group\" \"MPN-679-R1\"",
+    );
+    let path = sheet(&dir, &source);
+    let result = call(
+        "group_components",
+        &path,
+        json!({"group_name": "G", "references": ["R1", "U1"]}),
+    )
+    .await;
+    assert!(!result.is_error, "{result:?}");
+    assert!(
+        body(&result).to_string().contains("would collide"),
+        "{result:?}"
+    );
+    let written = read(&path);
+    assert!(written.contains("(property \"group\" \"MPN-679-R1\""));
+    assert_eq!(written.matches("(property \"Group\" \"G\"").count(), 3);
+    assert_eq!(written.matches("(property \"Group\" \"MPN").count(), 0);
+}

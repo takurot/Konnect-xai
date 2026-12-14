@@ -33,7 +33,7 @@ use super::sch_annotate::opt_string;
 use super::sch_components::{
     commit_component_deletion_checked, indexed_uuid_items, place_one_component,
     placed_component_readback, plan_component_and_item_deletions, set_property_value,
-    ComponentDeleteTargetError, DeletionCommitError,
+    ComponentDeleteTargetError, DeletionCommitError, PropertyWriteError,
 };
 use super::sch_wiring::{
     add_stub_label, add_stub_wire, ambiguous_reference_result, insert_route, resolve_pin_endpoint,
@@ -238,7 +238,9 @@ pub fn tools() -> Vec<ToolDef> {
             "batch_edit_schematic_components",
             "Apply field updates and native symbol attributes to multiple components \
              in a single atomic file write. Missing custom properties are created on every \
-             placed unit only when create_missing is true. \
+             placed unit only when create_missing is true; creating one whose name differs only \
+             in case from an existing field of that component is refused with plan_blocked and \
+             the whole batch writes nothing. \
              Writes per item: valid items land, each refused item is listed by \
              index in outcome.failures, and a call that applies nothing is an error \
              and writes nothing. \
@@ -1714,8 +1716,12 @@ async fn handle_batch_edit(
             };
             let (next, counts) = match written {
                 Ok(result) => result,
+                Err(PropertyWriteError::CaseCollision(reason)) => {
+                    let refusal = super::sch_field_edit::plan_blocked(BATCH_EDIT, vec![reason]);
+                    return Ok(result.refuse(&refusal, Some(index), &sch_path));
+                }
                 Err(error) => {
-                    errors.push(error);
+                    errors.push(error.to_string());
                     continue;
                 }
             };

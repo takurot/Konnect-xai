@@ -65,8 +65,10 @@ stays removed.
   only in case, a target that matches another rename's source in any case,
   and a removed or renamed name that `fields` or `field_placements` names in
   any case are refused, so no remove or rename can leave two fields differing
-  only in case. A `fields` entry still creates a field by its exact name next
-  to an existing case variant (https://github.com/takurot/Konnect-xai/issues/231).
+  only in case. #231 applies the same comparison to a `fields` entry that
+  would create a field: creating `mpn` while `MPN` exists is refused with
+  `plan_blocked`, naming `MPN`. An entry naming an existing field exactly
+  still updates it.
 - `ki_*` names (KiCad's reserved library keys) are refused as remove or
   rename sources and as rename targets. `Sim.*` fields are ordinary user
   fields to this tool; removing or renaming one changes the symbol's

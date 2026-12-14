@@ -14,7 +14,11 @@ const SHEET: &str = include_str!("../../tests/fixtures/component_fields_kicad10.
 const TOOL: &str = "batch_edit_schematic_components";
 
 async fn batch(path: &Path, edits: Value) -> CallToolResult {
-    let args = json!({"schematic": path.display().to_string(), "edits": edits});
+    batch_with(path, json!({"edits": edits})).await
+}
+
+async fn batch_with(path: &Path, mut args: Value) -> CallToolResult {
+    args["schematic"] = json!(path.display().to_string());
     let context = Arc::new(ToolContext::new(
         ServerConfig::default(),
         Arc::new(crate::router::ToolRouter::new()),
@@ -580,4 +584,62 @@ async fn a_plain_item_lands_beside_a_structural_one() {
     assert!(after.contains("(property \"Value\" \"22k\""));
     assert!(!after.contains("MPN-679-U1"));
     assert!(after.contains("MPN-679-R1"));
+}
+
+// #231: create_missing refuses a field differing only in case from an existing
+// one, and the whole batch writes nothing.
+#[tokio::test]
+async fn create_missing_refuses_a_case_variant_of_an_existing_field() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = sheet(&dir, SHEET);
+    let result = batch_with(
+        &path,
+        json!({
+            "create_missing": true,
+            "edits": [
+                {"reference": "R1", "value": "4k7", "fields": {"Note": "landed?"}},
+                {"reference": "U1", "fields": {"mpn": "v"}}
+            ]
+        }),
+    )
+    .await;
+    assert!(result.is_error, "{result:?}");
+    let response = body(&result);
+    assert_eq!(response["error"]["kind"], "plan_blocked", "{response}");
+    assert_eq!(response["error"]["operation"], TOOL, "{response}");
+    assert!(
+        response["error"]["reasons"].to_string().contains("'MPN'"),
+        "{response}"
+    );
+    let outcome = &response["outcome"];
+    assert_eq!(outcome["applied"], json!([]), "{outcome}");
+    assert_eq!(outcome["written"], false, "{outcome}");
+    assert!(
+        outcome["failures"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|failure| failure["index"] == 1),
+        "{outcome}"
+    );
+    assert_eq!(read(&path), SHEET);
+}
+
+#[tokio::test]
+async fn create_missing_updates_an_exact_field_name_in_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = sheet(&dir, SHEET);
+    let result = batch_with(
+        &path,
+        json!({"create_missing": true, "edits": [{"reference": "U1", "fields": {"MPN": "NEW"}}]}),
+    )
+    .await;
+    assert!(!result.is_error, "{result:?}");
+    assert_eq!(
+        read(&path),
+        SHEET.replace(
+            "(property \"MPN\" \"MPN-679-U1\"",
+            "(property \"MPN\" \"NEW\""
+        )
+    );
 }

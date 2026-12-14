@@ -354,6 +354,27 @@ fn read_unit(content: &str, (start, end): (usize, usize)) -> anyhow::Result<Unit
     })
 }
 
+/// Does a field named `new` collide with the `existing` one? Exports and BOM
+/// presets compare field names loosely, so names differing only in case
+/// collide. `source` is the field being renamed or set, which never collides
+/// with itself.
+fn collides(existing: &str, new: &str, source: &str) -> bool {
+    existing != source && existing.eq_ignore_ascii_case(new)
+}
+
+/// A field of the unit at `block` that differs from `name` only in case.
+pub(super) fn case_variant(
+    content: &str,
+    block: (usize, usize),
+    name: &str,
+) -> anyhow::Result<Option<String>> {
+    Ok(read_unit(content, block)?
+        .properties
+        .into_iter()
+        .map(|property| property.name)
+        .find(|existing| collides(existing, name, name)))
+}
+
 /// The planned edits and what the response reports about them.
 #[derive(Debug, Default)]
 pub(super) struct FieldEditPlan {
@@ -472,10 +493,7 @@ pub(super) fn plan_field_edits(
         }
         for unit in &units {
             for property in &unit.properties {
-                if property.name != *old
-                    && property.name.eq_ignore_ascii_case(new)
-                    && !request.removes.contains(&property.name)
-                {
+                if collides(&property.name, new, old) && !request.removes.contains(&property.name) {
                     blocked.push(format!(
                         "'{reference}' already has a '{}' field; renaming '{old}' to '{new}' \
                          would collide with it",

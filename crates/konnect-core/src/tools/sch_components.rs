@@ -5,8 +5,8 @@
 //! `konnect_sexp::geometry::transform_pin`.
 
 use super::sch_field_edit::{
-    current_values, library_value, plan_field_edits, power_value_refusal, text_variable_references,
-    FieldEditRequest,
+    case_variant, current_values, library_value, plan_blocked, plan_field_edits,
+    power_value_refusal, text_variable_references, FieldEditRequest,
 };
 use super::sch_references::{is_numbered, ReferenceInventory};
 use crate::mcp::{
@@ -94,7 +94,7 @@ pub fn tools() -> Vec<ToolDef> {
         ),
         tool!(
             "edit_schematic_component",
-            "Update fields and native dnp, in_bom, on_board, exclude_from_sim and in_pos_files attributes consistently across every placed unit. Omitted attributes remain unchanged. Move or hide field text. remove_fields deletes user fields and rename_fields renames them on every placed unit, keeping value, position and visibility; mandatory fields (Reference, Value, Footprint, Datasheet, Description) cannot be removed or renamed, a rename onto an existing field or a field a KiCad 10 variant overrides is refused with plan_blocked, and the call is then all-or-nothing. A removed or renamed field leaves BOM columns and presets that name it. Setting a value the file already holds writes nothing (unchanged_fields); the same remove or rename twice is a no-op (already_absent, already_renamed). A power symbol's Value is its net name and cannot be changed here. Use uuid with new_reference to reassign one saved symbol instance instead of editing shared fields; it is refused with plan_blocked, naming each sheet and why, while a sheet of the project cannot be read.",
+            "Update fields and native dnp, in_bom, on_board, exclude_from_sim and in_pos_files attributes consistently across every placed unit. Omitted attributes remain unchanged. A fields entry updates the field of that exact name, and creating one whose name differs only in case from an existing field is refused with plan_blocked. Move or hide field text. remove_fields deletes user fields and rename_fields renames them on every placed unit, keeping value, position and visibility; mandatory fields (Reference, Value, Footprint, Datasheet, Description) cannot be removed or renamed, a rename onto an existing field or a field a KiCad 10 variant overrides is refused with plan_blocked, and the call is then all-or-nothing. A removed or renamed field leaves BOM columns and presets that name it. Setting a value the file already holds writes nothing (unchanged_fields); the same remove or rename twice is a no-op (already_absent, already_renamed). A power symbol's Value is its net name and cannot be changed here. Use uuid with new_reference to reassign one saved symbol instance instead of editing shared fields; it is refused with plan_blocked, naming each sheet and why, while a sheet of the project cannot be read.",
             json!({
                 "type": "object",
                 "properties": {
@@ -353,7 +353,8 @@ pub fn tools() -> Vec<ToolDef> {
         ),
         tool!(
             "add_component_annotation",
-            "Add or update a custom property consistently across every placed unit of a component.",
+            "Add or update a custom property consistently across every placed unit of a component. \
+             A key that differs only in case from an existing field is refused and nothing is written.",
             json!({
                 "type": "object",
                 "properties": {
@@ -371,7 +372,8 @@ pub fn tools() -> Vec<ToolDef> {
             "Add or update a group property on every placed unit of multiple components. \
              Writes per item: valid items land, each refused item is listed by \
              index in outcome.failures, and a call that applies nothing is an error \
-             and writes nothing.",
+             and writes nothing. A component that already holds a field differing \
+             only in case from 'Group' is refused as an item.",
             json!({
                 "type": "object",
                 "properties": {
@@ -2653,6 +2655,28 @@ pub(crate) struct PropertyWriteCounts {
     pub(crate) added: usize,
 }
 
+#[derive(Debug)]
+pub(crate) enum PropertyWriteError {
+    /// Creating the field would leave two fields differing only in case;
+    /// callers refuse the whole call with `plan_blocked`.
+    CaseCollision(String),
+    Invalid(String),
+}
+
+impl From<String> for PropertyWriteError {
+    fn from(reason: String) -> Self {
+        Self::Invalid(reason)
+    }
+}
+
+impl std::fmt::Display for PropertyWriteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::CaseCollision(reason) | Self::Invalid(reason) => f.write_str(reason),
+        }
+    }
+}
+
 fn closing_quote(content: &str, value_start: usize) -> Option<usize> {
     let mut escaped = false;
     for (offset, ch) in content[value_start..].char_indices() {
@@ -2745,7 +2769,7 @@ pub(crate) fn set_property_value(
     field: &str,
     new_value: &str,
     add_missing: bool,
-) -> Result<(String, PropertyWriteCounts), String> {
+) -> Result<(String, PropertyWriteCounts), PropertyWriteError> {
     let blocks = find_all_symbol_instance_blocks(content, reference);
     set_property_value_in_blocks(content, reference, field, new_value, add_missing, blocks)
 }
@@ -2757,15 +2781,16 @@ pub(super) fn set_property_value_in_blocks(
     new_value: &str,
     add_missing: bool,
     blocks: Vec<(usize, usize)>,
-) -> Result<(String, PropertyWriteCounts), String> {
+) -> Result<(String, PropertyWriteCounts), PropertyWriteError> {
     if field.eq_ignore_ascii_case("DNP") {
         return Err(
             "use edit_schematic_component's native 'dnp' boolean instead of a custom DNP property"
-                .to_owned(),
+                .to_owned()
+                .into(),
         );
     }
     if blocks.is_empty() {
-        return Err(format!("symbol '{reference}' not found in this schematic"));
+        return Err(format!("symbol '{reference}' not found in this schematic").into());
     }
 
     let escaped_field = konnect_sexp::escaped_string(field);
@@ -2794,6 +2819,14 @@ pub(super) fn set_property_value_in_blocks(
             ));
             updated += 1;
         } else if add_missing {
+            if let Some(existing) = case_variant(content, (start, end), field)
+                .map_err(|error| format!("'{reference}' could not be read: {error}"))?
+            {
+                return Err(PropertyWriteError::CaseCollision(format!(
+                    "'{reference}' already has a '{existing}' field; creating '{field}' would \
+                     collide with it"
+                )));
+            }
             edits.push(property_insert_edit(
                 content, reference, start, end, field, new_value,
             )?);
@@ -2801,7 +2834,8 @@ pub(super) fn set_property_value_in_blocks(
         } else {
             return Err(format!(
                 "'{reference}' is missing the shared '{field}' property on one of its placed units"
-            ));
+            )
+            .into());
         }
     }
 
@@ -3411,6 +3445,9 @@ async fn handle_edit_schematic_component(
                         "{name} → {value} ({} updated, {} added)",
                         counts.updated, counts.added
                     ));
+                }
+                Err(PropertyWriteError::CaseCollision(reason)) => {
+                    return Ok(plan_blocked("edit_schematic_component", vec![reason]));
                 }
                 Err(why) => errors.push(format!("{name}: {why}")),
             }
@@ -8193,9 +8230,11 @@ mod multi_unit_component_tests {
     fn property_and_instance_writers_refuse_missing_targets_instead_of_editing_a_neighbour() {
         assert!(set_property_value(SCHEMATIC, "U404", "Value", "new", false)
             .unwrap_err()
+            .to_string()
             .contains("not found"));
         assert!(set_property_value(SCHEMATIC, "U1", "Absent", "new", false)
             .unwrap_err()
+            .to_string()
             .contains("missing"));
         let placement = FieldPlacement {
             hide: Some(false),
@@ -10983,7 +11022,7 @@ mod issue25_native_attributes_tests {
                 true,
             )
             .unwrap_err();
-            assert!(error.contains("native 'dnp' boolean"));
+            assert!(error.to_string().contains("native 'dnp' boolean"));
         }
         assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
     }
