@@ -846,7 +846,7 @@ fn stored_root_angle(degrees: f64) -> f64 {
 
 /// Render `(at x y angle)`, dropping a zero angle as KiCad's writer does and
 /// trimming trailing zeros from the decimals.
-fn format_at(x: f64, y: f64, angle: f64) -> String {
+pub(crate) fn format_at(x: f64, y: f64, angle: f64) -> String {
     let n = konnect_sexp::geometry::fmt_mm;
 
     if angle == 0.0 {
@@ -1065,7 +1065,7 @@ fn board_contains_reference(board_path: &Path, reference: &str) -> anyhow::Resul
     Ok(footprint_references(&content)?.contains(reference))
 }
 
-fn footprint_reference(footprint: &konnect_sexp::SexpNode) -> Option<String> {
+pub(crate) fn footprint_reference(footprint: &konnect_sexp::SexpNode) -> Option<String> {
     footprint
         .find_all("property")
         .into_iter()
@@ -1087,7 +1087,7 @@ fn footprint_reference(footprint: &konnect_sexp::SexpNode) -> Option<String> {
         .map(str::to_string)
 }
 
-fn persist_board_replacement(
+pub(crate) fn persist_board_replacement(
     board_path: &Path,
     expected: &str,
     replacement: &str,
@@ -1443,7 +1443,7 @@ fn exactly_one_direct_child(
     Ok((*start, *end))
 }
 
-fn at_components(block: &str) -> anyhow::Result<(f64, f64, f64, Vec<String>)> {
+pub(crate) fn at_components(block: &str) -> anyhow::Result<(f64, f64, f64, Vec<String>)> {
     let at = konnect_sexp::parse_sexp(block)?;
     if at.head() != Some("at") {
         anyhow::bail!("expected an (at ...) block");
@@ -1470,7 +1470,7 @@ fn at_components(block: &str) -> anyhow::Result<(f64, f64, f64, Vec<String>)> {
     Ok((x, y, angle, suffix))
 }
 
-fn format_at_with_suffix(x: f64, y: f64, angle: f64, suffix: &[String]) -> String {
+pub(crate) fn format_at_with_suffix(x: f64, y: f64, angle: f64, suffix: &[String]) -> String {
     let mut formatted = format_at(x, y, angle);
     if !suffix.is_empty() {
         formatted.insert_str(formatted.len() - 1, &format!(" {}", suffix.join(" ")));
@@ -1930,7 +1930,7 @@ fn set_closed_board_footprint_side(
 /// above: `find_balanced_block` skips whatever precedes the first paren, so
 /// leading garbage would pass, as would a well-formed form that is not a board
 /// at all.
-fn check_single_board_form(content: &str) -> Result<(), String> {
+pub(crate) fn check_single_board_form(content: &str) -> Result<(), String> {
     let trimmed = content.trim();
     let (start, end) = find_balanced_block(trimmed, 0)
         .ok_or_else(|| "the result is not a balanced S-expression".to_string())?;

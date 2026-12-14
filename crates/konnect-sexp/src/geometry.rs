@@ -156,6 +156,32 @@ pub fn transform_pad(
     rotate_about(local_x, local_y, fp_x, fp_y, rotation_deg)
 }
 
+/// The inverse of [`transform_pad`]: a board-space point as footprint-local
+/// coordinates of a footprint at `(fp_x, fp_y)` turned `rotation_deg`.
+///
+/// Also how a footprint field's saved `(at lx ly)` relates to its board
+/// position: KiCad 10.0.8 stores the field position in this local frame on
+/// both sides, with no extra mirror for a back-side footprint (measured on
+/// all 350 fields of a two-sided board), while the field's angle is absolute.
+///
+/// # Examples
+/// ```
+/// use konnect_sexp::geometry::{board_to_footprint_local, transform_pad};
+///
+/// let (bx, by) = transform_pad(1.0, 2.0, 10.0, 20.0, 90.0);
+/// let (lx, ly) = board_to_footprint_local(bx, by, 10.0, 20.0, 90.0);
+/// assert!((lx - 1.0).abs() < 1e-9 && (ly - 2.0).abs() < 1e-9);
+/// ```
+pub fn board_to_footprint_local(
+    board_x: f64,
+    board_y: f64,
+    fp_x: f64,
+    fp_y: f64,
+    rotation_deg: f64,
+) -> (f64, f64) {
+    rotate_about(board_x - fp_x, board_y - fp_y, 0.0, 0.0, -rotation_deg)
+}
+
 /// Rotate the offset `(dx, dy)` about `(origin_x, origin_y)` by
 /// `rotation_deg`, screen-CCW in KiCAD's Y-down space, and return the absolute
 /// point.
@@ -643,6 +669,23 @@ mod tests {
             (93.3265, 136.3535),
             "kria-k26-devboard J_SOM240_1.A01",
         );
+    }
+
+    /// Board → local must undo local → board at every footprint angle, and
+    /// match KiCad 10.0.8's own numbers (C10: footprint at 143.2/81.4 turned
+    /// 90°, Reference at local 0/1.68, read back over IPC at 144.88/81.4).
+    #[test]
+    fn board_to_footprint_local_inverts_transform_pad() {
+        let (bx, by) = transform_pad(0.0, 1.68, 143.2, 81.4, 90.0);
+        assert!((bx - 144.88).abs() < 1e-9 && (by - 81.4).abs() < 1e-9);
+        for rot in [0.0, 90.0, -90.0, 180.0, 37.5] {
+            let (bx, by) = transform_pad(1.25, -2.5, 140.5, 82.47, rot);
+            let (lx, ly) = board_to_footprint_local(bx, by, 140.5, 82.47, rot);
+            assert!(
+                (lx - 1.25).abs() < 1e-9 && (ly + 2.5).abs() < 1e-9,
+                "rot {rot}"
+            );
+        }
     }
 
     /// The textbook rotation matrix reflects the footprint end-for-end about

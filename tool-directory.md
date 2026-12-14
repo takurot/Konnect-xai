@@ -13,7 +13,7 @@ Compatibility notes for removed or narrowed arguments are recorded in
 ## Overview
 
 - **21 toolsets** organized into 10 categories
-- **235 registered tools** + **7 always-visible meta-tools** = **242 total**
+- **236 registered tools** + **7 always-visible meta-tools** = **243 total**
 - **Discovery pattern**: the server pre-loads only the **starter kit** (`project`, `config`) so baseline `tools/list` costs ~2K tokens instead of ~23K. The LLM reads `list_toolboxes` → calls `load_toolset(name)` to expose additional tools on demand; `unload_toolset(name)` prunes them. `tools/list_changed` is notified on every mutation. If the LLM calls a tool whose toolset isn't loaded, the error names the owning toolset so recovery is a single `load_toolset` hop. `load_toolset` also accepts an array of names to load several toolsets with a single `tools/list` refresh.
 - **Observability**: every `tools/call` is recorded — ring buffer of the last 100 calls + per-tool counters + JSONL at `<konnect dir>/logs/calls.jsonl`. The LLM self-diagnoses via `get_recent_calls` and `server_stats`.
 
@@ -308,9 +308,9 @@ and Windows servers do not.
 | `assign_net_to_class` | Assign a net to an existing netclass via a `netclass_patterns` entry in the `.kicad_pro`; reassigning moves the entry. |
 | `route_differential_pair` | Route a differential pair (two parallel traces with a specified gap). |
 
-### `placement` · 5 tools
-**Purpose:** Placement quality and automation — score, plan decoupling rows, plan BGA fanouts; every plan reports its own before/after score.
-**Source:** [`crates/konnect-core/src/tools/placement.rs`](crates/konnect-core/src/tools/placement.rs)
+### `placement` · 6 tools
+**Purpose:** Placement quality and automation — score, plan decoupling rows, plan BGA fanouts (every plan reports its own before/after score); move, rotate, resize or hide a placed footprint's Reference/Value text.
+**Source:** [`crates/konnect-core/src/tools/placement.rs`](crates/konnect-core/src/tools/placement.rs), [`crates/konnect-core/src/tools/footprint_fields.rs`](crates/konnect-core/src/tools/footprint_fields.rs)
 
 | Tool | Description |
 |------|-------------|
@@ -319,6 +319,7 @@ and Windows servers do not.
 | `plan_bga_fanout` | Plan a BGA fanout with the pitch detected from the pad grid: dogbone or inline vias for inner pads, stub traces, conservative via sizes. Apply executes the whole plan as one KiCad undo commit over live IPC. |
 | `auto_place_from_schematic` | **Deprecated:** diagnostic planning only. It can return a deterministic net-clustered starting plan and before/after scores, but autonomous whole-board mutation is retired. `dry_run: false` returns structured `plan_blocked` without writing; apply bounded, explicit `move_component` operations instead. |
 | `refine_placement_force_directed` | **Deprecated:** diagnostic deterministic spring embedder, not a recommended bulk-placement workflow. Dry-run reports applicability and displacement; non-converged, non-improving (including score ties), hard-fail, off-board, unbounded, or over-limit plans cannot apply. A board outline that is not provably rectangular is refused with `plan_blocked` before any plan is made. Use explicit moves for justified score-neutral changes. |
+| `edit_footprint_fields` | Move, rotate, resize, hide or re-layer the text of placed footprints' fields (Reference, Value, Datasheet, Description, or a user field by name) without moving the footprints, e.g. to clear `silk_overlap` / `silk_over_copper` / `silk_edge_clearance` DRC warnings. Batch. Live in KiCad: one undo step, results from a fresh read after the commit (`source: ipc`), and a readback that differs is `ipc_outcome_unknown` with `board_state: committed`; user fields need KiCad 10.0.8+. Board not held by KiCad and no editor lock: one atomic, verified rewrite of the saved file (`source: file`, `fallback_reason`, no KiCad undo); a lock or a board seen live earlier is `unsafe_file_fallback`. Absolute board coordinates or `dx`/`dy`; `layer` is limited to the silk or fab layer of the footprint's side. Locked footprints, a missing or duplicated field and, live, footprints with a component class or units block (which KiCad's API would drop) are refused as `plan_blocked` without any change. `dry_run` previews. |
 
 ---
 

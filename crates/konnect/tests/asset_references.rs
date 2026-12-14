@@ -684,6 +684,11 @@ fn backticked_tool_names_in_prose_exist_in_the_registry() {
         "open_collector",
         "open_emitter",
         "tri_state",
+        // KiCad DRC violation and report keys.
+        "silk_overlap",
+        "silk_over_copper",
+        "silk_edge_clearance",
+        "unconnected_items",
         // Tool parameters are exempted from the schemas, not from this list —
         // see the doc comment. Only values and vocabulary belong here.
         "usb_c_5v_sink",

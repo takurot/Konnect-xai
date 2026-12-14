@@ -2396,8 +2396,23 @@ impl KiCadIpcClient {
         document: kiapi::common::types::DocumentSpecifier,
         items: Vec<prost_types::Any>,
     ) -> Result<()> {
+        self.update_items_in_returning(document, items).map(|_| ())
+    }
+
+    /// As [`Self::update_items_in`], returning the item KiCad reports for
+    /// each request, in request order (`None` where a result carries no
+    /// item). Every result has already been checked for `ISC_OK`.
+    ///
+    /// KiCad 10.0.8 echoes the request here (measured 2026-12-12), so the
+    /// items identify what was accepted but are no evidence of the stored
+    /// state: read the board back after the commit for that.
+    pub fn update_items_in_returning(
+        &self,
+        document: kiapi::common::types::DocumentSpecifier,
+        items: Vec<prost_types::Any>,
+    ) -> Result<Vec<Option<prost_types::Any>>> {
         if items.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let expected_count = items.len();
         let header = header_for(document);
@@ -2417,6 +2432,7 @@ impl KiCadIpcClient {
                 expected_count
             );
         }
+        let mut returned = Vec::with_capacity(expected_count);
         for result in response.updated_items {
             let Some(status) = result.status else {
                 anyhow::bail!("KiCad returned an update result without item status");
@@ -2428,8 +2444,9 @@ impl KiCadIpcClient {
                     status.code().as_str_name()
                 );
             }
+            returned.push(result.item);
         }
-        Ok(())
+        Ok(returned)
     }
 
     /// Delete items by KIID.

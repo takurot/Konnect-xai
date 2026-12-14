@@ -186,6 +186,7 @@ pub fn tools() -> Vec<ToolDef> {
             |args, ctx| async move { handle_force_directed(args, ctx).await }
         )
         .with_board_access(crate::tools::BoardAccess::ApplyModeDependent),
+        super::footprint_fields::tool(),
     ]
 }
 

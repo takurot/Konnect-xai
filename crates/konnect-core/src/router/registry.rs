@@ -94,9 +94,9 @@ pub static ALL_TOOLSETS: &[ToolsetMeta] = &[
     },
     ToolsetMeta {
         name: "placement",
-        description: "Placement quality and automation: score with named deductions, plan decoupling rows and BGA fanouts, first placement, force-directed refinement",
+        description: "Placement quality and automation: score with named deductions, plan decoupling rows and BGA fanouts, first placement, force-directed refinement; move, rotate, resize or hide a placed footprint's Reference/Value text",
         category: "pcb",
-        tool_count: 5,
+        tool_count: 6,
     },
     ToolsetMeta {
         name: "pcb_export",

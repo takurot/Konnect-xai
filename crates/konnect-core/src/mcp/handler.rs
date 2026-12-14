@@ -1146,6 +1146,64 @@ mod required_argument_dispatch_tests {
         assert_eq!(std::fs::read_to_string(&board).unwrap(), source);
         assert!(lock.exists());
     }
+
+    const FIELD_BOARD: &str =
+        include_str!("../../tests/fixtures/footprint_fields_kicad10_0_8.kicad_pcb");
+
+    async fn edit_reference_of_r5(
+        handler: &McpHandler,
+        board: &std::path::Path,
+    ) -> (CallToolResult, CallStatus, Option<String>) {
+        handler
+            .dispatch_tool(
+                "edit_footprint_fields",
+                &json!({
+                    "board": board.display().to_string(),
+                    "edits": [{ "reference": "R5", "field": "Reference", "dx": 1 }]
+                }),
+            )
+            .await
+    }
+
+    #[tokio::test]
+    async fn a_footprint_field_edit_without_kicad_rewrites_the_saved_board() {
+        let handler = handler().await;
+        let directory = tempfile::tempdir().unwrap();
+        let board = directory.path().join("fields.kicad_pcb");
+        std::fs::write(&board, FIELD_BOARD).unwrap();
+
+        let (result, status, kind) = edit_reference_of_r5(&handler, &board).await;
+
+        assert!(!result.is_error, "{:?}", result.content);
+        assert_eq!(status, CallStatus::Ok);
+        assert_eq!(kind, None);
+        let text = match result.content.first() {
+            Some(ToolContent::Text { text }) => text,
+            other => panic!("expected text, got {other:?}"),
+        };
+        let body: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(body["source"], "file");
+        assert_eq!(body["changed"], 1);
+        assert_ne!(std::fs::read_to_string(&board).unwrap(), FIELD_BOARD);
+    }
+
+    #[tokio::test]
+    async fn a_footprint_field_edit_beside_a_kicad_lock_is_an_unsafe_file_fallback() {
+        let handler = handler().await;
+        let directory = tempfile::tempdir().unwrap();
+        let board = directory.path().join("fields.kicad_pcb");
+        let lock = directory.path().join("~fields.kicad_pcb.lck");
+        std::fs::write(&board, FIELD_BOARD).unwrap();
+        std::fs::write(&lock, "lock ownership cannot be inferred").unwrap();
+
+        let (result, status, kind) = edit_reference_of_r5(&handler, &board).await;
+
+        assert!(result.is_error);
+        assert_eq!(status, CallStatus::Error);
+        assert_eq!(kind.as_deref(), Some("unsafe_file_fallback"));
+        assert_eq!(std::fs::read_to_string(&board).unwrap(), FIELD_BOARD);
+        assert!(lock.exists());
+    }
 }
 
 #[cfg(test)]

@@ -15,6 +15,7 @@ pub mod design_review;
 pub(crate) mod drc;
 mod edge_cuts_outline;
 pub mod editor_navigation;
+mod footprint_fields;
 mod footprint_graphics;
 mod footprint_metadata;
 mod footprint_models;

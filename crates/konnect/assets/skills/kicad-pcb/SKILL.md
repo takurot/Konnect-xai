@@ -233,7 +233,8 @@ an unproved outline is not completion evidence.
 - Use mm coordinates (KiCAD default for PCB)
 - Standard grid: 0.5mm for placement, 0.25mm for fine adjustment
 - Check component courtyard overlaps after placement
-- Reference designator text: F.SilkS layer, 1mm height default
+- Reference designator text: F.SilkS layer, 1mm height default; move or resize
+  it afterwards with `edit_footprint_fields`
 
 ---
 
@@ -433,6 +434,35 @@ Common DRC errors and fixes:
 - **Track too close to edge**: move inward from board outline
 - **Courtyard overlap**: increase spacing between components
 - **Zone fill error**: run `refill_zones`
+- **Silkscreen (`silk_overlap`, `silk_over_copper`, `silk_edge_clearance`)**:
+  move the Reference/Value text, not the footprint. `move_component` would
+  drag the part off its routed pads.
+
+### Clearing silkscreen warnings
+
+1. `run_drc` and collect the silk violations; each names the reference.
+2. `get_component_pads` for the parts involved, to see where copper is.
+3. `edit_footprint_fields` with one batch of edits: `dx`/`dy` (or absolute
+   `x`/`y`) away from pads, a new `rotation`, or `visible: false` for text
+   that cannot fit. Prefer moving: shrink text only while it stays at or above
+   the board's minimum text height and thickness, otherwise DRC trades each
+   silk warning for a text-height warning. Run it with `dry_run: true`
+   first. The whole batch is one KiCad undo step.
+4. `save_project`, then `run_drc` again: the silk count must drop, no new
+   text-size warnings may appear, and `unconnected_items` must stay 0.
+
+`edit_footprint_fields` edits `Reference`, `Value`, `Datasheet`,
+`Description` or a user field by its exact name (e.g. `MPN`; live this needs
+KiCad 10.0.8+). With the board open in KiCad it works live. When KiCad does
+not hold the board and no editor lock is present, it rewrites the saved file
+instead (`source: "file"`, no KiCad undo; open the board afterwards to check).
+A lock file or a board seen live earlier in the session is refused as
+`unsafe_file_fallback`: open the board in KiCad and retry. It refuses, without
+changing anything, locked footprints, a `layer` from the other side, a field
+the footprint lacks or carries twice, and, live, footprints with a component
+class or units block (KiCad's API would delete those when writing the
+footprint back). Footprint-owned user texts such as a second `REF**` are not
+fields and cannot be edited with it.
 
 ### Read `owner` before deciding on a board-edge violation
 
