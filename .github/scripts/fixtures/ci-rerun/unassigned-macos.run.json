@@ -1,0 +1,27 @@
+{
+  "id": 49303614681,
+  "run_attempt": 1,
+  "status": "completed",
+  "conclusion": "failure",
+  "event": "pull_request",
+  "path": ".github/workflows/ci.yml",
+  "head_sha": "74723cd15c984c28e11c4e90eb8b504e3d189821",
+  "head_branch": "fix/issue-231-field-case-collision",
+  "pull_requests": [
+    {
+      "number": 239,
+      "head": {
+        "sha": "74723cd15c984c28e11c4e90eb8b504e3d189821"
+      }
+    }
+  ],
+  "repository": {
+    "full_name": "takurot/Konnect-xai"
+  },
+  "head_repository": {
+    "full_name": "takurot/Konnect-xai",
+    "owner": {
+      "login": "takurot"
+    }
+  }
+}

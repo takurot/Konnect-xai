@@ -256,6 +256,59 @@ In the PR description, list every command run and explicitly name checks skipped
 because they require KiCad, another operating system, credentials, or release
 infrastructure.
 
+### Automatic rerun of jobs that never got a runner
+
+Hosted macOS jobs sometimes sit unassigned and are cancelled after about 15
+minutes with no steps (#283). The run then ends as `failure` and blocks the
+required checks. [`ci-rerun.yml`](../.github/workflows/ci-rerun.yml) runs after
+each `CI` run and reruns only the failed jobs when all of these hold:
+
+- The run is a `pull_request` or `push` run of `ci.yml` that concluded `failure`
+  on attempt 1 or 2, so a run gets at most two automatic reruns.
+- Every job that did not pass either never started (`cancelled`, no steps,
+  `runner_id` 0, empty `runner_name`) or is the `Clippy` aggregate, and at least
+  one job never started. A job that ran steps and failed blocks the rerun.
+- The run's commit is still the head: the open PR's head for a same-repository
+  PR, the single open PR matching the fork's owner and branch for a fork PR, or
+  `main` for a push. If this cannot be determined, nothing is rerun.
+- Just before the rerun, the run is still completed on the same attempt and the
+  head check still passes.
+
+The decision lives in
+[`ci-rerun-decision.js`](../.github/scripts/ci-rerun-decision.js), a pure module
+covered by `node --test` in the `npm launcher` job with fixtures minimized from
+the recorded incidents. The job starts only for a manual dispatch or a `CI` run
+that concluded `failure`. Every evaluation writes the run, attempt, target jobs,
+decision, and result to the job summary. When an API call fails partway, the
+summary still records what was known and the error message. A rerun refused
+because the run is already running is logged and the job succeeds. Other API
+errors fail the job.
+
+`workflow_run` only fires for the workflow file on the default branch, so a PR
+cannot exercise it live. Check a change after merge with a dry run, which
+reports without rerunning:
+
+```sh
+gh workflow run ci-rerun.yml --repo takurot/Konnect-xai -f run_id=49303614681 -f run_attempt=1
+```
+
+When `run_attempt` names an older attempt, the recheck reports that the attempt
+changed. That is expected. The Target jobs row shows the classification. The
+Decision row also depends on the head check, the PR still being open at the
+run's commit or `main` still pointing at it, so an old run whose PR has moved on
+or closed reports a skip there.
+
+Limits:
+
+- A rerun joins the same CI concurrency group. A push that lands between the
+  recheck and the rerun request can be cancelled by the rerun. The recheck
+  narrows that window but cannot close it.
+- A manual cancel that still ends the run as `failure` is rerun like an
+  unassigned job. The two-rerun cap bounds the effect.
+- A rerun of a fork PR may wait for maintainer approval (`action_required`).
+  The workflow records the request and does not treat it as a failure. This
+  path is unverified.
+
 ## Documentation
 
 For a public behavior change, inspect README, `DEV.md`, `tool-directory.md`,

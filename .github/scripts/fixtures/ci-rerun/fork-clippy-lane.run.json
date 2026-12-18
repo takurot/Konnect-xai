@@ -1,0 +1,20 @@
+{
+  "id": 49116990504,
+  "run_attempt": 5,
+  "status": "completed",
+  "conclusion": "failure",
+  "event": "pull_request",
+  "path": ".github/workflows/ci.yml",
+  "head_sha": "8ad9efd451b9b5aa9cf37db7306a04be881f7848",
+  "head_branch": "fork-branch",
+  "pull_requests": [],
+  "repository": {
+    "full_name": "takurot/Konnect-xai"
+  },
+  "head_repository": {
+    "full_name": "fork-owner/Konnect-xai",
+    "owner": {
+      "login": "fork-owner"
+    }
+  }
+}

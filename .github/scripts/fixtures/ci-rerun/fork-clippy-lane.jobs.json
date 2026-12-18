@@ -1,0 +1,165 @@
+[
+  {
+    "name": "Workspace Clippy (macos-latest)",
+    "status": "completed",
+    "conclusion": "cancelled",
+    "steps": [],
+    "runner_id": 0,
+    "runner_name": ""
+  },
+  {
+    "name": "npm launcher (ubuntu-latest)",
+    "status": "completed",
+    "conclusion": "success",
+    "steps": [],
+    "runner_id": 1000055468,
+    "runner_name": "GitHub Actions 1000055468"
+  },
+  {
+    "name": "Workspace Clippy (ubuntu-latest)",
+    "status": "completed",
+    "conclusion": "success",
+    "steps": [],
+    "runner_id": 1000055466,
+    "runner_name": "GitHub Actions 1000055466"
+  },
+  {
+    "name": "Check & Test (ubuntu-latest)",
+    "status": "completed",
+    "conclusion": "success",
+    "steps": [],
+    "runner_id": 1000055471,
+    "runner_name": "GitHub Actions 1000055471"
+  },
+  {
+    "name": "Schematic viewer",
+    "status": "completed",
+    "conclusion": "success",
+    "steps": [],
+    "runner_id": 1000055461,
+    "runner_name": "GitHub Actions 1000055461"
+  },
+  {
+    "name": "npm launcher (macos-latest)",
+    "status": "completed",
+    "conclusion": "success",
+    "steps": [],
+    "runner_id": 1000055475,
+    "runner_name": "GitHub Actions 1000055475"
+  },
+  {
+    "name": "Dependency advisories",
+    "status": "completed",
+    "conclusion": "success",
+    "steps": [],
+    "runner_id": 1000055463,
+    "runner_name": "GitHub Actions 1000055463"
+  },
+  {
+    "name": "Dependency bans and sources",
+    "status": "completed",
+    "conclusion": "success",
+    "steps": [],
+    "runner_id": 1000055469,
+    "runner_name": "GitHub Actions 1000055469"
+  },
+  {
+    "name": "Check & Test (windows-latest)",
+    "status": "completed",
+    "conclusion": "success",
+    "steps": [],
+    "runner_id": 1000055462,
+    "runner_name": "GitHub Actions 1000055462"
+  },
+  {
+    "name": "PCM packaging validation",
+    "status": "completed",
+    "conclusion": "success",
+    "steps": [],
+    "runner_id": 1000055465,
+    "runner_name": "GitHub Actions 1000055465"
+  },
+  {
+    "name": "Workspace Clippy (windows-latest)",
+    "status": "completed",
+    "conclusion": "success",
+    "steps": [],
+    "runner_id": 1000055477,
+    "runner_name": "GitHub Actions 1000055477"
+  },
+  {
+    "name": "Format",
+    "status": "completed",
+    "conclusion": "success",
+    "steps": [],
+    "runner_id": 1000055470,
+    "runner_name": "GitHub Actions 1000055470"
+  },
+  {
+    "name": "Nix flake",
+    "status": "completed",
+    "conclusion": "success",
+    "steps": [],
+    "runner_id": 1000055467,
+    "runner_name": "GitHub Actions 1000055467"
+  },
+  {
+    "name": "Check & Test (ubuntu-24.04-arm)",
+    "status": "completed",
+    "conclusion": "success",
+    "steps": [],
+    "runner_id": 1000055476,
+    "runner_name": "GitHub Actions 1000055476"
+  },
+  {
+    "name": "Plugin (Python)",
+    "status": "completed",
+    "conclusion": "success",
+    "steps": [],
+    "runner_id": 1000055472,
+    "runner_name": "GitHub Actions 1000055472"
+  },
+  {
+    "name": "Check & Test (macos-latest)",
+    "status": "completed",
+    "conclusion": "success",
+    "steps": [],
+    "runner_id": 1000055473,
+    "runner_name": "GitHub Actions 1000055473"
+  },
+  {
+    "name": "Dependency licenses",
+    "status": "completed",
+    "conclusion": "success",
+    "steps": [],
+    "runner_id": 1000055464,
+    "runner_name": "GitHub Actions 1000055464"
+  },
+  {
+    "name": "Clippy",
+    "status": "completed",
+    "conclusion": "failure",
+    "steps": [
+      {
+        "number": 1,
+        "name": "Set up job",
+        "status": "completed",
+        "conclusion": "success"
+      },
+      {
+        "number": 2,
+        "name": "Require every Clippy lane",
+        "status": "completed",
+        "conclusion": "failure"
+      },
+      {
+        "number": 3,
+        "name": "Complete job",
+        "status": "completed",
+        "conclusion": "success"
+      }
+    ],
+    "runner_id": 1000055659,
+    "runner_name": "GitHub Actions 1000055659"
+  }
+]
