@@ -74,6 +74,12 @@ noted.
   so the sentence appears once. Run the audit as a closed-board sweep (the
   `verify` skill, as in the issue's original E2E). Every tool that answers
   with the unreachable-KiCad error on a closed board must carry `LiveOnly`.
+  Before coding, list the tools the sweep actually finds (candidates are the
+  tools that go through the `ipc!` macro and those that print "KiCAD must be
+  running", for example `pcb_routing.rs:39-44` and `:1204`), and put the list
+  in the PR. Check whether the `LiveOnly` entry built directly in
+  `manifest.rs:128` goes through `to_mcp_description`. If it does not, the
+  registry test would not cover it, so cover it explicitly.
   The installer hook (`crates/konnect/src/install.rs:151`) already selects
   tools by `board_access`, so a newly marked tool also receives the live-only
   hook. That is intended, and the PR must state it.
@@ -116,12 +122,32 @@ noted.
   The `text` key adds the following:
   - Validation: `pcb_saved_reads::validate_value` (`pcb_saved_reads.rs:237`),
     which refuses control characters.
-  - Reference uniqueness: a `text` on `Reference` is refused as
-    `reference_conflict` when another top-level footprint on the board
-    already holds that reference, or when two entries in the batch set the
-    same reference. This rule comes from the `konnect-kicad-semantics`
-    skill. The check is board-wide, because the board is the only document
-    written.
+  - Reference uniqueness: this check does not exist in the footprint field
+    tools yet, so it is new code. A `text` on `Reference` is refused as
+    `reference_conflict` when the final board would hold the same reference
+    on two top-level footprints. Evaluate the batch as a whole against the
+    final state, not entry by entry:
+    - setting a footprint's Reference to its own current value is a no-op,
+      not a conflict;
+    - an A to B swap inside one batch is allowed, because the final state is
+      unique;
+    - two entries that end on the same reference are refused;
+    - comparison is exact and case-sensitive, as KiCad does it;
+    - footprints from child sheets count, because the board is flat.
+
+    This rule comes from the `konnect-kicad-semantics` skill. The check is
+    board-wide, because the board is the only document written.
+    `place_component` takes `reference` freely today. Giving it the same
+    check is out of scope and is noted in the PR.
+  - Wiring: the `text` key goes into `CHANGE_KEYS` and the input schema
+    (`footprint_fields.rs:68-126`, `additionalProperties: false`), the field
+    key list, and the tool description. The "no change" and "nothing to do"
+    checks assume geometry keys, so a `text`-only edit and a `text` plus
+    geometry edit each need a test.
+  - Outcome rules: a live readback that differs from the requested text (for
+    example KiCad normalizing it) is `ipc_outcome_unknown`, not success.
+    `dry_run` returns the revision the file path would check, as the
+    existing keys do. The acceptance list states both.
   - A warning in every response that changes Reference or Value. The edit is
     board-only, and Update PCB from Schematic restores the schematic's text.
     For Reference, KiCad matches footprints by `path`, so the schematic
@@ -172,21 +198,38 @@ noted.
   `sheetname`, `sheetfile`), copying other schematic fields, and checking
   that the schematic's `Footprint` matches the placed one. A mismatch only
   adds a warning.
-- **Design.** Resolve the Value through the same path as
-  `update_pcb_from_schematic`, so that placing a part and later syncing it
-  agree. That path is a `kicad-cli sch export netlist` run, parsed by
-  `linked_netlist_components` (`tools/pcb_sync.rs:1276`) into
-  `DesignComponent { reference, value, .. }` (`:170`). The netlist is KiCad's
-  own resolution of hierarchical instances, which the semantics skill
-  requires. `place_component` already loads the KiCad config
-  (`.with_kicad_config()`). Do the lookup before `from_library`
-  (`pcb_components.rs:2382`) and pass the result as `value`. That reuses the
-  existing explicit-value plumbing on both paths (`:994-1003`).
-  - No root schematic, no component with that reference: fall back per Q3.
-  - More than one component with that reference: no schematic value,
-    `value_source: "library"`, and a warning that names the duplicates.
-  - The netlist export fails: no schematic value, `value_source:
-    "library"`, and a warning that carries the export error.
+- **Design.** Resolve the Value from the same netlist parser that
+  `update_pcb_from_schematic` uses (`parse_exported_netlist`,
+  `tools/pcb_sync.rs:1311`), so that placing a part and later syncing it
+  agree. The netlist is KiCad's own resolution of hierarchical instances,
+  which the semantics skill requires. The function is not shared as is,
+  and two facts from the spec review shape the design:
+  - `linked_netlist_components` (`pcb_sync.rs:1276`) returns only
+    `design.components`, and `parse_exported_netlist` moves every symbol with
+    an empty Footprint into a separate `unassigned` list (`:1329-1349`). The
+    caller of `place_component` most likely holds a symbol with no Footprint
+    yet, which is the issue's main case. Add a small lookup in `pcb_sync.rs`
+    that reads both lists and returns a reference-to-value map. Do not reuse
+    `linked_netlist_components` for this, and do not load
+    `SchematicIdentity`, which this lookup does not need.
+  - The only existing callers of `linked_netlist_components` are in
+    `manufacturing.rs` (`:537`, `:1406`). Take the export step from there
+    (`cli::export_netlist` into a tempdir, `manufacturing.rs:530-537`, same
+    netlist format) and derive the schematic from the board with
+    `with_extension("kicad_sch")` (`:538-540`).
+
+  `place_component` already loads the KiCad config (`.with_kicad_config()`).
+  Do the lookup before `from_library` (`pcb_components.rs:2382`) and pass the
+  result as `value`. That reuses the existing explicit-value plumbing on both
+  paths (`:994-1003`). Run the export with a timeout. A timeout counts as an
+  export failure.
+  - No schematic file, no component with that reference: fall back per Q3.
+  - A duplicate reference makes the parse fail with `bail!` (`:1302-1304`),
+    so it is the same case as an export failure. There is no list with two
+    entries to name.
+  - The export or the parse fails, including a duplicate reference or a
+    timeout: no schematic value, `value_source: "library"` (per Q3), and a
+    warning that carries the error text.
 - **Acceptance.** In a project whose schematic has `R1` with Value `10k`,
   `place_component` with reference `R1` and no `value` places a footprint
   whose Value is `10k` (`kicad-cli pcb export pos` confirms it), with
@@ -197,8 +240,12 @@ noted.
     where the reference exists only in the child sheet instance.
   - Explicit `value` overrides the schematic.
   - Reference absent from the schematic gives the fallback.
-  - A duplicate reference in the schematic gives the fallback with a warning.
-  - Missing `kicad-cli` (fake runner) gives the fallback with a warning.
+  - A symbol with no Footprint assigned still supplies its Value (the
+    `unassigned` list).
+  - A duplicate reference in the schematic gives the fallback with the parse
+    error as a warning.
+  - Missing `kicad-cli` (fake runner) and a timeout give the fallback with a
+    warning.
   - The live path against the IPC double receives the schematic Value.
 - **Compatibility.** The default Value changes for schematic-backed
   references when `value` is omitted. That fixes the issue's complaint, but
