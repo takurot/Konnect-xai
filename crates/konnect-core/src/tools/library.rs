@@ -372,7 +372,7 @@ pub fn tools() -> Vec<ToolDef> {
             json!({
                 "type": "object",
                 "properties": {
-                    "query": { "type": "string", "description": "Search string (partial name or keyword match)" },
+                    "query": { "type": "string", "description": "Case-insensitive substring of a symbol name or its ki_keywords" },
                     "limit": { "type": "integer", "description": "Maximum number of results to return", "default": 50 },
                     "project_dir": { "type": "string", "description": "Project directory, or its .kicad_pro file, whose sym-lib-table is also searched. Defaults to the configured project_dir." }
                 },
@@ -417,7 +417,7 @@ pub fn tools() -> Vec<ToolDef> {
             json!({
                 "type": "object",
                 "properties": {
-                    "query": { "type": "string", "description": "Search string (partial name or keyword)" },
+                    "query": { "type": "string", "description": "Case-insensitive substring of a footprint name or its tags" },
                     "limit": { "type": "integer", "description": "Maximum number of results to return", "default": 50 },
                     "project": { "type": "string", "description": "Path to a .kicad_pro file or project directory. Defaults to the configured project_dir." }
                 },
@@ -5066,14 +5066,30 @@ async fn handle_delete_symbol(
 fn top_level_symbol_names(content: &str) -> anyhow::Result<Vec<String>> {
     let root = parse_sexp(content)
         .map_err(|e| anyhow::anyhow!("failed to parse .kicad_sym library: {e}"))?;
+    Ok(matching_symbol_names(&root, ""))
+}
+
+fn matching_symbol_names(root: &SexpNode, query: &str) -> Vec<String> {
     let mut names: Vec<String> = root
         .find_all("symbol")
         .into_iter()
-        .filter_map(|sym| sym.get(1).and_then(|n| n.as_str()).map(str::to_owned))
+        .filter_map(|sym| {
+            let name = sym.get(1)?.as_str()?;
+            let matches = query.is_empty()
+                || name.to_lowercase().contains(query)
+                || sym.find_all("property").iter().any(|prop| {
+                    prop.get(1).and_then(SexpNode::as_str) == Some("ki_keywords")
+                        && prop
+                            .get(2)
+                            .and_then(SexpNode::as_str)
+                            .is_some_and(|keywords| keywords.to_lowercase().contains(query))
+                });
+            matches.then(|| name.to_owned())
+        })
         .collect();
     names.sort();
     names.dedup();
-    Ok(names)
+    names
 }
 
 /// The `.kicad_sym` file defining `nick:sym_name`, found exactly the way symbol
@@ -5155,23 +5171,54 @@ fn resolve_symbol_pins<'a>(root: &'a SexpNode, sym_node: &'a SexpNode) -> Vec<&'
     pins
 }
 
-/// Search one library body for top-level symbols whose name contains `query`
-/// (case-insensitive), returning result objects shaped like `search_symbols`.
-fn search_lib_symbols(nickname: &str, content: &str, query: &str) -> Vec<serde_json::Value> {
-    let Ok(names) = top_level_symbol_names(content) else {
+fn library_hit(nickname: &str, name: &str) -> serde_json::Value {
+    json!({ "library": nickname, "name": name, "id": format!("{nickname}:{name}") })
+}
+
+fn library_files(dir: &Path, extension: &'static str) -> impl Iterator<Item = PathBuf> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(move |path| path.extension().is_some_and(|ext| ext == extension) && path.is_file())
+}
+
+/// Avoid building an entire symbol or footprint tree for an absent term.
+/// An escape can hide a match in the raw text, so let the parser decode it.
+fn may_match(content: &str, query: &str) -> bool {
+    content.contains('\\') || content.to_lowercase().contains(query)
+}
+
+fn search_lib_symbols(
+    nickname: &str,
+    content: &str,
+    query: &str,
+    stem: Option<&str>,
+) -> Vec<serde_json::Value> {
+    if !may_match(content, query) {
+        return Vec::new();
+    }
+    let Ok((root, _)) = parse_library_document(content, "kicad_symbol_lib", "library_path") else {
         return Vec::new();
     };
-    names
+    matching_symbol_names(&root, query)
         .into_iter()
-        .filter(|n| n.to_lowercase().contains(query))
-        .map(|sym_name| {
-            json!({
-                "library": nickname,
-                "name": sym_name,
-                "id": format!("{}:{}", nickname, sym_name)
-            })
-        })
+        // get_symbol_info resolves a split symbol by its exact filename.
+        .filter(|name| stem.is_none_or(|stem| name == stem))
+        .map(|name| library_hit(nickname, &name))
         .collect()
+}
+
+fn footprint_tags_match(path: &Path, query: &str) -> bool {
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    may_match(&content, query)
+        && parse_library_document(&content, "footprint", "footprint_path").is_ok_and(|(root, _)| {
+            root.find_str("tags")
+                .is_some_and(|tags| tags.to_lowercase().contains(query))
+        })
 }
 
 async fn handle_list_symbols_in_library(
@@ -5224,32 +5271,39 @@ async fn handle_search_symbols(
         Ok(catalogue) => catalogue,
         Err(error) => return Ok(error),
     };
-    let mut results = Vec::new();
-    'outer: for entry in catalogue.global_search_entries().chain(&catalogue.project) {
-        let (Some(nickname), Some(path)) = (entry["nickname"].as_str(), entry["path"].as_str())
-        else {
-            continue;
-        };
-        let lib_path = PathBuf::from(path);
-        if !lib_path.exists() {
-            continue;
-        }
-        let Ok(lib_content) = tokio::fs::read_to_string(&lib_path).await else {
-            continue;
-        };
-        for hit in search_lib_symbols(nickname, &lib_content, &query) {
-            results.push(hit);
-            if results.len() >= limit {
-                break 'outer;
+    // Resolve request-local tables above, then scan the library files in one blocking task.
+    Ok(super::blocking_work::spawn_read_only_blocking(move || {
+        let mut results = Vec::new();
+        for entry in catalogue.global_search_entries().chain(&catalogue.project) {
+            if results.len() == limit {
+                break;
             }
+            let (Some(nickname), Some(path)) = (entry["nickname"].as_str(), entry["path"].as_str())
+            else {
+                continue;
+            };
+            let path = Path::new(path);
+            if path.is_file() {
+                if let Ok(content) = std::fs::read_to_string(path) {
+                    let hits = search_lib_symbols(nickname, &content, &query, None);
+                    results.extend(hits.into_iter().take(limit - results.len()));
+                }
+                continue;
+            }
+            let hits = library_files(path, "kicad_sym").filter_map(|file| {
+                let stem = file.file_stem()?.to_str()?;
+                let content = std::fs::read_to_string(&file).ok()?;
+                search_lib_symbols(nickname, &content, &query, Some(stem)).pop()
+            });
+            results.extend(hits.take(limit - results.len()));
         }
-    }
-
-    Ok(catalogue.response(json!({
-        "query": query,
-        "count": results.len(),
-        "results": results
-    })))
+        catalogue.response(json!({
+            "query": query,
+            "count": results.len(),
+            "results": results
+        }))
+    })
+    .await?)
 }
 
 async fn handle_list_library_footprints(
@@ -5446,43 +5500,30 @@ async fn handle_search_footprints(
         Ok(catalogue) => catalogue,
         Err(error) => return Ok(error),
     };
-    let mut results = Vec::new();
-    'outer: for lib in catalogue
-        .project
-        .iter()
-        .chain(catalogue.global_search_entries())
-    {
-        let nickname = lib["nickname"].as_str().unwrap_or("").to_string();
-        let Some(dir) = lib["path"].as_str().map(PathBuf::from) else {
-            continue;
-        };
-        let Ok(mut rd) = tokio::fs::read_dir(&dir).await else {
-            continue;
-        };
-        while let Ok(Some(entry)) = rd.next_entry().await {
-            let fname = entry.file_name();
-            let fname_str = fname.to_string_lossy();
-            let Some(fp_name) = fname_str.strip_suffix(".kicad_mod") else {
-                continue;
-            };
-            if fp_name.to_lowercase().contains(&query) {
-                results.push(json!({
-                    "library": nickname,
-                    "name": fp_name,
-                    "id": format!("{}:{}", nickname, fp_name)
-                }));
-                if results.len() >= limit {
-                    break 'outer;
-                }
-            }
-        }
-    }
-
-    Ok(catalogue.response(json!({
-        "query": args["query"].as_str().unwrap_or(""),
-        "count": results.len(),
-        "results": results
-    })))
+    let original_query = args["query"].clone();
+    Ok(super::blocking_work::spawn_read_only_blocking(move || {
+        let results: Vec<_> = catalogue
+            .project
+            .iter()
+            .chain(catalogue.global_search_entries())
+            .filter_map(|lib| Some((lib["nickname"].as_str()?, lib["path"].as_str()?)))
+            .flat_map(|(nickname, dir)| {
+                library_files(Path::new(dir), "kicad_mod").map(move |path| (nickname, path))
+            })
+            .filter_map(|(nickname, path)| {
+                let name = path.file_stem()?.to_str()?;
+                (name.to_lowercase().contains(&query) || footprint_tags_match(&path, &query))
+                    .then(|| library_hit(nickname, name))
+            })
+            .take(limit)
+            .collect();
+        catalogue.response(json!({
+            "query": original_query,
+            "count": results.len(),
+            "results": results
+        }))
+    })
+    .await?)
 }
 
 // ─── get_symbol_info (moved from verification toolset) ───────────────────────
@@ -9299,7 +9340,7 @@ mod tests {
             "\t(symbol \"LED\"\r\n\t\t(symbol \"LED_0_1\")\r\n\t)\r\n",
             ")\r\n",
         );
-        let results = search_lib_symbols("projlib", body, "foo");
+        let results = search_lib_symbols("projlib", body, "foo", None);
         let names: Vec<&str> = results
             .iter()
             .map(|r| r["name"].as_str().unwrap_or(""))
@@ -11803,6 +11844,10 @@ mod project_catalog_contract_tests {
                     "Selected:KonnectCatalogueFixture"
                 );
                 assert_eq!(fallback["table_source"], "template");
+                let zero = json!({"query":"KonnectCatalogueFixture", "limit":0});
+                let limited = body(handle_search_symbols(&zero, &ctx).await.unwrap());
+                assert_eq!(limited["count"], 0);
+                assert_eq!(limited["table_source"], "template");
                 assert!(!global.exists(), "a search must never create a user table");
                 ctx.config.kicad_cli = other_cli.to_string_lossy().into_owned();
                 let other = body(handle_search_symbols(&args, &ctx).await.unwrap());
@@ -11821,6 +11866,7 @@ mod project_catalog_contract_tests {
                 std::fs::write(&global, "(fp_lib_table)").unwrap();
                 let malformed = handle_search_symbols(&args, &ctx).await.unwrap();
                 assert!(malformed.is_error);
+                assert!(handle_search_symbols(&zero, &ctx).await.unwrap().is_error);
                 assert_eq!(body(malformed)["error"]["kind"], "handler_error");
                 assert_eq!(std::fs::read_to_string(&global).unwrap(), "(fp_lib_table)");
             })
@@ -11874,6 +11920,138 @@ mod project_catalog_contract_tests {
                 .await
                 .unwrap();
                 assert!(invalid.is_error);
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn symbol_search_finds_the_same_part_by_name_and_keyword_in_both_layouts() {
+        let dir = tempfile::tempdir().unwrap();
+        // A missing user table would pull in the host's KiCad templates.
+        std::fs::write(
+            dir.path().join("sym-lib-table"),
+            "(sym_lib_table (version 7))",
+        )
+        .unwrap();
+        let project = dir.path().join("project");
+        let split = project.join("Split.kicad_symdir");
+        std::fs::create_dir_all(&split).unwrap();
+        let part = r#"(kicad_symbol_lib
+            (symbol "KonnectPart_A" (property "ki_keywords" "KonnectPart KonnectKeyword")
+                (property "Description" "KonnectDecoy")
+                (symbol "KonnectPart_A_0_1" (property "ki_keywords" "KonnectDecoy"))))"#;
+        std::fs::write(project.join("Combined.kicad_sym"), part).unwrap();
+        std::fs::write(split.join("KonnectPart_A.kicad_sym"), part).unwrap();
+        std::fs::write(split.join("Broken.kicad_sym"), [0xff]).unwrap();
+        std::fs::write(
+            split.join("Other.kicad_sym"),
+            part.replace("KonnectPart_A", "WrongPart"),
+        )
+        .unwrap();
+        std::fs::write(
+            project.join("sym-lib-table"),
+            r#"(sym_lib_table
+            (lib (name "Combined") (type "KiCad") (uri "${KIPRJMOD}/Combined.kicad_sym"))
+            (lib (name "Split") (type "KiCad") (uri "${KIPRJMOD}/Split.kicad_symdir")))"#,
+        )
+        .unwrap();
+
+        let mut ctx = context();
+        ctx.config.project_dir = Some(project.clone());
+        crate::kicad_install::REQUEST_CONFIG_DIR
+            .scope(dir.path().to_owned(), async {
+                for query in ["konnectpart_", "KonnectPart", "konnectKey"] {
+                    let found = body(
+                        handle_search_symbols(&json!({"query":query}), &ctx)
+                            .await
+                            .unwrap(),
+                    );
+                    assert!(found.get("table_source").is_none(), "{found}");
+                    let ids: Vec<_> = found["results"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|r| &r["id"])
+                        .collect();
+                    assert_eq!(
+                        ids,
+                        ["Combined:KonnectPart_A", "Split:KonnectPart_A"],
+                        "{query}"
+                    );
+                }
+                let info = body(
+                    handle_get_symbol_info(&json!({"lib_id":"Split:KonnectPart_A"}), &ctx)
+                        .await
+                        .unwrap(),
+                );
+                assert_eq!(
+                    info["properties"]["ki_keywords"],
+                    "KonnectPart KonnectKeyword"
+                );
+                for (query, limit, count) in [
+                    ("KonnectDecoy", 5, 0),
+                    ("KonnectPart", 0, 0),
+                    ("KonnectKeyword", 1, 1),
+                ] {
+                    let args = json!({"query":query, "limit":limit});
+                    assert_eq!(
+                        body(handle_search_symbols(&args, &ctx).await.unwrap())["count"],
+                        count
+                    );
+                }
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn footprint_search_matches_tags_once_in_the_selected_project() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("fp-lib-table"),
+            "(fp_lib_table (version 7))",
+        )
+        .unwrap();
+        let project = dir.path().join("project");
+        let library = project.join("Local.pretty");
+        std::fs::create_dir_all(&library).unwrap();
+        std::fs::write(
+            library.join("KonnectSocket_1.kicad_mod"),
+            r#"(footprint "KonnectSocket_1" (layer "F.Cu")
+                (descr "KonnectDecoy")
+                (tags "KonnectSocket KonnectKeyboard"))"#,
+        )
+        .unwrap();
+        std::fs::write(library.join("Broken.kicad_mod"), [0xff]).unwrap();
+        std::fs::write(
+            project.join("fp-lib-table"),
+            r#"(fp_lib_table
+            (lib (name "Local") (type "KiCad") (uri "${KIPRJMOD}/Local.pretty")))"#,
+        )
+        .unwrap();
+
+        let mut ctx = context();
+        ctx.config.project_dir = Some(dir.path().to_owned());
+        crate::kicad_install::REQUEST_CONFIG_DIR
+            .scope(dir.path().to_owned(), async {
+                for query in ["konnectsocket_", "KonnectSocket", "konnectKey"] {
+                    let args = json!({"query":query, "project":project});
+                    let found = body(handle_search_footprints(&args, &ctx).await.unwrap());
+                    assert!(found.get("table_source").is_none(), "{found}");
+                    assert_eq!(found["count"], 1, "{query}");
+                    assert_eq!(found["results"][0]["id"], "Local:KonnectSocket_1");
+                }
+                let args = json!({"footprint_path":"Local:KonnectSocket_1", "project":project});
+                assert_eq!(
+                    body(handle_get_footprint_info(&args, &ctx).await.unwrap())["name"],
+                    "KonnectSocket_1"
+                );
+                for (query, limit) in [("KonnectDecoy", 5), ("KonnectSocket", 0)] {
+                    let args = json!({"query":query, "project":project, "limit":limit});
+                    assert_eq!(
+                        body(handle_search_footprints(&args, &ctx).await.unwrap())["count"],
+                        0
+                    );
+                }
             })
             .await;
     }
