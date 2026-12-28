@@ -25,7 +25,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use super::sch_hier_labels_args::{Anchor, Item};
-pub(crate) use super::sch_hier_labels_args::{HierLabelRequest, DIRECTIONS, ITEM_KEYS, SHAPES};
+pub(crate) use super::sch_hier_labels_args::{HierLabelRequest, DIRECTIONS, SHAPES};
 
 const OPERATION: &str = "batch_add_hierarchical_labels";
 
@@ -83,11 +83,14 @@ pub(super) fn tool() -> ToolDef {
             },
             "required": ["schematic", "labels"]
         }),
-        |args, ctx| async move { handle(args, ctx).await }
+        |args, ctx| async move { handle_add_hierarchical_labels(args, ctx).await }
     )
 }
 
-async fn handle(args: &Value, _ctx: &ToolContext) -> anyhow::Result<CallToolResult> {
+async fn handle_add_hierarchical_labels(
+    args: &Value,
+    _ctx: &ToolContext,
+) -> anyhow::Result<CallToolResult> {
     let path = get_path(args, "schematic")?;
     if path.extension().and_then(|ext| ext.to_str()) != Some("kicad_sch") {
         return Ok(invalid_arg("schematic", "must be a .kicad_sch file"));
@@ -219,7 +222,7 @@ fn place(items: &[Item], tree: &SexpNode, failures: &mut Failures) -> Vec<Planne
     let mut planned = Vec::new();
     for (index, item) in items.iter().enumerate() {
         let (x, y, rotation, pin) = match &item.anchor {
-            Anchor::Point { x, y, rotation } => (*x, *y, *rotation, None),
+            Anchor::Point { x, y, rotation } => (round6(*x), round6(*y), *rotation, None),
             Anchor::Pin {
                 reference,
                 pin_number,
@@ -495,6 +498,8 @@ fn join_guard(
                 .filter_map(Value::as_str)
                 .map(str::to_owned),
         );
+        // A merge that names no new label still came from this edit, so it
+        // refuses every new label rather than none.
         let involved: Vec<&PlannedLabel> = new
             .iter()
             .filter(|label| merge.added.is_empty() || merge.added.contains(&label.uuid))

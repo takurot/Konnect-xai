@@ -3,9 +3,9 @@
 //! `docs/plans/issue-37-batch-hierarchical-labels.md`.
 
 use super::sch_hier_labels::{
-    add_hierarchical_labels, check_plan, HierLabelRequest, PlannedLabel, DIRECTIONS, ITEM_KEYS,
-    SHAPES,
+    add_hierarchical_labels, check_plan, HierLabelRequest, PlannedLabel, DIRECTIONS, SHAPES,
 };
+use super::sch_hier_labels_args::ITEM_KEYS;
 use super::sch_label_rename_guard::{merges_from_additions, SheetNets};
 use super::*;
 use crate::mcp::protocol::ToolContent;
