@@ -313,6 +313,51 @@ against the demo.
 - Setting `definition.*_field` in addition to the instance field. It was not
   needed.
 
+#### Verification of #290 on a real KiCad 10.0.8
+
+**Setup.** On 2026-12-28, PR #290 head `9f1a6eb7` was checked against KiCad
+10.0.8. Both `kicad-cli version` and the `pcbnew.app` bundle report 10.0.8.
+The `konnect` binary was built from that head with
+`cargo build --locked -p konnect`. A Python driver spoke MCP to it over stdio
+and reused `Server` from `.claude/skills/verify/scripts/drive.py`, so each run
+had its own `HOME`, `KICAD_CONFIG_HOME` and `KONNECT_STATE_DIR`.
+
+The board was `ecc83-pp.kicad_pcb`, copied from the KiCad demos. Before
+opening, R1 in the copy gained a hidden user field `MPN` = `MPN-OLD-1`.
+
+For the live run, one PCB Editor was started with
+`open -n -a "PCB Editor.app" --env KICAD_CONFIG_HOME=<private copy, API server enabled>`
+and the driver got `KICAD_API_SOCKET=ipc:///tmp/kicad/api.sock`. After each
+edit the driver called `save_project` and diffed the save against the one
+before it. The baseline was KiCad's own save, made before the first edit.
+
+The closed run used a second fresh copy after KiCad had quit. There, the
+driver diffed the file itself after each edit.
+
+| Step | Live (`source: ipc`) | Closed (`source: file`) |
+|---|---|---|
+| Reference `R1` → `R1X` | accepted; `board_only_warning` ends "not verified"; save diff is only `(property "Reference" "R1X"` | same; `fallback_reason.kind: transport_unreachable`; file diff is only that token |
+| Value → `2K2` | accepted, warning present; only the Value token changed | same |
+| `MPN` → `MPN-NEW-134` | accepted, no warning; only the `MPN` token changed | same |
+| Datasheet `""` → URL | accepted; only the Datasheet token changed | same |
+| Description `""` → text | accepted; only the Description token changed | same |
+| Swap R2 ↔ R3 in one batch | accepted, warning present; exactly the two Reference tokens changed | same |
+| `kicad-cli pcb export pos` on the last save | `R1X,2K2`, and the R2 and R3 rows swapped positions and values | same |
+| Refuse duplicate `R2`, `""`, `REF**`, `" R1Y "`, `R` U+0001 `X`, Value `V` TAB `X` | each `plan_blocked` (`reference_conflict` or `invalid_value`); `get_component_list` unchanged; the next save is byte-identical | each `plan_blocked`; file bytes unchanged |
+
+Every acceptance line passed, and nothing differed from what the PR claims.
+
+The first live attempt called `save_project` with a `board` argument, which
+the tool does not take. That was a mistake in the driver, not in Konnect.
+Those edits were never saved. They were undone with `edit_footprint_fields`
+itself: one batch of five edits named R1 by its pre-batch Reference `R1X`,
+and a second batch swapped R2 and R3 back. The KiCad save made after that
+held R1's original Reference, Value and `MPN`, and the run above started
+from it.
+
+**Not observed.** GUI undo, how the canvas draws the new text, DRC, and
+Update PCB from Schematic after a rename.
+
 ### Slice 3: `place_component` takes the schematic Value (medium, about 300 to 500 lines)
 
 - **Scope.** When `value` is omitted and the board's project has a root
