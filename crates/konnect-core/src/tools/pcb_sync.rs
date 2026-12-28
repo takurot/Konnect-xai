@@ -1282,6 +1282,19 @@ pub(super) fn linked_netlist_components(
     Ok((identity, design.components))
 }
 
+pub(super) fn netlist_values(netlist: &str) -> Result<HashMap<String, String>> {
+    let design = parse_exported_netlist(netlist)?;
+    let placed = design
+        .components
+        .into_iter()
+        .map(|component| (component.reference, component.value));
+    let unassigned = design
+        .unassigned
+        .into_iter()
+        .map(|component| (component.reference, component.value));
+    Ok(placed.chain(unassigned).collect())
+}
+
 fn parse_exported_netlist(source: &str) -> Result<ExportedDesign> {
     let root = konnect_sexp::parse_sexp(source).context("invalid KiCad netlist S-expression")?;
     let components_node = root

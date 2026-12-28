@@ -38,6 +38,9 @@ pub(crate) mod pcb_sync;
 mod pcb_zone_nets;
 mod placed_footprint_models;
 pub mod placement;
+mod placement_value;
+#[cfg(test)]
+mod placement_value_tests;
 pub mod project;
 #[cfg(test)]
 mod project_file_writer_tests;

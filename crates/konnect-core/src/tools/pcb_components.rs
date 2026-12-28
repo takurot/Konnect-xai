@@ -10,6 +10,7 @@ use crate::tools::board_source::{self, BoardSource};
 use crate::tools::library::{footprint_lib_nickname_for_dir, is_lib_id, resolve_footprint_path};
 use crate::tools::pcb_board::{attempt_ipc_write, BoardWrite};
 use crate::tools::pcb_saved_reads;
+use crate::tools::placement_value;
 use crate::tools::{
     get_path, require_array, require_f64, require_str, require_u64, with_board_ipc_classified,
     ToolContext, ToolDef,
@@ -1989,7 +1990,7 @@ pub fn tools() -> Vec<ToolDef> {
                     "y":          { "type": "number" },
                     "rotation":   { "type": "number", "default": 0 },
                     "layer":      { "type": "string", "default": "F.Cu" },
-                    "value":      { "type": "string", "description": "Value text for the placed footprint, e.g. '10k'. Omitted, the footprint's library name is used; set it here or later with edit_component." }
+                    "value":      { "type": "string", "description": "Value text for the placed footprint, e.g. '10k'. Omitted, the Value of the schematic symbol with this reference in the board's sibling .kicad_sch is used, and the footprint's library name when there is none (value_source and value_warning in the response say which). Set it here or later with edit_component." }
                 },
                 "required": ["board", "footprint", "reference", "x", "y"]
             }),
@@ -2380,11 +2381,19 @@ async fn handle_place_component(
         Ok(source) => source,
         Err(error) => return Ok(CallToolResult::error(error.to_string())),
     };
+    let value = placement_value::resolve(
+        &ctx.config.kicad_cli,
+        &board,
+        &reference,
+        value,
+        placement_value::NETLIST_EXPORT_LIMIT,
+    )
+    .await;
     let prepared = match PreparedFootprintPlacement::from_library(
         &source,
         &footprint,
         &reference,
-        value.as_deref(),
+        value.explicit(),
         x,
         y,
         rotation,
@@ -2422,8 +2431,15 @@ async fn handle_place_component(
     })
     .await?;
 
+    let with_value_source = |mut body: serde_json::Value| {
+        body["value_source"] = json!(value.source());
+        if let Some(warning) = value.warning() {
+            body["value_warning"] = json!(warning);
+        }
+        CallToolResult::json(&body)
+    };
     match attempt {
-        BoardWrite::Ipc(fp) => Ok(CallToolResult::json(&json!({
+        BoardWrite::Ipc(fp) => Ok(with_value_source(json!({
             "placed": fp.reference,
             "footprint": fp.footprint,
             "x": round6(fp.position.x), "y": round6(fp.position.y),
@@ -2446,7 +2462,7 @@ async fn handle_place_component(
                 ));
             }
             prepared.insert_into_board(&board)?;
-            Ok(CallToolResult::json(&json!({
+            Ok(with_value_source(json!({
                 "placed": reference,
                 "footprint": footprint,
                 "x": round6(x), "y": round6(y), "rotation": rotation, "layer": layer,

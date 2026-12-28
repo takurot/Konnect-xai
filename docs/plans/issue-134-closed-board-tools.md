@@ -427,6 +427,48 @@ Update PCB from Schematic after a rename.
   (`pcb_board.rs:2990`) passes `None` and must keep its current behavior.
   Thread the lookup through `handle_place_component` only.
 
+#### Verification of #291 on a real KiCad 10.0.8
+
+**Setup.** On 2026-12-28, PR #291 head `94b56042` was checked against KiCad
+10.0.8. Both `kicad-cli version` and the `pcbnew.app` bundle report 10.0.8.
+The `konnect` binary was built from that head with
+`cargo build --locked -p konnect`. A Python driver spoke MCP to it over stdio
+and reused `Server` from `.claude/skills/verify/scripts/drive.py`.
+
+Each run used a fresh copy of the `ecc83-pp` demo. The copy's schematic
+gained three resistors that the board lacks: `R10` (Value `4K7-VERIFY`,
+Footprint set), `R11` (Value `4K7-NOFP`, Footprint empty, so it lands in the
+netlist's `unassigned` list) and `R12` (Value `SCH-R12`). `R99` exists in
+neither file. Every placement used
+`Resistor_THT:R_Axial_DIN0207_L6.3mm_D2.5mm_P7.62mm_Horizontal`.
+
+For the live run, one PCB Editor was started the same way as for #290. After
+the placements the driver called `get_component_list` and `save_project`, and
+`kicad-cli pcb export pos` read the save. The closed run used a new copy after
+KiCad had quit. Two more closed copies tested export failures: one with
+`kicad_cli` pointing at a missing path, one whose schematic holds `R10` twice.
+
+| Request | Live (`source: ipc`) | Closed (`source: file`) |
+|---|---|---|
+| `R10`, no `value` | `value_source: "schematic"`; live readback, saved file and pos export all `4K7-VERIFY` | same; `fallback_reason.kind: transport_unreachable` |
+| `R11` (no Footprint), no `value` | `value_source: "schematic"`; `4K7-NOFP` in readback, file and pos export | same |
+| `R12`, `value: "22K-ARG"` | `value_source: "argument"`; `22K-ARG`, not the schematic's `SCH-R12` | same |
+| `R99`, no `value` | `value_source: "library"`; `value_warning` says the schematic has no `R99`; Value is the library name | same |
+| `kicad_cli` missing, `R10` | not run | placed; `value_source: "library"`; warning carries `Failed to spawn kicad-cli`; pos export shows the library name |
+| `R10` twice in the schematic, `R11` | not run | placed; `value_source: "library"`; warning carries the parse error `component R10 pad 1 appears in more than one net` |
+
+Every acceptance line passed, and nothing differed from what the PR claims.
+The duplicate reference failed in the netlist parse at the net check before
+the duplicate-reference check. It still took the fallback with the error text.
+
+The first live attempt used the demo's project library
+`Footprints:R_Axial_...`. The live path refused it before writing, because
+that footprint's `Datasheet` property has an `unlocked` clause that Konnect
+does not carry over IPC. That refusal predates #291 and is not part of it.
+
+**Not observed.** GUI undo, how the canvas draws the placed footprints, DRC,
+the export-failure cases on the live path, and the 60-second export timeout.
+
 ## Open questions for the user
 
 - **Q1. Issue lifecycle.** Both acceptance criteria are already met by PR #201.
