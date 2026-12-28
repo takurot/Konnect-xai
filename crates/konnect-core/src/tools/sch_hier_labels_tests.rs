@@ -955,3 +955,8 @@ fn the_additions_only_variant_reports_merges_and_nothing_else() {
     let fewer = SheetNets::of(&sheet(&base[..2])).unwrap();
     assert!(merges_from_additions(&before, &fewer).is_err());
 }
+
+// ─── A11: KiCad's netlister is the oracle ──────────────────────────────────
+
+#[path = "sch_hier_labels_kicad_tests.rs"]
+mod kicad_oracle;
