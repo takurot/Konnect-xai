@@ -196,3 +196,33 @@ fn build_tools_for(name: &str) -> Option<Vec<ToolDef>> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools::{BoardAccess, LIVE_ONLY_PREFIX};
+
+    #[test]
+    fn served_description_leads_with_the_live_only_sentence_exactly_for_live_only_tools() {
+        for toolset in ALL_TOOLSETS {
+            for tool in tools_for(toolset.name).unwrap() {
+                let live_only = tool.board_access == BoardAccess::LiveOnly;
+                let served = tool.to_mcp_description().description;
+                assert_eq!(
+                    served.starts_with(LIVE_ONLY_PREFIX),
+                    live_only,
+                    "{}: {served}",
+                    tool.name
+                );
+                if live_only {
+                    assert!(
+                        !tool.description.to_lowercase().contains("requires kicad"),
+                        "{} repeats the live-only requirement: {}",
+                        tool.name,
+                        tool.description
+                    );
+                }
+            }
+        }
+    }
+}

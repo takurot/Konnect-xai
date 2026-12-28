@@ -1629,14 +1629,14 @@ mod tests {
                 assert_eq!(registered.get(target), Some(&hook.board_access), "{target}");
             }
         }
-        assert!(!HOOK_SKILLS
-            .iter()
-            .any(|hook| hook_matcher(hook).unwrap().contains("refill_zones")));
-        assert_eq!(
-            registered.get("route_trace"),
-            Some(&konnect_core::tools::BoardAccess::LiveOnly)
-        );
-        for tool_name in ["plan_specctra_ses_import", "apply_specctra_ses"] {
+        for tool_name in [
+            "route_trace",
+            "plan_specctra_ses_import",
+            "apply_specctra_ses",
+            "refill_zones",
+            "export_specctra_dsn",
+            "save_project",
+        ] {
             assert_eq!(
                 registered.get(tool_name),
                 Some(&konnect_core::tools::BoardAccess::LiveOnly),

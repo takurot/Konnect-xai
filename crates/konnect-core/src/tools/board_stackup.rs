@@ -48,8 +48,7 @@ pub(crate) fn tool() -> ToolDef {
          thickness and material, dielectric εr and loss tangent, the copper finish, impedance \
          control, edge settings, and the board thickness KiCad computes from the stack. \
          'findings' lists unspecified fabrication values and, given 'expected', every value \
-         that differs from it. Live only, with no file fallback; read-only, so changes are \
-         made in Board Setup.",
+         that differs from it. Read-only; changes are made in Board Setup.",
         json!({
             "type": "object",
             "properties": {

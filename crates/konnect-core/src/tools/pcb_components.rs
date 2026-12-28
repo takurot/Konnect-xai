@@ -2081,7 +2081,7 @@ pub fn tools() -> Vec<ToolDef> {
         .with_board_access(crate::tools::BoardAccess::LivePreferredWithFallback),
         tool!(
             "delete_component",
-            "Remove a footprint from the board via KiCAD IPC.",
+            "Remove a footprint from the board.",
             json!({
                 "type": "object",
                 "properties": {
@@ -2120,7 +2120,7 @@ pub fn tools() -> Vec<ToolDef> {
              footprint from its library, restores its pads and drawing shapes while preserving \
              placement, identity and pad nets, and applies every requested repair in one KiCad \
              undo commit. Defaults to a non-mutating dry run; apply requires the exact returned \
-             plan revision. Requires KiCAD running with the requested board open.",
+             plan revision.",
             json!({
                 "type": "object",
                 "properties": {
@@ -2168,7 +2168,7 @@ pub fn tools() -> Vec<ToolDef> {
         super::pcb_footprint_update::tool(),
         tool!(
             "list_board_footprint_graphics",
-            "List the graphic items inside a footprint placed on the board — silkscreen, fabrication, and courtyard artwork — with the UUID needed to edit one. Points are footprint-local millimetres, as the .kicad_mod shows them. Each item reports 'editable', plus 'outlines' and 'holes' for polygons: 'points' covers the first outline only, so an item with more than one outline or any holes is reported but cannot be edited here. Requires KiCAD running with the board open.",
+            "List the graphic items inside a footprint placed on the board — silkscreen, fabrication, and courtyard artwork — with the UUID needed to edit one. Points are footprint-local millimetres, as the .kicad_mod shows them. Each item reports 'editable', plus 'outlines' and 'holes' for polygons: 'points' covers the first outline only, so an item with more than one outline or any holes is reported but cannot be edited here.",
             json!({
                 "type": "object",
                 "properties": {
@@ -2183,7 +2183,7 @@ pub fn tools() -> Vec<ToolDef> {
         .with_board_access(crate::tools::BoardAccess::LiveOnly),
         tool!(
             "edit_board_footprint_graphic",
-            "Replace the vertices of a polygon inside a footprint placed on the board, selected by UUID. Points are footprint-local millimetres, as the .kicad_mod shows them. Use this to bring one placed instance in line with a library change without re-placing the part. Only a single-outline polygon with no holes can be replaced; anything else is refused by name rather than flattened. Requires KiCAD running with the board open.",
+            "Replace the vertices of a polygon inside a footprint placed on the board, selected by UUID. Points are footprint-local millimetres, as the .kicad_mod shows them. Use this to bring one placed instance in line with a library change without re-placing the part. Only a single-outline polygon with no holes can be replaced; anything else is refused by name rather than flattened.",
             json!({
                 "type": "object",
                 "properties": {
@@ -2265,7 +2265,7 @@ pub fn tools() -> Vec<ToolDef> {
         .with_board_access(crate::tools::BoardAccess::LivePreferredWithFallback),
         tool!(
             "place_component_array",
-            "Place multiple copies of a footprint in a grid or line array via KiCAD IPC.",
+            "Place multiple copies of a footprint in a grid or line array.",
             json!({
                 "type": "object",
                 "properties": {
@@ -2288,7 +2288,7 @@ pub fn tools() -> Vec<ToolDef> {
         .with_board_access(crate::tools::BoardAccess::LiveOnly),
         tool!(
             "align_components",
-            "Align multiple footprints along a common X or Y axis via KiCAD IPC.",
+            "Align multiple footprints along a common X or Y axis.",
             json!({
                 "type": "object",
                 "properties": {
@@ -2304,7 +2304,7 @@ pub fn tools() -> Vec<ToolDef> {
         .with_board_access(crate::tools::BoardAccess::LiveOnly),
         tool!(
             "duplicate_component",
-            "Duplicate an existing footprint at a new position via KiCAD IPC.",
+            "Duplicate an existing footprint at a new position.",
             json!({
                 "type": "object",
                 "properties": {
