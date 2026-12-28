@@ -74,12 +74,37 @@ noted.
   so the sentence appears once. Run the audit as a closed-board sweep (the
   `verify` skill, as in the issue's original E2E). Every tool that answers
   with the unreachable-KiCad error on a closed board must carry `LiveOnly`.
-  Before coding, list the tools the sweep actually finds (candidates are the
-  tools that go through the `ipc!` macro and those that print "KiCAD must be
-  running", for example `pcb_routing.rs:39-44` and `:1204`), and put the list
-  in the PR. Check whether the `LiveOnly` entry built directly in
-  `manifest.rs:128` goes through `to_mcp_description`. If it does not, the
-  registry test would not cover it, so cover it explicitly.
+  A description reaches a client by two paths, so one accessor serves both.
+  `to_mcp_description` feeds `tools/list` (`mcp/handler.rs:257`), and
+  `load_toolbox` copies the raw `tool.description`
+  (`router/meta_tools.rs:604`). Add `ToolDef::served_description()` that
+  applies the prefix, and call it from both. Toolset and meta-tool
+  descriptions (`meta_tools.rs:542`, `:708`) are not tool descriptions and
+  stay as they are.
+
+  Before coding, list the tools the audit actually finds and put the list in
+  the PR. Known candidates:
+  - `save_project` (`project.rs:60-62`) says "via KiCAD IPC" and
+    "Requires KiCAD to be running", its handler calls `ipc.save_board()`
+    (`project.rs:421-422`), and it has no `board_access`. Reclassifying it
+    adds it to the live-only hook set, and the install tests need a look.
+  - Other unmarked tools that use `ipc!` or `with_board_ipc` (`drc.rs`,
+    `manufacturing.rs`, `placement.rs`, `verification.rs`, `pcb_board.rs`).
+    Check each handler. A tool with a file fallback stays unmarked.
+  - `update_pcb_from_schematic` (`sch_export.rs:191-216`) is `LiveOnly` but
+    its `dry_run` defaults to true. If the plan phase works without a live
+    board, the prefix text would be wrong for it. Verify, and if so give it
+    its own wording.
+
+  Remove the hand-written live-only wording ("via KiCAD IPC", "Requires
+  KiCAD running with the (requested) board open") from the `LiveOnly` tools:
+  `pcb_components.rs` (`:2084`, `:2123`, `:2171`, `:2186`, `:2268`, `:2291`,
+  `:2307`), `pcb_routing.rs` (`:75`, `:93`, `:113`, `:172`) and the rest of
+  the 19 call sites. `tool-directory.md` is hand-maintained and carries
+  copies (lines near 67, 272 to 295). Update it by hand, because
+  `crates/konnect/tests/doc_tool_counts.rs` checks only counts and names.
+  The `HOOK_SKILLS` entry in `manifest.rs:128` is hook text keyed by
+  `board_access`, not a tool description, so it is out of scope here.
   The installer hook (`crates/konnect/src/install.rs:151`) already selects
   tools by `board_access`, so a newly marked tool also receives the live-only
   hook. That is intended, and the PR must state it.
