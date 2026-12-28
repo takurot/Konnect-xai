@@ -395,7 +395,7 @@ pub(crate) fn set_footprint_block_value(footprint: &str, value: &str) -> Result<
 
 /// Byte ranges of the first `count` tokens inside the list that `block`
 /// starts with: the head, then each following atom, string or nested list.
-fn leading_tokens(block: &str, count: usize) -> Vec<(usize, usize)> {
+pub(crate) fn leading_tokens(block: &str, count: usize) -> Vec<(usize, usize)> {
     let bytes = block.as_bytes();
     let mut tokens = Vec::new();
     let mut index = 1; // past the opening paren

@@ -96,6 +96,7 @@ fn edit(reference: &str, kind: FieldKind) -> FieldEdit {
         width_mm: None,
         thickness_mm: None,
         layer: None,
+        text: None,
     }
 }
 
@@ -208,8 +209,8 @@ fn parse_refuses_invalid_requests() {
             "visible",
         ),
         (
-            json!({"reference": "R5", "field": "Value", "dx": 1, "text": "X"}),
-            "edits[0].text",
+            json!({"reference": "R5", "field": "Value", "dx": 1, "font": "X"}),
+            "edits[0].font",
         ),
     ] {
         let error = parse_one(bad.clone()).expect_err(&format!("{bad} must be refused"));
@@ -509,7 +510,7 @@ fn file_difference_ignores_only_the_edited_fields() {
 type Hook = Box<dyn FnMut(usize, &mut Vec<FootprintInstance>) + Send>;
 type Corrupt = Box<dyn FnMut(&mut FootprintInstance) + Send>;
 
-struct Held {
+pub(super) struct Held {
     footprints: Vec<FootprintInstance>,
     snapshot: Option<Vec<FootprintInstance>>,
     commands: Vec<String>,
@@ -527,7 +528,7 @@ struct Held {
 }
 
 impl Held {
-    fn new(footprints: Vec<FootprintInstance>) -> Self {
+    pub(super) fn new(footprints: Vec<FootprintInstance>) -> Self {
         let ids: Vec<(String, &str)> = footprints
             .iter()
             .map(|fp| (kiid_of(fp).unwrap().to_string(), ""))
@@ -559,7 +560,7 @@ impl Held {
     }
 }
 
-struct Scene {
+pub(super) struct Scene {
     _dir: tempfile::TempDir,
     board: std::path::PathBuf,
     held: Arc<Mutex<Held>>,
@@ -567,7 +568,7 @@ struct Scene {
     ctx: ToolContext,
 }
 
-fn scene(held: Held) -> Scene {
+pub(super) fn scene(held: Held) -> Scene {
     let dir = tempfile::tempdir().unwrap();
     let board = dir.path().join("board.kicad_pcb");
     std::fs::write(&board, "(kicad_pcb)").unwrap();
@@ -695,7 +696,7 @@ fn scene(held: Held) -> Scene {
 }
 
 impl Scene {
-    async fn call(&self, edits: Value, dry_run: bool) -> CallToolResult {
+    pub(super) async fn call(&self, edits: Value, dry_run: bool) -> CallToolResult {
         handle_edit_footprint_fields(
             &json!({ "board": self.board.to_string_lossy(), "edits": edits, "dry_run": dry_run }),
             &self.ctx,
@@ -1260,4 +1261,344 @@ async fn a_kicad_serving_no_board_editor_is_refused_without_touching_the_file() 
         );
         assert_eq!(std::fs::read_to_string(&board).unwrap(), saved);
     }
+}
+
+// ─── Field text (issue-134-closed-board-tools.md, slice 2) ────────────────────
+
+fn with_text(index: usize, reference: &str, kind: FieldKind, text: &str) -> FieldEdit {
+    let mut edit = edit(reference, kind);
+    edit.index = index;
+    edit.text = Some(text.into());
+    edit
+}
+
+fn mpn() -> FieldKind {
+    FieldKind::User("MPN".into())
+}
+
+#[test]
+fn parse_accepts_text_alone_and_refuses_a_non_string() {
+    let edit = parse_one(json!({"reference": "R5", "field": "MPN", "text": "RC0603"})).unwrap();
+    assert_eq!(edit.text.as_deref(), Some("RC0603"));
+    let cleared = parse_one(json!({"reference": "R5", "field": "Datasheet", "text": ""})).unwrap();
+    assert_eq!(cleared.text.as_deref(), Some(""));
+    for bad in [json!(5), Value::Null, json!(["R6"])] {
+        let error = parse_one(json!({"reference": "R5", "field": "Reference", "text": bad}))
+            .expect_err("a non-string text must be refused");
+        assert!(error.contains("edits[0].text"), "{error}");
+    }
+}
+
+#[test]
+fn the_schema_advertises_exactly_the_accepted_edit_keys() {
+    let schema = tool().input_schema;
+    let item = &schema["properties"]["edits"]["items"];
+    assert_eq!(item["additionalProperties"], false);
+    let mut advertised: Vec<&str> = item["properties"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    let mut accepted = EDIT_KEYS.to_vec();
+    advertised.sort_unstable();
+    accepted.sort_unstable();
+    assert_eq!(advertised, accepted);
+    assert_eq!(item["properties"]["text"]["type"], "string");
+    assert!(CHANGE_KEYS.contains(&"text"));
+    assert!(tool().description.contains("'text'"));
+}
+
+#[test]
+fn a_reference_already_on_the_board_is_a_conflict() {
+    let refusals = plan_edits(
+        &ten_resistors(),
+        &BTreeMap::new(),
+        &[with_text(0, "R1", FieldKind::Reference, "R2")],
+    )
+    .unwrap_err();
+    assert_eq!(codes(&refusals), ["reference_conflict"]);
+    assert!(refusals[0].detail.contains("R2"), "{}", refusals[0].detail);
+}
+
+#[test]
+fn references_are_judged_on_the_board_after_the_whole_batch() {
+    let board = ten_resistors();
+    let none = BTreeMap::new();
+    let swap = plan_edits(
+        &board,
+        &none,
+        &[
+            with_text(0, "R1", FieldKind::Reference, "R2"),
+            with_text(1, "R2", FieldKind::Reference, "R1"),
+        ],
+    )
+    .expect("a swap leaves every reference unique");
+    assert!(swap.iter().all(|p| p.changed));
+
+    let freed = plan_edits(
+        &board,
+        &none,
+        &[
+            with_text(0, "R1", FieldKind::Reference, "R11"),
+            with_text(1, "R2", FieldKind::Reference, "R1"),
+        ],
+    );
+    assert!(freed.is_ok(), "R1 is freed by the same batch: {freed:?}");
+
+    let doubled = plan_edits(
+        &board,
+        &none,
+        &[
+            with_text(0, "R1", FieldKind::Reference, "R20"),
+            with_text(1, "R2", FieldKind::Reference, "R20"),
+        ],
+    )
+    .unwrap_err();
+    assert_eq!(
+        codes(&doubled),
+        ["reference_conflict", "reference_conflict"]
+    );
+
+    let own = plan_edits(
+        &board,
+        &none,
+        &[with_text(0, "R3", FieldKind::Reference, "R3")],
+    )
+    .expect("a footprint's own reference is not a conflict");
+    assert!(!own[0].changed);
+
+    plan_edits(
+        &board,
+        &none,
+        &[with_text(0, "R1", FieldKind::Reference, "r2")],
+    )
+    .expect("references compare case-sensitively, as KiCad does");
+}
+
+#[test]
+fn an_empty_reference_and_control_characters_are_refused() {
+    let board = board_with_mpn();
+    let none = BTreeMap::new();
+    for (kind, text) in [
+        (FieldKind::Reference, ""),
+        (FieldKind::Reference, "  "),
+        (FieldKind::Reference, "R5\tX"),
+        (FieldKind::Reference, "R5\nX"),
+        (FieldKind::Reference, "R\u{1}X"),
+        (FieldKind::Value, "V\u{7}X"),
+        (mpn(), "a\tb"),
+    ] {
+        let refusals = plan_edits(&board, &none, &[with_text(0, "R5", kind.clone(), text)])
+            .expect_err(&format!("{kind:?} {text:?} must be refused"));
+        assert_eq!(codes(&refusals), ["invalid_value"], "{kind:?} {text:?}");
+    }
+    for kind in [FieldKind::Value, mpn()] {
+        let planned = plan_edits(&board, &none, &[with_text(0, "R5", kind.clone(), "")])
+            .unwrap_or_else(|r| panic!("clearing {kind:?} is a legitimate edit: {r:?}"));
+        assert_eq!(field_text(&planned[0].after), "");
+    }
+}
+
+impl Scene {
+    fn by_id(&self, kiid: &str) -> FootprintInstance {
+        self.held()
+            .footprints
+            .iter()
+            .find(|fp| kiid_of(fp) == Some(kiid))
+            .unwrap()
+            .clone()
+    }
+}
+
+#[tokio::test]
+async fn a_reference_text_edit_is_one_commit_read_back_by_kiid() {
+    let scene = scene(Held::new(ten_resistors()));
+    let request = json!([{ "reference": "R3", "field": "Reference", "text": "R30" }]);
+    let preview = scene.call(request.clone(), true).await;
+    assert!(!preview.is_error, "{:?}", preview.content);
+    assert_eq!(body(&preview)["edits"][0]["after"]["text"], "R30");
+    assert!(body(&preview)["board_only_warning"].is_string());
+    assert_eq!(scene.held().count("BeginCommit"), 0);
+
+    let result = scene.call(request, false).await;
+    assert!(!result.is_error, "{:?}", result.content);
+    let body = body(&result);
+    assert_eq!(body["changed"], 1);
+    assert_eq!(body["edits"][0]["before"]["text"], "R3");
+    assert_eq!(body["edits"][0]["after"]["text"], "R30");
+    assert!(
+        body["board_only_warning"]
+            .as_str()
+            .is_some_and(|w| w.contains("Update PCB from Schematic")),
+        "{body}"
+    );
+    let held = scene.held();
+    assert_eq!(held.count("BeginCommit"), 1);
+    assert_eq!(held.end_actions, [cc::CommitAction::CmaCommit as i32]);
+    assert_eq!(held.updated, [1]);
+    drop(held);
+    let r3 = scene.by_id("R3-id");
+    assert_eq!(reference_of(&r3), "R30");
+    assert_eq!(
+        position(r3.reference_field.as_ref().unwrap()),
+        (30 * MM, 51_650_000)
+    );
+}
+
+#[tokio::test]
+async fn text_and_geometry_of_one_field_go_out_together() {
+    let scene = scene(Held::new(ten_resistors()));
+    let result = scene
+        .call(
+            json!([{ "reference": "R3", "field": "Value", "text": "4k7", "dx": 1 }]),
+            false,
+        )
+        .await;
+    assert!(!result.is_error, "{:?}", result.content);
+    let body = body(&result);
+    assert_eq!(body["edits"][0]["after"]["text"], "4k7");
+    assert_eq!(body["edits"][0]["after"]["x"], 31.0);
+    assert!(body["board_only_warning"].is_string());
+    assert_eq!(scene.held().updated, [1]);
+    let value = scene.by_id("R3-id").value_field.unwrap();
+    assert_eq!(field_text(&value), "4k7");
+    assert_eq!(position(&value), (31 * MM, 48_350_000));
+}
+
+#[tokio::test]
+async fn a_user_field_text_edit_carries_no_board_only_warning() {
+    let scene = scene(Held::new(board_with_mpn()));
+    let result = scene
+        .call(
+            json!([{ "reference": "R5", "field": "MPN", "text": "RC0805" }]),
+            false,
+        )
+        .await;
+    assert!(!result.is_error, "{:?}", result.content);
+    let body = body(&result);
+    assert_eq!(body["edits"][0]["after"]["text"], "RC0805");
+    assert!(body.get("board_only_warning").is_none(), "{body}");
+    assert_eq!(
+        field_text(&user_field(&scene.by_id("R5-id"), "MPN")),
+        "RC0805"
+    );
+}
+
+#[tokio::test]
+async fn a_swap_of_two_references_is_one_commit() {
+    let scene = scene(Held::new(ten_resistors()));
+    let result = scene
+        .call(
+            json!([
+                { "reference": "R1", "field": "Reference", "text": "R2" },
+                { "reference": "R2", "field": "Reference", "text": "R1" }
+            ]),
+            false,
+        )
+        .await;
+    assert!(!result.is_error, "{:?}", result.content);
+    assert_eq!(scene.held().updated, [2]);
+    assert_eq!(reference_of(&scene.by_id("R1-id")), "R2");
+    assert_eq!(reference_of(&scene.by_id("R2-id")), "R1");
+}
+
+#[tokio::test]
+async fn text_refusals_write_nothing_live() {
+    let scene = scene(Held::new(ten_resistors()));
+    let result = scene
+        .call(
+            json!([
+                { "reference": "R1", "field": "Reference", "text": "R2" },
+                { "reference": "R4", "field": "Reference", "text": "" },
+                { "reference": "R5", "field": "Value", "text": "a\tb" },
+                { "reference": "R6", "field": "Ghost", "text": "x" }
+            ]),
+            false,
+        )
+        .await;
+    assert_eq!(extract_error_kind(&result).as_deref(), Some("plan_blocked"));
+    let text = format!("{:?}", result.content);
+    for code in ["reference_conflict", "invalid_value", "missing_field"] {
+        assert!(text.contains(code), "{code} missing from {text}");
+    }
+    let held = scene.held();
+    assert_eq!(held.count("BeginCommit"), 0);
+    assert!(held.updated.is_empty());
+}
+
+#[tokio::test]
+async fn a_text_readback_that_differs_is_an_uncertain_committed_outcome() {
+    let mut held = Held::new(ten_resistors());
+    held.on_update = Some(Box::new(|stored| {
+        let text = stored
+            .reference_field
+            .as_mut()
+            .and_then(|f| f.text.as_mut())
+            .and_then(|t| t.text.as_mut())
+            .unwrap();
+        text.text = text.text.to_uppercase();
+    }));
+    let scene = scene(held);
+    let result = scene
+        .call(
+            json!([{ "reference": "R3", "field": "Reference", "text": "r30" }]),
+            false,
+        )
+        .await;
+    assert_eq!(
+        extract_error_kind(&result).as_deref(),
+        Some("ipc_outcome_unknown"),
+        "{:?}",
+        result.content
+    );
+    assert!(format!("{:?}", result.content).contains("Reference field differs"));
+    assert_eq!(
+        scene.held().end_actions,
+        [cc::CommitAction::CmaCommit as i32]
+    );
+}
+
+#[tokio::test]
+async fn a_reference_renamed_before_the_commit_drops_it() {
+    let mut held = Held::new(ten_resistors());
+    held.on_get_items = Some(Box::new(|n, footprints| {
+        if n == 2 {
+            let reference = footprints[2].reference_field.as_mut().unwrap();
+            reference.text.as_mut().unwrap().text.as_mut().unwrap().text = "R33".into();
+        }
+    }));
+    let scene = scene(held);
+    let result = scene
+        .call(
+            json!([{ "reference": "R3", "field": "Reference", "text": "R30" }]),
+            false,
+        )
+        .await;
+    assert_eq!(extract_error_kind(&result).as_deref(), Some("stale_target"));
+    assert!(format!("{:?}", result.content).contains("Reference field was changed"));
+    let held = scene.held();
+    assert!(held.updated.is_empty(), "nothing was sent");
+    assert_eq!(held.end_actions, [cc::CommitAction::CmaDrop as i32]);
+}
+
+#[tokio::test]
+async fn repeating_the_current_text_commits_nothing() {
+    let scene = scene(Held::new(ten_resistors()));
+    let result = scene
+        .call(
+            json!([
+                { "reference": "R3", "field": "Reference", "text": "R3" },
+                { "reference": "R3", "field": "Value", "text": "10k" }
+            ]),
+            false,
+        )
+        .await;
+    assert!(!result.is_error, "{:?}", result.content);
+    let body = body(&result);
+    assert_eq!(body["changed"], 0);
+    assert!(body.get("board_only_warning").is_none(), "{body}");
+    let held = scene.held();
+    assert_eq!(held.count("BeginCommit"), 0);
+    assert!(held.updated.is_empty());
 }

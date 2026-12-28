@@ -2100,7 +2100,8 @@ pub fn tools() -> Vec<ToolDef> {
              the closed board file with revision checks ('source' says which, and 'changed' is \
              false when the file already held that Value). Omit 'value' to read the footprint \
              without editing. The edit is board-only: KiCad's 'Update PCB from Schematic' puts \
-             the schematic's Value back.",
+             the schematic's Value back. To set the Reference, Datasheet, Description or a user \
+             field, use edit_footprint_fields with 'text'.",
             json!({
                 "type": "object",
                 "properties": {
