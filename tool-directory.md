@@ -265,7 +265,7 @@ and Windows servers do not.
 
 | Tool | Description |
 |------|-------------|
-| `place_component` | Place a footprint through live KiCAD IPC when reachable, or use a revision-aware file fallback when no KiCAD process can hold the board open. The fallback preserves complete footprint content and rejects duplicate references. An optional `value` sets the Value; without it the footprint name is used. |
+| `place_component` | Place a footprint through live KiCAD IPC when reachable, or use a revision-aware file fallback when no KiCAD process can hold the board open. The fallback preserves complete footprint content and rejects duplicate references. An optional `value` sets the Value. Without it the Value of the schematic symbol with the same reference is used (read from the board's sibling `.kicad_sch` through a `kicad-cli` netlist export, child sheets and symbols with no Footprint included), and the footprint's library name only when there is none; `value_source` (`argument`, `schematic` or `library`) says which, and `value_warning` says why the library name was kept. |
 | `move_component` | Move a placed footprint through live KiCAD IPC when reachable, or use a revision-aware closed-board file fallback. |
 | `rotate_component` | Set a placed footprint's absolute rotation through live KiCAD IPC when reachable, or use a revision-aware closed-board file fallback that updates child angles. |
 | `set_component_placements` | Set X/Y positions and absolute rotations for multiple existing footprints atomically, using one live KiCAD update and one undo step or one revision-aware closed-board write. |

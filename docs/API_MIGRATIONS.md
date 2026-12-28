@@ -3,6 +3,32 @@
 Konnect's tool schemas are public API. This file records intentional argument
 removals and the supported replacement workflow.
 
+## Unreleased: `place_component` takes the schematic Value (#134)
+
+When `value` is omitted, `place_component` now gives the footprint the Value
+of the schematic symbol with the same reference, on the live and the
+closed-board path alike. The schematic is the board's sibling `.kicad_sch`,
+and the Value comes from KiCad's own netlist export, so a reference that
+exists only in a child sheet instance resolves too, and so does a symbol
+with no Footprint assigned yet.
+
+This changes the default Value for schematic-backed references. Before, an
+omitted `value` always gave the footprint's library name, such as
+`R_0805_2012Metric`. A caller that relied on that name now sees the
+schematic's Value, such as `10k`. Pass `value` explicitly to keep a
+specific text; an explicit `value` always wins and the schematic is then not
+read.
+
+The response gains `value_source`: `argument`, `schematic` or `library`.
+`library` means the library name was kept, and comes with `value_warning`
+saying why: no sibling schematic, no symbol with that reference, or a
+netlist export or parse that failed (kicad-cli missing, the export taking
+longer than 60 seconds, or a duplicate reference in the schematic). Placement
+itself still succeeds in each of these cases.
+
+Each placement without `value` now runs one `kicad-cli sch export netlist`
+when the board has a sibling schematic.
+
 ## Unreleased: set footprint field text (#134)
 
 `edit_footprint_fields` accepts a new per-edit key, `text`: the new text of
