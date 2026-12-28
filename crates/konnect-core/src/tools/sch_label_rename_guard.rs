@@ -351,6 +351,15 @@ impl SheetNets {
             .collect()
     }
 
+    /// Every name on the net of the label with this uuid, through
+    /// `analysis_net_name`, including names joined to it by name alone.
+    pub(crate) fn names_on_label_net(&mut self, uuid: &str) -> BTreeSet<String> {
+        match self.label_root(uuid) {
+            Some(root) => self.graph.aliases_of_root(root),
+            None => BTreeSet::new(),
+        }
+    }
+
     /// Global labels and power symbols on the sheet named `name`.
     pub(crate) fn global_names(&self, name: &str) -> Vec<&'static str> {
         let name = analysis_net_name(name);
@@ -480,14 +489,19 @@ impl NetChange {
     }
 
     pub(crate) fn reason(&self) -> String {
+        self.reason_for("renaming")
+    }
+
+    /// [`reason`](Self::reason) for an edit described by `action`.
+    pub(crate) fn reason_for(&self, action: &str) -> String {
         match self {
             Self::Merge { before, after } => format!(
-                "renaming would join {}{}",
+                "{action} would join {}{}",
                 join_sentences(before),
                 off_sheet_note(&before.iter().chain([after]).collect::<Vec<_>>())
             ),
             Self::Split { before, after } => format!(
-                "renaming would split {} into {}{}",
+                "{action} would split {} into {}{}",
                 before.sentence(),
                 join_sentences(after),
                 off_sheet_note(&after.iter().chain([before]).collect::<Vec<_>>())
@@ -550,6 +564,59 @@ pub(crate) fn changes_between(
         }
     }
     Ok(changes)
+}
+
+/// A merge found by [`merges_from_additions`], with the ids of the labels
+/// the after state added to the merged group.
+#[derive(Debug, Clone)]
+pub(crate) struct AddedMerge {
+    pub(crate) change: NetChange,
+    pub(crate) added: Vec<String>,
+}
+
+/// Merges caused by adding items to a sheet. Adding cannot split a net, so
+/// only merges are reported; every before item must still be present.
+pub(crate) fn merges_from_additions(
+    before: &SheetNets,
+    after: &SheetNets,
+) -> Result<Vec<AddedMerge>, String> {
+    if !before
+        .roots
+        .keys()
+        .all(|item| after.roots.contains_key(item))
+    {
+        return Err("the edit removed an item from the sheet".to_owned());
+    }
+    let before_groups = before.groups();
+    let mut merges = Vec::new();
+    for (root, items) in &after.groups() {
+        let origins: BTreeSet<NetGraphRoot> = items
+            .iter()
+            .filter_map(|item| before.roots.get(*item).copied())
+            .collect();
+        if origins.len() < 2 {
+            continue;
+        }
+        let added = items
+            .iter()
+            .filter(|item| !before.roots.contains_key(**item))
+            .filter_map(|item| match item {
+                Item::Label { id, .. } => Some(id.clone()),
+                _ => None,
+            })
+            .collect();
+        merges.push(AddedMerge {
+            change: NetChange::Merge {
+                before: origins
+                    .iter()
+                    .map(|origin| before.describe(*origin, &before_groups[origin]))
+                    .collect(),
+                after: after.describe(*root, items),
+            },
+            added,
+        });
+    }
+    Ok(merges)
 }
 
 impl SheetNets {

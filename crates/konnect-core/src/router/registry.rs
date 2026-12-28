@@ -58,9 +58,9 @@ pub static ALL_TOOLSETS: &[ToolsetMeta] = &[
     },
     ToolsetMeta {
         name: "sch_batch",
-        description: "Bulk add, edit, delete, move, and rename schematic elements in one call, including renaming a placed net label in place",
+        description: "Bulk add, edit, delete, move, and rename schematic elements in one call, including renaming a placed net label in place and adding a sheet's hierarchical labels",
         category: "schematic",
-        tool_count: 13,
+        tool_count: 14,
     },
     ToolsetMeta {
         name: "sch_export",
