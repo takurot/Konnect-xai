@@ -123,6 +123,7 @@ pattern.
 | Bus signals (D0-D7)                     | `connect_to_net`        | Net labels with bus naming               |
 | Cross-sheet signal                      | Global label            | Connects across schematic sheets         |
 | Multiple pins to same net (3+)          | `batch_connect_to_net`  | Efficient bulk operation                 |
+| Sheet interface (many named signals)    | `batch_add_hierarchical_labels` | One write, all-or-nothing; then `import_sheet_pins` on the parent |
 
 ### connect_pins
 
@@ -155,7 +156,9 @@ connect_to_net(schematic, reference, pin_number, net)
 - `batch_connect_to_net` does the same for many pins in one read/write. By
   default it places its labels directly on the pin endpoints without stubs;
   pass `stub_length`, `direction` and `label_type` for `connect_to_net`'s
-  layout on every pin in the call.
+  layout on every pin in the call. It names one net per call; for a sheet
+  interface (one hierarchical label per signal) use
+  `batch_add_hierarchical_labels`, then `import_sheet_pins` on the parent.
 - Placing a label by hand with `add_schematic_net_label` instead? Take its
   rotation from `orientation_degrees` in `get_schematic_pin_locations`, or the
   text reads back across the symbol's pin names. Pin coordinates and
@@ -218,6 +221,11 @@ Connect multiple pins to the same net in one call. Ideal for:
 - Connecting all VCC pins on an IC
 - Connecting all GND pins
 - Bus signals across multiple ICs
+
+It writes per item and takes one net name per call. A child sheet's interface
+is many nets, one hierarchical label each: use `batch_add_hierarchical_labels`
+(all-or-nothing, per-label name and shape), then run `import_sheet_pins` on
+the parent's sheet block and `validate_sheet_pins` to check it.
 
 ### batch_edit_schematic_components
 
