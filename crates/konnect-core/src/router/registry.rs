@@ -202,6 +202,15 @@ mod tests {
     use super::*;
     use crate::tools::{BoardAccess, LIVE_ONLY_PREFIX};
 
+    const REPEATED_LIVE_ONLY_WORDING: [&str; 6] = [
+        "requires kicad",
+        "requires a running kicad",
+        "via kicad ipc",
+        "kicad running",
+        "running kicad",
+        "no file fallback",
+    ];
+
     #[test]
     fn served_description_leads_with_the_live_only_sentence_exactly_for_live_only_tools() {
         for toolset in ALL_TOOLSETS {
@@ -215,12 +224,15 @@ mod tests {
                     tool.name
                 );
                 if live_only {
-                    assert!(
-                        !tool.description.to_lowercase().contains("requires kicad"),
-                        "{} repeats the live-only requirement: {}",
-                        tool.name,
-                        tool.description
-                    );
+                    let source = tool.description.to_lowercase();
+                    for phrase in REPEATED_LIVE_ONLY_WORDING {
+                        assert!(
+                            !source.contains(phrase),
+                            "{} repeats the live-only requirement ({phrase}): {}",
+                            tool.name,
+                            tool.description
+                        );
+                    }
                 }
             }
         }
