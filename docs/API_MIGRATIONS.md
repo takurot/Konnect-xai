@@ -3,6 +3,25 @@
 Konnect's tool schemas are public API. This file records intentional argument
 removals and the supported replacement workflow.
 
+## Unreleased: live-only tools say so first (#134)
+
+No argument or response changes. Every tool registered as live-only now serves
+a description that starts with "Requires KiCad running with the board open;
+there is no saved-file fallback." The hand-written variants ("via KiCAD IPC",
+"Requires KiCAD running with the board open") are gone from those
+descriptions, through both `tools/list` and `load_toolset`.
+
+Three tools that could only answer live were not marked, and now are:
+
+- `save_project` saves the board over IPC and has no file path.
+- `refill_zones` binds the requested open board and refills it over IPC.
+- `export_specctra_dsn` snapshots the exact open PCB Editor revision and
+  refuses when that board is not open.
+
+Their behavior is unchanged. The installer's live-only Claude hook selects tools
+by this marker, so after `konnect install` those three tools also receive the
+live-only hook guidance.
+
 ## Unreleased: title block on sheets and the board (#37)
 
 Three new tools, so a caller no longer asks the user to open Page Settings in

@@ -20,9 +20,9 @@ pub(crate) fn tool() -> ToolDef {
     tool!(
         "set_placed_footprint_models",
         "Inspect, append, replace, or remove one exact 3D-model entry on a placed footprint. \
-         Requires the requested board open in KiCad and uses one native undo transaction; it \
-         never rewrites an open board file. Inspect first, then pass its exact models_revision \
-         for every mutation. Results come from a fresh live readback.",
+         Uses one native undo transaction and never rewrites an open board file. Inspect \
+         first, then pass its exact models_revision for every mutation. Results come from \
+         a fresh live readback.",
         json!({
             "type": "object",
             "properties": {

@@ -387,7 +387,8 @@ pub fn tools() -> Vec<ToolDef> {
                 "required": ["board", "output"]
             }),
             |args, ctx| async move { handle_export_specctra_dsn(args, ctx).await }
-        ),
+        )
+        .with_board_access(crate::tools::BoardAccess::LiveOnly),
         tool!(
             "export_position_file",
             "Generate a component placement (pick-and-place) position file for SMT assembly. \
@@ -488,7 +489,7 @@ pub fn tools() -> Vec<ToolDef> {
         ),
         tool!(
             "refill_zones",
-            "Refill all copper pour zones on the board. KiCad IPC refills the complete board; per-zone selection is not available. Requires a running KiCad instance with IPC enabled.",
+            "Refill all copper pour zones on the board. KiCad IPC refills the complete board; per-zone selection is not available.",
             json!({
                 "type": "object",
                 "properties": {
@@ -497,7 +498,8 @@ pub fn tools() -> Vec<ToolDef> {
                 "required": ["board"]
             }),
             |args, ctx| async move { handle_refill_zones(args, ctx).await }
-        ),
+        )
+        .with_board_access(crate::tools::BoardAccess::LiveOnly),
         tool!(
             "get_drc_violations",
             "Run the Design Rule Check (DRC) on the PCB and return a list of violations. \

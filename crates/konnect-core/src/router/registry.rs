@@ -196,3 +196,45 @@ fn build_tools_for(name: &str) -> Option<Vec<ToolDef>> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools::{BoardAccess, LIVE_ONLY_PREFIX};
+
+    const REPEATED_LIVE_ONLY_WORDING: [&str; 6] = [
+        "requires kicad",
+        "requires a running kicad",
+        "via kicad ipc",
+        "kicad running",
+        "running kicad",
+        "no file fallback",
+    ];
+
+    #[test]
+    fn served_description_leads_with_the_live_only_sentence_exactly_for_live_only_tools() {
+        for toolset in ALL_TOOLSETS {
+            for tool in tools_for(toolset.name).unwrap() {
+                let live_only = tool.board_access == BoardAccess::LiveOnly;
+                let served = tool.to_mcp_description().description;
+                assert_eq!(
+                    served.starts_with(LIVE_ONLY_PREFIX),
+                    live_only,
+                    "{}: {served}",
+                    tool.name
+                );
+                if live_only {
+                    let source = tool.description.to_lowercase();
+                    for phrase in REPEATED_LIVE_ONLY_WORDING {
+                        assert!(
+                            !source.contains(phrase),
+                            "{} repeats the live-only requirement ({phrase}): {}",
+                            tool.name,
+                            tool.description
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

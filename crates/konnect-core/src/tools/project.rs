@@ -58,15 +58,15 @@ pub fn tools() -> Vec<ToolDef> {
         ),
         tool!(
             "save_project",
-            "Save the currently open PCB board file via KiCAD IPC. \
-             Requires KiCAD to be running with IPC enabled.",
+            "Save the PCB board currently open in KiCad.",
             json!({
                 "type": "object",
                 "properties": {},
                 "required": []
             }),
             |args, ctx| async move { handle_save_project(args, ctx).await }
-        ),
+        )
+        .with_board_access(crate::tools::BoardAccess::LiveOnly),
         tool!(
             "rename_project",
             "Rename a KiCAD project: renames the .kicad_pro/.kicad_sch/.kicad_pcb/.kicad_prl \

@@ -598,11 +598,9 @@ async fn handle_load_toolset(
         match ctx.router.load(name).await {
             Some(added) => {
                 loaded.push(name);
-                tools.extend(
-                    added
-                        .iter()
-                        .map(|tool| json!({ "name": tool.name, "description": tool.description })),
-                );
+                tools.extend(added.iter().map(
+                    |tool| json!({ "name": tool.name, "description": tool.served_description() }),
+                ));
             }
             None => errors.push(format!(
                 "Unknown toolset '{name}'. Call list_toolboxes() to see valid names."
@@ -1041,6 +1039,34 @@ mod meta_boundary_contract_tests {
                 .is_error
         );
         assert!(ctx.router.get_tool("create_project").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn load_toolset_serves_the_same_descriptions_as_tools_list() {
+        let ctx = context();
+        let (response, _) = handle_load_toolset(&json!({"name":"pcb_routing"}), &ctx).await;
+        let served = body(&response)["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| (tool["name"].clone(), tool["description"].clone()))
+            .collect::<Vec<_>>();
+        let listed = crate::router::registry::tools_for("pcb_routing")
+            .unwrap()
+            .iter()
+            .map(|tool| {
+                let listed = tool.to_mcp_description();
+                (json!(listed.name), json!(listed.description))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(served, listed);
+        assert!(served
+            .iter()
+            .any(|(name, description)| name == "route_trace"
+                && description
+                    .as_str()
+                    .unwrap()
+                    .starts_with(crate::tools::LIVE_ONLY_PREFIX)));
     }
 
     #[tokio::test]

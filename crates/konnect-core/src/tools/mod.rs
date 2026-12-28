@@ -120,6 +120,9 @@ pub struct ToolDef {
     pub board_access: BoardAccess,
 }
 
+pub const LIVE_ONLY_PREFIX: &str =
+    "Requires KiCad running with the board open; there is no saved-file fallback.";
+
 /// The board-state contract of a tool.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BoardAccess {
@@ -170,10 +173,17 @@ impl ToolDef {
         self
     }
 
+    pub fn served_description(&self) -> String {
+        match self.board_access {
+            BoardAccess::LiveOnly => format!("{LIVE_ONLY_PREFIX} {}", self.description),
+            _ => self.description.to_string(),
+        }
+    }
+
     pub fn to_mcp_description(&self) -> McpToolDescription {
         McpToolDescription {
             name: self.name.to_string(),
-            description: self.description.to_string(),
+            description: self.served_description(),
             input_schema: self.input_schema.clone(),
         }
     }

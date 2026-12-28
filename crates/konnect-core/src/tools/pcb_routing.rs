@@ -72,7 +72,7 @@ pub fn tools() -> Vec<ToolDef> {
         ),
         tool!(
             "route_trace",
-            "Route a trace segment between two points on a copper layer via KiCAD IPC.",
+            "Route a trace segment between two points on a copper layer.",
             json!({
                 "type": "object",
                 "properties": {
@@ -90,7 +90,7 @@ pub fn tools() -> Vec<ToolDef> {
         .with_board_access(crate::tools::BoardAccess::LiveOnly),
         tool!(
             "route_pad_to_pad",
-            "Route a direct trace between two pads of named components (L-bend routing) via KiCAD IPC.",
+            "Route a direct trace between two pads of named components (L-bend routing).",
             json!({
                 "type": "object",
                 "properties": {
@@ -110,7 +110,7 @@ pub fn tools() -> Vec<ToolDef> {
         .with_board_access(crate::tools::BoardAccess::LiveOnly),
         tool!(
             "add_via",
-            "Add a through-hole via at a given position and assign it to a net via KiCAD IPC.",
+            "Add a through-hole via at a given position and assign it to a net.",
             json!({
                 "type": "object",
                 "properties": {
@@ -169,7 +169,7 @@ pub fn tools() -> Vec<ToolDef> {
         .with_board_access(crate::tools::BoardAccess::LivePreferredWithFallback),
         tool!(
             "delete_trace",
-            "Delete a trace segment identified by its UUID via KiCAD IPC. Refuses UUIDs that are not observed trace segments on the requested board, then verifies the segment is absent before reporting success. Returns the observed preimage and postcondition.",
+            "Delete a trace segment identified by its UUID. Refuses UUIDs that are not observed trace segments on the requested board, then verifies the segment is absent before reporting success. Returns the observed preimage and postcondition.",
             json!({
                 "type": "object",
                 "properties": {
