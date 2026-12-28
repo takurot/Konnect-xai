@@ -109,3 +109,43 @@ async fn passthrough_writes_an_unobstructed_stub() {
     let wire = konnect_sexp::schematic::extract_wires(&root).remove(0);
     assert_eq!((wire.x1, wire.y1, wire.x2, wire.y2), (0., 0., 2.54, 0.));
 }
+
+/// R1 pin 1 at the origin, wired up to a local label `SCL`.
+fn pin_on_a_labelled_wire() -> (tempfile::TempDir, PathBuf, String) {
+    let (directory, path, content) = fixture(&[("R1", 0., 0.)]);
+    let content = format!(
+        "{}(wire (pts (xy 0 0) (xy 0 -5)) (uuid \"w-scl\"))\
+         (label \"SCL\" (at 0 -5 0) (uuid \"l-scl\")))",
+        content.strip_suffix(')').unwrap()
+    );
+    std::fs::write(&path, &content).unwrap();
+    (directory, path, content)
+}
+
+#[tokio::test]
+async fn connect_to_net_refuses_a_second_name_on_a_labelled_pin() {
+    let (_directory, path, before) = pin_on_a_labelled_wire();
+    let connect = crate::tools::sch_wiring::tools()
+        .into_iter()
+        .find(|definition| definition.name == "connect_to_net")
+        .unwrap();
+    let args = json!({"schematic": path, "reference": "R1", "pin_number": "1", "net": "SDA"});
+    let result = (connect.handler)(&args, std::sync::Arc::new(context()))
+        .await
+        .unwrap();
+    assert_refused_unchanged(&path, &before, result);
+}
+
+/// F1 of docs/plans/issue-37-batch-hierarchical-labels.md: the batch tool
+/// lacks `check_named_stub_route`'s alias check, so the same request writes
+/// `SDA` onto the `SCL` net.
+#[tokio::test]
+#[ignore = "F1: batch_connect_to_net gives a labelled pin's net a second name; not fixed yet"]
+async fn batch_connect_to_net_refuses_a_second_name_on_a_labelled_pin() {
+    let (_directory, path, before) = pin_on_a_labelled_wire();
+    let args = json!({"schematic": path, "net_name": "SDA", "pins": [{"reference": "R1", "pin_number": "1"}]});
+    let result = handle_batch_connect_to_net(&args, &context())
+        .await
+        .unwrap();
+    assert_refused_unchanged(&path, &before, result);
+}
