@@ -27,6 +27,7 @@ fn edit(index: usize, reference: &str, field: &str) -> FieldEdit {
         width_mm: None,
         thickness_mm: None,
         layer: None,
+        text: None,
     }
 }
 
@@ -623,4 +624,333 @@ fn resizing_a_field_without_a_size_clause_is_refused() {
     let mut smaller = edit(0, "C1", "Value");
     smaller.height_mm = Some(0.8);
     assert_eq!(refusal_codes(&content, &[smaller]), ["unsupported_field"]);
+}
+
+// ─── Field text (issue-134-closed-board-tools.md, slice 2) ────────────────────
+
+fn with_text(index: usize, reference: &str, field: &str, text: &str) -> FieldEdit {
+    let mut edit = edit(index, reference, field);
+    edit.text = Some(text.into());
+    edit
+}
+
+#[test]
+fn text_rewrites_only_that_property_token() {
+    for (reference, field, old, new) in [
+        ("R5", "Reference", "R5", "R50"),
+        ("C10", "Value", "1u", "2u2"),
+        ("R5", "MPN", "TEST-R5", "RC0805-NEW"),
+    ] {
+        let (updated, planned) = plan(FIXTURE, &[with_text(0, reference, field, new)]);
+        assert!(planned[0].changed, "{reference} {field}");
+        let token = format!("(property \"{field}\" \"{old}\"");
+        assert_eq!(FIXTURE.matches(&token).count(), 1, "{token}");
+        assert_eq!(
+            updated,
+            FIXTURE.replacen(&token, &format!("(property \"{field}\" \"{new}\""), 1),
+            "{reference} {field}: only the text token may change"
+        );
+        let addressed = if field == "Reference" { new } else { reference };
+        assert_eq!(field_text(&read(&updated, addressed, field)), new);
+    }
+}
+
+#[test]
+fn text_with_quotes_and_backslashes_round_trips() {
+    let tricky = "a\"b\\c (at 1 2)";
+    let (updated, _) = plan(FIXTURE, &[with_text(0, "R5", "MPN", tricky)]);
+    assert_eq!(field_text(&read(&updated, "R5", "MPN")), tricky);
+}
+
+#[test]
+fn text_and_geometry_of_one_field_are_both_written() {
+    let mut both = with_text(0, "C10", "Reference", "C11");
+    both.dx = Some(-1.0);
+    let (updated, _) = plan(FIXTURE, &[both]);
+    assert_eq!(
+        changed_lines(FIXTURE, &updated),
+        [
+            (
+                "\t\t(property \"Reference\" \"C10\"".to_string(),
+                "\t\t(property \"Reference\" \"C11\"".to_string()
+            ),
+            (
+                "\t\t\t(at 0 1.68 270)".to_string(),
+                "\t\t\t(at 0 0.68 270)".to_string()
+            ),
+        ]
+    );
+    let written = read(&updated, "C11", "Reference");
+    assert_eq!(position_of(&written), (143_880_000, 81_400_000));
+}
+
+#[test]
+fn repeating_the_current_text_rewrites_nothing() {
+    let (updated, planned) = plan(
+        FIXTURE,
+        &[
+            with_text(0, "R5", "Reference", "R5"),
+            with_text(1, "C10", "Value", "1u"),
+            with_text(2, "R5", "MPN", "TEST-R5"),
+        ],
+    );
+    assert!(planned.iter().all(|p| !p.changed));
+    assert_eq!(updated, FIXTURE);
+}
+
+#[test]
+fn file_text_refusals_write_nothing() {
+    assert_eq!(
+        refusal_codes(FIXTURE, &[with_text(0, "R5", "Reference", "C10")]),
+        ["reference_conflict"]
+    );
+    assert_eq!(
+        refusal_codes(
+            FIXTURE,
+            &[
+                with_text(0, "R5", "Reference", "X1"),
+                with_text(1, "C10", "Reference", "X1")
+            ]
+        ),
+        ["reference_conflict", "reference_conflict"]
+    );
+    for (reference, field, text) in [
+        ("R5", "Reference", ""),
+        ("R5", "Reference", "R5\tX"),
+        ("R5", "Reference", "R5\nX"),
+        ("C10", "Value", "\u{1}"),
+    ] {
+        assert_eq!(
+            refusal_codes(FIXTURE, &[with_text(0, reference, field, text)]),
+            ["invalid_value"],
+            "{reference} {field} {text:?}"
+        );
+    }
+    assert_eq!(
+        refusal_codes(FIXTURE, &[with_text(0, "D1", "Ghost", "x")]),
+        ["missing_field"]
+    );
+
+    let (swapped, _) = plan(
+        FIXTURE,
+        &[
+            with_text(0, "R5", "Reference", "C10"),
+            with_text(1, "C10", "Reference", "R5"),
+        ],
+    );
+    let references: Vec<String> = footprint_blocks(&swapped)
+        .unwrap()
+        .iter()
+        .map(|b| footprint_reference(&b.node).unwrap())
+        .collect();
+    assert_eq!(references, ["C10", "D15", "D1", "R5", "C13", "C1"]);
+}
+
+#[test]
+fn a_legacy_fp_text_reference_refuses_text_too() {
+    let start = FIXTURE.find("\t\t(property \"Reference\" \"D1\"").unwrap();
+    let end = start + FIXTURE[start..].find("\r\n\t\t)\r\n").unwrap() + "\r\n\t\t)\r\n".len();
+    let legacy = format!(
+        "{}\t\t(fp_text reference \"D1\" (at 0 -2.5) (layer \"F.SilkS\"))\r\n{}",
+        &FIXTURE[..start],
+        &FIXTURE[end..]
+    );
+    assert_eq!(
+        refusal_codes(&legacy, &[with_text(0, "D1", "Reference", "D2")]),
+        ["unsupported_field"]
+    );
+}
+
+#[tokio::test]
+async fn a_text_edit_on_a_closed_board_warns_that_it_is_board_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let board = dir.path().join("closed.kicad_pcb");
+    std::fs::write(&board, FIXTURE).unwrap();
+    let other = dir.path().join("other.kicad_pcb");
+    let server = board_mock::spawn_kicad_holding_board(&other, |_| None);
+    let ctx = board_mock::ctx_talking_to(server.address().to_string());
+    let call = |edits: Value| {
+        let args = json!({ "board": board.to_string_lossy(), "edits": edits });
+        let ctx = &ctx;
+        async move { handle_edit_footprint_fields(&args, ctx).await.unwrap() }
+    };
+
+    let refused = call(json!([{ "reference": "R5", "field": "Reference", "text": "C10" }])).await;
+    assert_eq!(
+        extract_error_kind(&refused).as_deref(),
+        Some("plan_blocked")
+    );
+    assert_eq!(std::fs::read_to_string(&board).unwrap(), FIXTURE);
+
+    let user = call(json!([{ "reference": "R5", "field": "MPN", "text": "RC0805" }])).await;
+    assert!(!user.is_error, "{:?}", user.content);
+    assert!(body(&user).get("board_only_warning").is_none());
+
+    let result = call(json!([{ "reference": "C10", "field": "Value", "text": "2u2" }])).await;
+    assert!(!result.is_error, "{:?}", result.content);
+    let body = body(&result);
+    assert_eq!(body["source"], "file");
+    assert_eq!(body["edits"][0]["after"]["text"], "2u2");
+    assert!(body["board_only_warning"]
+        .as_str()
+        .is_some_and(|w| w.contains("Update PCB from Schematic") && w.contains("not verified")));
+    let written = std::fs::read_to_string(&board).unwrap();
+    assert_eq!(field_text(&read(&written, "C10", "Value")), "2u2");
+}
+
+// ─── Parity: one request, live and closed ────────────────────────────────────
+
+/// The fixture's footprints as the KiCad double serves them, each field read
+/// by the file path's own reader so both paths start from the same state.
+fn live_footprints(content: &str) -> Vec<FootprintInstance> {
+    use kiapi::common::types as ct;
+    footprint_blocks(content)
+        .unwrap()
+        .iter()
+        .map(|block| {
+            let at = footprint_at(&block.node).unwrap();
+            let mut footprint = FootprintInstance {
+                id: Some(ct::Kiid {
+                    value: block.node.find_str("uuid").unwrap().to_string(),
+                }),
+                position: Some(ct::Vector2 {
+                    x_nm: mm_to_nm(at.0).unwrap(),
+                    y_nm: mm_to_nm(at.1).unwrap(),
+                }),
+                orientation: Some(ct::Angle {
+                    value_degrees: at.2,
+                }),
+                layer: konnect_ipc::builders::layer_from_name(block.node.find_str("layer").unwrap())
+                    as i32,
+                locked: ct::LockedState::LsUnlocked as i32,
+                definition: Some(Default::default()),
+                ..Default::default()
+            };
+            let source = &content[block.start..block.end];
+            for (start, end) in find_direct_child_blocks(source, "footprint") {
+                let node = konnect_sexp::parse_sexp(&source[start..end]).unwrap();
+                if node.head() != Some("property") {
+                    continue;
+                }
+                let Ok(field) = property_field(&node, at) else {
+                    continue;
+                };
+                let kind = FieldKind::parse(&field.name);
+                match kind.mandatory_slot(&mut footprint) {
+                    Some(slot) => *slot = Some(field),
+                    None => footprint
+                        .definition
+                        .as_mut()
+                        .unwrap()
+                        .items
+                        .push(konnect_ipc::builders::pack_any(&field, FIELD_TYPE)),
+                }
+            }
+            footprint
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn one_request_gives_the_same_fields_live_and_closed() {
+    use super::super::tests::{scene, Held};
+    let live = scene(Held::new(live_footprints(FIXTURE)));
+    let dir = tempfile::tempdir().unwrap();
+    let board = dir.path().join("closed.kicad_pcb");
+    std::fs::write(&board, FIXTURE).unwrap();
+    let other = dir.path().join("other.kicad_pcb");
+    let server = board_mock::spawn_kicad_holding_board(&other, |_| None);
+    let ctx = board_mock::ctx_talking_to(server.address().to_string());
+    let closed = |edits: Value| {
+        let args = json!({ "board": board.to_string_lossy(), "edits": edits });
+        let ctx = &ctx;
+        async move { handle_edit_footprint_fields(&args, ctx).await.unwrap() }
+    };
+
+    let request = json!([
+        { "reference": "R5", "field": "Reference", "text": "R50", "dx": 1 },
+        { "reference": "C10", "field": "Value", "text": "2u2" },
+        { "reference": "R5", "field": "MPN", "text": "NEW-MPN", "visible": false },
+        { "reference": "R5", "field": "Description", "text": "Probe description 134" }
+    ]);
+    let ipc = live.call(request.clone(), false).await;
+    let file = closed(request).await;
+    assert!(!ipc.is_error, "{:?}", ipc.content);
+    assert!(!file.is_error, "{:?}", file.content);
+    let (ipc, file) = (body(&ipc), body(&file));
+    assert_eq!(ipc["source"], "ipc");
+    assert_eq!(file["source"], "file");
+    assert_eq!(ipc["changed"], 4);
+    for key in ["changed", "edits", "board_only_warning"] {
+        assert_eq!(ipc[key], file[key], "{key}");
+    }
+
+    let refused = json!([
+        { "reference": "D1", "field": "Reference", "text": "" },
+        { "reference": "C13", "field": "Reference", "text": "C1" }
+    ]);
+    let ipc = live.call(refused.clone(), false).await;
+    let file = closed(refused).await;
+    assert_eq!(extract_error_kind(&ipc).as_deref(), Some("plan_blocked"));
+    assert_eq!(format!("{:?}", ipc.content), format!("{:?}", file.content));
+}
+
+#[test]
+fn an_unaddressable_or_padded_reference_is_refused_in_the_file() {
+    for text in ["REF**", " R50", "R50 "] {
+        assert_eq!(
+            refusal_codes(FIXTURE, &[with_text(0, "R5", "Reference", text)]),
+            ["invalid_value"],
+            "{text:?}"
+        );
+    }
+    let (updated, _) = plan(FIXTURE, &[with_text(0, "C10", "Value", " 2u2 ")]);
+    assert_eq!(field_text(&read(&updated, "C10", "Value")), " 2u2 ");
+}
+
+#[tokio::test]
+async fn unaddressable_references_write_nothing_in_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let board = dir.path().join("closed.kicad_pcb");
+    std::fs::write(&board, FIXTURE).unwrap();
+    let other = dir.path().join("other.kicad_pcb");
+    let server = board_mock::spawn_kicad_holding_board(&other, |_| None);
+    let ctx = board_mock::ctx_talking_to(server.address().to_string());
+    let args = json!({ "board": board.to_string_lossy(), "edits": [
+        { "reference": "R5", "field": "Reference", "text": "REF**" },
+        { "reference": "C10", "field": "Reference", "text": " C11" }
+    ]});
+    let result = handle_edit_footprint_fields(&args, &ctx).await.unwrap();
+    assert_eq!(extract_error_kind(&result).as_deref(), Some("plan_blocked"));
+    let text = format!("{:?}", result.content);
+    for reason in [
+        "edits[0] (R5): invalid_value",
+        "edits[1] (C10): invalid_value",
+    ] {
+        assert!(text.contains(reason), "{reason} missing from {text}");
+    }
+    assert_eq!(std::fs::read_to_string(&board).unwrap(), FIXTURE);
+}
+
+#[test]
+fn a_chain_in_the_file_names_each_footprint_by_its_reference_before_the_batch() {
+    let (updated, _) = plan(
+        FIXTURE,
+        &[
+            with_text(0, "R5", "Reference", "C10"),
+            with_text(1, "C10", "Reference", "C11"),
+        ],
+    );
+    let references: Vec<String> = footprint_blocks(&updated)
+        .unwrap()
+        .iter()
+        .map(|b| footprint_reference(&b.node).unwrap())
+        .collect();
+    assert_eq!(references, ["C10", "D15", "D1", "C11", "C13", "C1"]);
+}
+
+#[test]
+fn references_differing_only_in_case_do_not_conflict_in_the_file() {
+    let (updated, _) = plan(FIXTURE, &[with_text(0, "R5", "Reference", "c10")]);
+    assert_eq!(field_text(&read(&updated, "c10", "Reference")), "c10");
 }

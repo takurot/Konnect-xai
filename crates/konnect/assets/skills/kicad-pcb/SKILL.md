@@ -453,7 +453,14 @@ Common DRC errors and fixes:
 
 `edit_footprint_fields` edits `Reference`, `Value`, `Datasheet`,
 `Description` or a user field by its exact name (e.g. `MPN`; live this needs
-KiCad 10.0.8+). With the board open in KiCad it works live. When KiCad does
+KiCad 10.0.8+). Besides geometry it sets the field's `text`. A Reference
+must stay non-empty, not `REF**`, free of leading or trailing whitespace and
+unique on the board once the whole batch is applied (a swap in one batch is
+fine), and no text may hold control characters. Each edit names its
+footprint by its Reference before the batch (chain A to B, B to C: the
+second entry names B). Reference and Value text edits are board-only: Update
+PCB from Schematic is expected to restore the schematic's text (not
+verified), so change them in the schematic when the schematic should follow. With the board open in KiCad it works live. When KiCad does
 not hold the board and no editor lock is present, it rewrites the saved file
 instead (`source: "file"`, no KiCad undo; open the board afterwards to check).
 A lock file or a board seen live earlier in the session is refused as

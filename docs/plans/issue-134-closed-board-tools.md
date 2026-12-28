@@ -174,9 +174,8 @@ noted.
     `dry_run` returns the revision the file path would check, as the
     existing keys do. The acceptance list states both.
   - A warning in every response that changes Reference or Value. The edit is
-    board-only, and Update PCB from Schematic restores the schematic's text.
-    For Reference, KiCad matches footprints by `path`, so the schematic
-    reference comes back.
+    board-only, and Update PCB from Schematic is expected to restore the
+    schematic's text. That behavior was not measured, so the warning says so.
   - `edit_component` keeps its Value contract. Its description points to
     `edit_footprint_fields` for the other fields.
 - **Prerequisite measurement.** No one has measured how KiCad 10.0.8 handles
@@ -212,6 +211,152 @@ noted.
     to follow (see Q2).
   - The legacy `fp_text reference` form stays refused on the file path,
     while `edit_component` accepts the legacy Value form.
+
+#### Live field-text measurements (KiCad 10.0.8, 2026-12-28)
+
+This subsection records the prerequisite measurement above.
+
+**Setup.** KiCad 10.0.8 (`GetVersion` reports `10.0.8`, and so does
+`kicad-cli version`). A copy of `/Applications/KiCad/demos/ecc83/ecc83-pp.kicad_pcb`
+was opened in one standalone PCB Editor. Before opening, the copy gained two
+things on R1 (`R_Axial_DIN0207`, F.Cu, rotated -90°): a hidden user field
+`MPN` = `MPN-OLD-1`, and an `fp_text user "${VALUE}"` on F.Fab. The demo
+already has `fp_text user "${REFERENCE}"` on F.Fab. The API server was enabled
+in a private `KICAD_CONFIG_HOME` copy, so the user's preferences were not
+touched.
+
+**Path.** No Konnect tool changes field text today, so a throwaway probe did
+the work. It was a test file in `crates/konnect-ipc/tests/` that was never
+committed and was deleted after the run. The probe drives the real
+`KiCadIpcClient` the way `set_footprint_value` does. Each step reads R1 by
+KIID with `GetItems`, sets the text of one field on the `FootprintInstance`,
+and sends it with `UpdateItems` inside `BeginCommit`/`EndCommit(commit)`. The
+step then does the following:
+
+1. Reads R1 back by KIID.
+2. Reads the native bounding boxes of the `${REFERENCE}` and `${VALUE}` texts
+   with `GetBoundingBox` (item-only).
+3. Takes a `SaveDocumentToString` snapshot.
+4. Saves with `SaveDocument` and diffs the file on disk against the previous
+   save.
+
+Reference, Value, Datasheet and Description were set on the
+`FootprintInstance` fields 7 to 10 only. `MPN` was set on its `Field` item in
+`definition.items`. The `definition.*_field` copies arrive empty (`None`) and
+were left alone.
+
+| Step | Request | `UpdateItems` | Readback (by KIID) | `${...}` text follows | Saved file |
+|---|---|---|---|---|---|
+| a | Reference `R1` → `R1PROBEWIDE` | `ISC_OK`, echo equal | `R1PROBEWIDE`, exact | yes: `${REFERENCE}` box 2.20 → 10.68 mm long | only `(property "Reference" "R1PROBEWIDE"` changed |
+| b | Value `1.5K` → `2K2PROBEWIDE` | `ISC_OK` | exact | yes: `${VALUE}` box 3.63 → 11.63 mm | only the Value token changed |
+| c | `MPN` `MPN-OLD-1` → `MPN-NEW-134` | `ISC_OK` | exact | not applicable | only the `MPN` token changed |
+| d | Datasheet `""` → `https://example.com/ds134.pdf` | `ISC_OK` | exact | not applicable | only the Datasheet token changed |
+| e | Description `""` → `Probe description 134` | `ISC_OK` | exact | not applicable | only the Description token changed |
+| f | Reference → `R2`, which R2 already holds | `ISC_OK`, no warning | exact; the board lists `R2` twice | yes | `"R2"` written; `kicad-cli pcb export pos` lists two `R2` rows |
+| g | Reference → `""` | `ISC_OK` | `""` | yes (box shrinks to 0.53 × 0.45 mm) | `(property "Reference" ""`; pos export row has an empty Ref |
+| h1 | Reference → `R` U+0001 `X` | `ISC_OK` | exact | yes | raw byte 0x01 written inside the quotes; `kicad-cli` reloads it |
+| h2 | Reference → `R1` TAB `X` | `ISC_OK` | exact | yes | raw TAB written; reloads |
+| h3 | Reference → `R1` LF `X` | `ISC_OK` | exact | yes (box becomes two lines) | written escaped as `"R1\nX"`; reloads; the pos CSV row breaks across two lines |
+| i1 | Value → `""` | `ISC_OK` | `""` | yes | `(property "Value" ""` |
+| i2 | Value → `V` U+0007 `X` | `ISC_OK` | exact | yes | raw byte 0x07 written; reloads |
+| j | `MPN` → `""` | `ISC_OK` | `""` | not applicable | the property stays, as `(property "MPN" ""`; it is not removed |
+| k | Reference → `R1PROBEWIDE` again | `ISC_OK` | exact | yes | written |
+
+The "Saved file" column compares each save with the one before it. Every
+step from a to j changed exactly the one `property` line it targeted, and
+nothing else in the file. The first save rewrote the KiCad 9 demo in KiCad 10
+form. That is why step a is diffed against KiCad's own baseline save, not
+against the demo.
+
+**What this settles for the spec.**
+
+- **Live half.** Supported for all five kinds: Reference, Value, Datasheet,
+  Description, and an existing user field. KiCad 10.0.8 accepts each change,
+  the readback by KIID equals the request exactly, and the save writes exactly
+  that one `property` token. None of these fields needs
+  `unsupported_capability`.
+- **What KiCad does not check.** KiCad performs no validation on field text
+  over IPC. It silently accepts the following:
+  - a duplicate Reference;
+  - an empty Reference;
+  - an empty Value;
+  - control characters (SOH, TAB, BEL, LF).
+
+  It also saves and reloads all of them. The checks the plan assigns to
+  Konnect are therefore the only guard on both paths, and they must run
+  before the write:
+  - `reference_conflict`;
+  - `validate_value`, whose `char::is_control` refuses TAB and LF as well.
+- **Empty values.** Recommend refusing an empty Reference, which the plan
+  does not yet say. KiCad keeps it, and it yields an empty Ref in position
+  files. Clearing Datasheet, Description or a user field to `""` is a
+  legitimate edit and keeps the property. Whether an empty Value is allowed
+  is a product call for the user. KiCad accepts it.
+- **Readback rule.** KiCad did not normalize any text in this run. The
+  planned `ipc_outcome_unknown` on a readback mismatch stays as a guard, not
+  an expected path. The readback must find the footprint by KIID, not by
+  reference, because a Reference edit changes the key.
+- **`${REFERENCE}` and `${VALUE}`.** Texts that use these variables follow
+  the edit live. The saved file keeps the literal `${REFERENCE}`, as
+  expected. KiCad resolves the variable when it draws the text.
+
+**Not observed.**
+
+- GUI undo of a text edit.
+- How the canvas draws the text. The `${...}` result comes from bounding-box
+  lengths, not from a screenshot.
+- DRC or Update PCB from Schematic after a rename.
+- Non-ASCII text and leading or trailing spaces.
+- A locked footprint.
+- A footprint on B.Cu.
+- A user field on a footprint from a child sheet.
+- Setting `definition.*_field` in addition to the instance field. It was not
+  needed.
+
+#### Verification of #290 on a real KiCad 10.0.8
+
+**Setup.** On 2026-12-28, PR #290 head `9f1a6eb7` was checked against KiCad
+10.0.8. Both `kicad-cli version` and the `pcbnew.app` bundle report 10.0.8.
+The `konnect` binary was built from that head with
+`cargo build --locked -p konnect`. A Python driver spoke MCP to it over stdio
+and reused `Server` from `.claude/skills/verify/scripts/drive.py`, so each run
+had its own `HOME`, `KICAD_CONFIG_HOME` and `KONNECT_STATE_DIR`.
+
+The board was `ecc83-pp.kicad_pcb`, copied from the KiCad demos. Before
+opening, R1 in the copy gained a hidden user field `MPN` = `MPN-OLD-1`.
+
+For the live run, one PCB Editor was started with
+`open -n -a "PCB Editor.app" --env KICAD_CONFIG_HOME=<private copy, API server enabled>`
+and the driver got `KICAD_API_SOCKET=ipc:///tmp/kicad/api.sock`. After each
+edit the driver called `save_project` and diffed the save against the one
+before it. The baseline was KiCad's own save, made before the first edit.
+
+The closed run used a second fresh copy after KiCad had quit. There, the
+driver diffed the file itself after each edit.
+
+| Step | Live (`source: ipc`) | Closed (`source: file`) |
+|---|---|---|
+| Reference `R1` → `R1X` | accepted; `board_only_warning` ends "not verified"; save diff is only `(property "Reference" "R1X"` | same; `fallback_reason.kind: transport_unreachable`; file diff is only that token |
+| Value → `2K2` | accepted, warning present; only the Value token changed | same |
+| `MPN` → `MPN-NEW-134` | accepted, no warning; only the `MPN` token changed | same |
+| Datasheet `""` → URL | accepted; only the Datasheet token changed | same |
+| Description `""` → text | accepted; only the Description token changed | same |
+| Swap R2 ↔ R3 in one batch | accepted, warning present; exactly the two Reference tokens changed | same |
+| `kicad-cli pcb export pos` on the last save | `R1X,2K2`, and the R2 and R3 rows swapped positions and values | same |
+| Refuse duplicate `R2`, `""`, `REF**`, `" R1Y "`, `R` U+0001 `X`, Value `V` TAB `X` | each `plan_blocked` (`reference_conflict` or `invalid_value`); `get_component_list` unchanged; the next save is byte-identical | each `plan_blocked`; file bytes unchanged |
+
+Every acceptance line passed, and nothing differed from what the PR claims.
+
+The first live attempt called `save_project` with a `board` argument, which
+the tool does not take. That was a mistake in the driver, not in Konnect.
+Those edits were never saved. They were undone with `edit_footprint_fields`
+itself: one batch of five edits named R1 by its pre-batch Reference `R1X`,
+and a second batch swapped R2 and R3 back. The KiCad save made after that
+held R1's original Reference, Value and `MPN`, and the run above started
+from it.
+
+**Not observed.** GUI undo, how the canvas draws the new text, DRC, and
+Update PCB from Schematic after a rename.
 
 ### Slice 3: `place_component` takes the schematic Value (medium, about 300 to 500 lines)
 
@@ -310,3 +455,15 @@ noted.
 `tool-directory.md` (slices 1 to 3), `docs/API_MIGRATIONS.md` (slice 3, and
 slice 1 if a tool is reclassified), and the `kicad-pcb` skill asset if it
 describes Value or Reference editing.
+
+## Decisions after the live measurement (slice 2)
+
+KiCad 10.0.8 validates none of these edits, so Konnect's checks are the only guard on both paths.
+
+- All five field kinds (Reference, Value, Datasheet, Description, existing user fields) are supported live and on the file path. None needs `unsupported_capability`.
+- Required checks on both paths: `reference_conflict` (batch-final evaluation, as above) and `validate_value` (control characters, including TAB and LF).
+- An empty Reference is refused (`invalid_value`). KiCad accepts it, but it breaks the position file and the BOM.
+- An empty Value is allowed, because `validate_value` and the existing `edit_component` Value path allow it today, and changing that is outside this slice.
+- Clearing Datasheet, Description or a user field to an empty string is allowed and keeps the property.
+- The live readback finds the footprint by KIID, not by reference, because a Reference edit changes the lookup key.
+- Not observed, so not claimed: GUI undo, what the canvas draws, DRC, Update PCB from Schematic after a rename, non-ASCII text, locked or B.Cu or child-sheet footprints. The PR states them as unverified.

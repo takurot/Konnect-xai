@@ -14,6 +14,7 @@
 
 use super::*;
 use crate::tools::pcb_components::{at_components, check_single_board_form, footprint_reference};
+use crate::tools::pcb_saved_reads::leading_tokens;
 use konnect_sexp::geometry::{board_to_footprint_local, fmt_mm, transform_pad};
 use konnect_sexp::writer::{apply_edits, find_direct_child_blocks};
 use konnect_sexp::{SexpEdit, SexpNode};
@@ -309,6 +310,18 @@ fn rewrite_property(
     eol: &str,
 ) -> Result<String, String> {
     let mut edits = Vec::new();
+    if field_text(before) != field_text(after) {
+        let (start, end) = leading_tokens(property, 3)
+            .get(2)
+            .copied()
+            .filter(|(start, _)| property[*start..].starts_with('"'))
+            .ok_or("the field's text is not a quoted string")?;
+        edits.push(SexpEdit::replace(
+            start,
+            end,
+            konnect_sexp::quoted(field_text(after)),
+        ));
+    }
     let (was, now) = (attributes_of(before), attributes_of(after));
     let angle = now.angle.as_ref().map_or(0.0, |a| a.value_degrees);
     let moved = position_of(before) != position_of(after);
@@ -599,6 +612,21 @@ pub(super) fn plan_file(
             });
         }
     }
+    let board: Vec<(&str, String)> = blocks
+        .iter()
+        .map(|b| {
+            (
+                b.node.find_str("uuid").unwrap_or(""),
+                footprint_reference(&b.node).unwrap_or_default(),
+            )
+        })
+        .collect();
+    refusals.extend(reference_conflicts(
+        board
+            .iter()
+            .map(|(id, reference)| (*id, reference.as_str())),
+        &planned,
+    ));
     if !refusals.is_empty() {
         return Err(FilePlanError::Refused(refusals));
     }

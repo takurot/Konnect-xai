@@ -63,6 +63,7 @@ const EDIT_KEYS: &[&str] = &[
     "width_mm",
     "thickness_mm",
     "layer",
+    "text",
 ];
 
 const CHANGE_KEYS: &[&str] = &[
@@ -76,19 +77,29 @@ const CHANGE_KEYS: &[&str] = &[
     "width_mm",
     "thickness_mm",
     "layer",
+    "text",
 ];
+
+const BOARD_ONLY_WARNING: &str = "Reference and Value text edits change the board only. KiCad's \
+     Update PCB from Schematic is expected to restore the schematic's text; not verified.";
 
 pub(crate) fn tool() -> ToolDef {
     tool!(
         "edit_footprint_fields",
-        "Move, rotate, resize, hide or re-layer the text of placed footprints' fields \
-         (Reference, Value, Datasheet, Description or a user field by name) without moving the \
-         footprints, e.g. to clear silk_overlap / silk_over_copper / silk_edge_clearance DRC \
-         warnings. With the board open in KiCad the whole batch is one KiCad undo step and the \
-         result comes from a fresh read after the commit ('source': 'ipc'). When KiCad does not \
-         hold the board and the saved file is safe to edit, the saved file is edited directly in \
-         one atomic write ('source': 'file', with 'fallback_reason'); reload it in KiCad \
-         afterwards. Coordinates are absolute board millimetres (within 1 nm on the file path); \
+        "Set the 'text' of placed footprints' fields (Reference, Value, Datasheet, Description \
+         or an existing user field by name), or move, rotate, resize, hide or re-layer that text \
+         without moving the footprints, e.g. to clear silk_overlap / silk_over_copper / \
+         silk_edge_clearance DRC warnings. A 'text' with control characters, an empty Reference, \
+         a 'REF**' or whitespace-padded Reference, or a Reference another footprint would also \
+         carry once the whole batch is applied (reference_conflict; a swap is fine) is refused. \
+         Each edit names its footprint by its Reference before the batch, so in a chain A to B, \
+         B to C the second entry names B. Reference and Value text edits are board-only: Update \
+         PCB from Schematic is expected to restore the schematic's text; not verified \
+         ('board_only_warning'). With the board open in KiCad the whole batch is one KiCad undo \
+         step and the result comes from a fresh read after the commit ('source': 'ipc'). When \
+         KiCad does not hold the board and the saved file is safe to edit, the saved file is \
+         edited directly in one atomic write ('source': 'file', with 'fallback_reason'); reload \
+         it in KiCad afterwards. Coordinates are absolute board millimetres (within 1 nm on the file path); \
          'rotation' is the absolute text angle as KiCad stores it. 'layer' may only be the \
          silkscreen or fabrication layer of the footprint's own side. Locked footprints and, \
          live, footprints with a component class or a units block (which KiCad's API would \
@@ -120,7 +131,8 @@ pub(crate) fn tool() -> ToolDef {
                             "height_mm": { "type": "number", "exclusiveMinimum": 0 },
                             "width_mm": { "type": "number", "exclusiveMinimum": 0 },
                             "thickness_mm": { "type": "number", "exclusiveMinimum": 0, "description": "Stroke width; at most a quarter of the smaller text dimension; not for bold text" },
-                            "layer": { "type": "string", "enum": ["F.SilkS", "F.Fab", "B.SilkS", "B.Fab"] }
+                            "layer": { "type": "string", "enum": ["F.SilkS", "F.Fab", "B.SilkS", "B.Fab"] },
+                            "text": { "type": "string", "description": "New text of the field; no control characters, and a Reference must stay non-empty and unique" }
                         },
                         "required": ["reference", "field"],
                         "additionalProperties": false
@@ -288,6 +300,7 @@ struct FieldEdit {
     width_mm: Option<f64>,
     thickness_mm: Option<f64>,
     layer: Option<String>,
+    text: Option<String>,
 }
 
 fn parse_edits(args: &Value) -> Result<Vec<FieldEdit>, CallToolResult> {
@@ -316,6 +329,10 @@ fn parse_edits(args: &Value) -> Result<Vec<FieldEdit>, CallToolResult> {
     Ok(edits)
 }
 
+fn addressable_reference(reference: &str) -> bool {
+    !reference.trim().is_empty() && reference != "REF**"
+}
+
 fn parse_edit(index: usize, value: &Value) -> Result<FieldEdit, CallToolResult> {
     let key = |name: &str| format!("edits[{index}].{name}");
     let Some(object) = value.as_object() else {
@@ -326,7 +343,7 @@ fn parse_edit(index: usize, value: &Value) -> Result<FieldEdit, CallToolResult> 
     }
     let reference =
         match object.get("reference").and_then(Value::as_str) {
-            Some(r) if !r.trim().is_empty() && r != "REF**" => r.to_string(),
+            Some(r) if addressable_reference(r) => r.to_string(),
             Some(_) => return Err(invalid_arg(
                 &key("reference"),
                 "must name a placed footprint; an empty or 'REF**' reference cannot be addressed",
@@ -406,6 +423,11 @@ fn parse_edit(index: usize, value: &Value) -> Result<FieldEdit, CallToolResult> 
                     "must be F.SilkS, F.Fab, B.SilkS or B.Fab",
                 ))
             }
+        },
+        text: match object.get("text") {
+            None => None,
+            Some(Value::String(t)) => Some(t.clone()),
+            Some(_) => return Err(invalid_arg(&key("text"), "must be a string")),
         },
     };
     if edit.x.is_some() && edit.dx.is_some() {
@@ -502,6 +524,14 @@ fn reference_of(footprint: &FootprintInstance) -> &str {
         .and_then(|t| t.text.as_ref())
         .map(|t| t.text.as_str())
         .unwrap_or("")
+}
+
+fn field_text(field: &Field) -> &str {
+    field
+        .text
+        .as_ref()
+        .and_then(|t| t.text.as_ref())
+        .map_or("", |t| t.text.as_str())
 }
 
 fn kiid_of(footprint: &FootprintInstance) -> Option<&str> {
@@ -661,6 +691,12 @@ fn plan_edits(
             });
         }
     }
+    refusals.extend(reference_conflicts(
+        footprints
+            .iter()
+            .map(|fp| (kiid_of(fp).unwrap_or(""), reference_of(fp))),
+        &planned,
+    ));
     if refusals.is_empty() {
         Ok(planned)
     } else {
@@ -669,9 +705,12 @@ fn plan_edits(
 }
 
 /// The field as it will be written: `field` with every requested property
-/// set and everything else (text, justification, mirroring, keep-upright,
-/// bold, italic, knockout, KIIDs) untouched.
+/// set and everything else (justification, mirroring, keep-upright, bold,
+/// italic, knockout, KIIDs) untouched.
 fn apply_edit(field: &Field, edit: &FieldEdit) -> Result<Field, (&'static str, String)> {
+    if let Some(text) = &edit.text {
+        check_text(&edit.kind, text)?;
+    }
     let mut field = field.clone();
     if let Some(visible) = edit.visible {
         field.visible = visible;
@@ -687,6 +726,9 @@ fn apply_edit(field: &Field, edit: &FieldEdit) -> Result<Field, (&'static str, S
         .text
         .as_mut()
         .ok_or(("missing_field", "the field carries no text".to_string()))?;
+    if let Some(new_text) = &edit.text {
+        text.text = new_text.clone();
+    }
 
     let out_of_range = || {
         (
@@ -757,6 +799,94 @@ fn apply_edit(field: &Field, edit: &FieldEdit) -> Result<Field, (&'static str, S
         }
     }
     Ok(field)
+}
+
+/// KiCad stores any text over IPC and in the file, including control
+/// characters and an empty Reference (measured on 10.0.8), so this is the only
+/// guard on both paths.
+fn check_text(kind: &FieldKind, text: &str) -> Result<(), (&'static str, String)> {
+    crate::tools::pcb_saved_reads::validate_value(text).map_err(|reason| {
+        (
+            "invalid_value",
+            format!("the {} text {reason}", kind.name()),
+        )
+    })?;
+    if *kind != FieldKind::Reference {
+        return Ok(());
+    }
+    if !addressable_reference(text) {
+        return Err((
+            "invalid_value",
+            "a Reference cannot be empty or 'REF**'; position files and the BOM would carry it \
+             and no later edit could address the footprint"
+                .into(),
+        ));
+    }
+    if text.trim() != text {
+        return Err((
+            "invalid_value",
+            "a Reference cannot have leading or trailing whitespace; it would not match the \
+             trimmed reference"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// `reference_conflict` for every Reference rename in `planned` whose new
+/// reference another top-level footprint would also carry once the whole
+/// batch is applied. `board` lists each footprint as (id, reference).
+fn reference_conflicts<'a>(
+    board: impl IntoIterator<Item = (&'a str, &'a str)>,
+    planned: &'a [Planned],
+) -> Vec<Refusal> {
+    let renames: Vec<&Planned> = planned
+        .iter()
+        .filter(|p| p.kind == FieldKind::Reference && field_text(&p.before) != field_text(&p.after))
+        .collect();
+    let renamed: BTreeMap<&str, &str> = renames
+        .iter()
+        .map(|p| (p.kiid.as_str(), field_text(&p.after)))
+        .collect();
+    let mut carriers: BTreeMap<&str, usize> = BTreeMap::new();
+    for (id, reference) in board {
+        *carriers
+            .entry(renamed.get(id).copied().unwrap_or(reference))
+            .or_default() += 1;
+    }
+    renames
+        .into_iter()
+        .filter_map(|p| {
+            let reference = field_text(&p.after);
+            let count = carriers.get(reference).copied().unwrap_or(0);
+            (count > 1).then(|| Refusal {
+                index: p.index,
+                reference: p.reference.clone(),
+                code: "reference_conflict",
+                detail: format!(
+                    "{count} footprints would carry the reference {reference:?} after this \
+                     batch; references must be unique on the board"
+                ),
+            })
+        })
+        .collect()
+}
+
+fn changes_board_only_text(planned: &[Planned]) -> bool {
+    planned.iter().any(|p| {
+        matches!(p.kind, FieldKind::Reference | FieldKind::Value)
+            && field_text(&p.before) != field_text(&p.after)
+    })
+}
+
+fn with_board_only_warning(
+    mut body: Map<String, Value>,
+    planned: &[Planned],
+) -> Map<String, Value> {
+    if changes_board_only_text(planned) {
+        body.insert("board_only_warning".into(), json!(BOARD_ONLY_WARNING));
+    }
+    body
 }
 
 // ─── Loss diagnostics ─────────────────────────────────────────────────────────
@@ -1066,6 +1196,9 @@ fn run_live(
     let footprints = read_footprints(client, &document)?;
     let source = client.save_document_to_string_in(document.clone())?;
     let blocked = field_edit_loss_diagnostics(&source)?;
+    // Reference uniqueness is judged on this preflight read only: commit_edits
+    // and the readback re-check just the edited footprints, so another editor's
+    // rename in between is not caught.
     let planned = match plan_edits(&footprints, &blocked, edits) {
         Ok(planned) => planned,
         Err(refusals) => return Ok(LiveOutcome::Blocked(refusals)),
@@ -1348,7 +1481,8 @@ fn live_result(board: &std::path::Path, outcome: LiveOutcome) -> CallToolResult 
         LiveOutcome::DryRun(planned) => {
             let changed = planned.iter().filter(|p| p.changed).count();
             let entries = planned.iter().map(|p| edit_entry(p, &p.after)).collect();
-            let mut body = summary(board, "ipc", entries, changed);
+            let mut body =
+                with_board_only_warning(summary(board, "ipc", entries, changed), &planned);
             body.insert("dry_run".into(), json!(true));
             CallToolResult::json(&Value::Object(body))
         }
@@ -1386,7 +1520,8 @@ fn live_result(board: &std::path::Path, outcome: LiveOutcome) -> CallToolResult 
                     edit_entry(plan, &field)
                 })
                 .collect();
-            let mut body = summary(board, "ipc", entries, changed);
+            let mut body =
+                with_board_only_warning(summary(board, "ipc", entries, changed), &planned);
             body.insert(
                 "undo".into(),
                 json!("One KiCad undo step reverses the whole batch."),
@@ -1436,7 +1571,7 @@ fn run_file(
     };
     let changed = planned.iter().filter(|p| p.changed).count();
     let entries = planned.iter().map(|p| edit_entry(p, &p.after)).collect();
-    let mut body = summary(board, "file", entries, changed);
+    let mut body = with_board_only_warning(summary(board, "file", entries, changed), &planned);
     body.insert("fallback_reason".into(), reason.evidence());
     body.insert("warning".into(), json!(reason.warning()));
     if dry_run {
