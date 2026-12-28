@@ -217,6 +217,32 @@ fn warnings(response: &Value) -> String {
     response["warnings"].to_string()
 }
 
+/// `written` is `original` with one run of whole lines inserted, and that run
+/// is exactly `count` hierarchical labels. Returns the run.
+fn inserted_labels(original: &str, written: &str, count: usize) -> String {
+    let common = original
+        .bytes()
+        .zip(written.bytes())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let prefix = original[..common].rfind('\n').map_or(0, |at| at + 1);
+    let suffix = original.len() - prefix;
+    assert!(
+        written.ends_with(&original[prefix..]),
+        "the original bytes survive around one inserted run of whole lines"
+    );
+    let inserted = &written[prefix..written.len() - suffix];
+    let wrapped = konnect_sexp::parse_sexp(&format!("(inserted\n{inserted})")).unwrap();
+    let konnect_sexp::SexpNode::List(children) = &wrapped else {
+        panic!("not a list")
+    };
+    assert_eq!(children.len(), count + 1, "only the new blocks: {inserted}");
+    assert!(children[1..]
+        .iter()
+        .all(|child| child.get(0).and_then(|n| n.as_str()) == Some("hierarchical_label")));
+    inserted.to_owned()
+}
+
 // ─── Registration ──────────────────────────────────────────────────────────
 
 #[test]
@@ -256,30 +282,11 @@ async fn twenty_six_point_labels_land_in_one_write_and_keep_every_other_byte() {
     );
 
     let written = read(&path);
-    let common = original
-        .bytes()
-        .zip(written.bytes())
-        .take_while(|(a, b)| a == b)
-        .count();
-    let prefix = original[..common].rfind('\n').map_or(0, |at| at + 1);
-    let suffix = original.len() - prefix;
-    assert!(
-        written.ends_with(&original[prefix..]),
-        "the original bytes survive around one inserted run of whole lines"
-    );
-    let inserted = &written[prefix..written.len() - suffix];
-    let wrapped = konnect_sexp::parse_sexp(&format!("(inserted\n{inserted})")).unwrap();
-    let konnect_sexp::SexpNode::List(children) = &wrapped else {
-        panic!("not a list")
-    };
-    assert_eq!(children.len(), 27, "only the 26 new blocks are inserted");
+    let inserted = inserted_labels(&original, &written, 26);
     assert!(
         inserted.starts_with("\t(hierarchical_label \"SIG0\"\n\t\t(shape input)\n"),
         "KiCad's layout, the name on the opening line: {inserted}"
     );
-    assert!(children[1..]
-        .iter()
-        .all(|child| child.get(0).and_then(|n| n.as_str()) == Some("hierarchical_label")));
 
     let labels = hier_labels(&written);
     assert_eq!(labels.len(), 27, "the existing SHEET_NET label is kept");
@@ -390,372 +397,45 @@ async fn the_same_call_twice_writes_nothing_the_second_time() {
     }
 }
 
-// ─── A4: refusals ───────────────────────────────────────────────────────────
-
 #[tokio::test]
-async fn every_malformed_item_is_listed_and_nothing_is_written() {
+async fn a_rerun_that_turns_the_label_is_refused_not_reported_present() {
+    // R2 pin 1 points up, so `auto` does not write the 180 that `left` asks for.
     let (_dir, path) = fixture(&sheet(&base_items()));
-    let response = refused(
+    let first = added(
         &path,
         json!({ "labels": [
-            { "name": "BOTH", "x": 1.27, "y": 1.27, "reference": "R2", "pin_number": "1" },
-            { "name": "NEITHER" },
-            { "name": "HALF", "x": 1.27 },
-            { "name": "KEY", "x": 1.27, "y": 1.27, "colour": "red" },
-            { "name": "SHAPE", "x": 1.27, "y": 1.27, "shape": "round" },
-            { "name": "   ", "x": 1.27, "y": 1.27 },
-            { "name": "A\nB", "x": 1.27, "y": 1.27 },
-            { "name": "D[0..7]", "x": 1.27, "y": 1.27 },
-            { "name": " LEAD", "x": 1.27, "y": 1.27 },
-            { "name": "TRAIL ", "x": 1.27, "y": 1.27 },
-            { "name": "ROT", "reference": "R2", "pin_number": "1", "rotation": 90 },
-            { "name": "DIR", "reference": "R2", "pin_number": "1", "direction": "sideways" },
-            { "name": "OK", "x": 2.54, "y": 2.54 },
-            "not an object",
+            { "name": "A", "reference": "R2", "pin_number": "1" },
+            { "name": "B", "x": 50.8, "y": 50.8, "rotation": 90 },
         ]}),
-        "invalid_argument",
-        &[
-            (0, "invalid_item"),
-            (1, "invalid_item"),
-            (2, "invalid_item"),
-            (3, "invalid_item"),
-            (4, "invalid_item"),
-            (5, "invalid_item"),
-            (6, "invalid_item"),
-            (7, "invalid_item"),
-            (8, "invalid_item"),
-            (9, "invalid_item"),
-            (10, "invalid_item"),
-            (11, "invalid_item"),
-            (13, "invalid_item"),
-        ],
     )
     .await;
-    assert!(
-        response["error"]["field"]
-            .as_str()
-            .unwrap()
-            .starts_with("labels[0]"),
-        "{response}"
-    );
-    let failures = response["outcome"]["failures"].to_string();
-    assert!(
-        failures.contains("colour"),
-        "the unknown key is named: {failures}"
-    );
-}
-
-#[tokio::test]
-async fn call_level_arguments_are_checked_by_the_handler() {
-    let (_dir, path) = fixture(&sheet(&base_items()));
-    for (args, field) in [
-        (json!({ "labels": [] }), "labels"),
-        (json!({ "labels": "x" }), "labels"),
-        (json!({}), "labels"),
+    let stored = |i: usize| {
+        format!(
+            "rotation {}",
+            first["labels"][i]["rotation"].as_f64().unwrap()
+        )
+    };
+    assert_ne!(stored(0), "rotation 180", "{first}");
+    for (item, stored) in [
         (
-            json!({ "labels": [{ "name": "A", "x": 1.27, "y": 1.27 }], "allow_join": "yes" }),
-            "allow_join",
+            json!({ "name": "A", "reference": "R2", "pin_number": "1", "direction": "left" }),
+            stored(0),
+        ),
+        (
+            json!({ "name": "B", "x": 50.8, "y": 50.8, "rotation": 180 }),
+            stored(1),
         ),
     ] {
-        let before = read(&path);
-        let result = call(&path, args.clone()).await;
-        let response = body(&result);
-        assert!(result.is_error, "{args}");
-        assert_eq!(response["error"]["kind"], "invalid_argument", "{response}");
-        assert_eq!(response["error"]["field"], field, "{response}");
-        assert_eq!(read(&path), before);
+        let response = refused(
+            &path,
+            json!({ "labels": [item] }),
+            "plan_blocked",
+            &[(0, "plan_blocked")],
+        )
+        .await;
+        let message = response["outcome"]["failures"][0]["message"].to_string();
+        assert!(message.contains(&stored), "the file's rotation: {message}");
     }
-    let (_dir, board) = fixture_named(&sheet(&base_items()), "b.kicad_pcb");
-    let result = call(
-        &board,
-        json!({ "labels": [{ "name": "A", "x": 1.27, "y": 1.27 }] }),
-    )
-    .await;
-    assert_eq!(
-        body(&result)["error"]["field"],
-        "schematic",
-        "{}",
-        body(&result)
-    );
-}
-
-#[tokio::test]
-async fn a_missing_reference_or_pin_refuses_the_batch() {
-    let (_dir, path) = fixture(&sheet(&base_items()));
-    refused(
-        &path,
-        json!({ "labels": [
-            { "name": "A", "reference": "R2", "pin_number": "1" },
-            { "name": "B", "reference": "R99", "pin_number": "1" },
-            { "name": "C", "reference": "R3", "pin_number": "9" },
-        ]}),
-        "plan_blocked",
-        &[(1, "not_found"), (2, "not_found")],
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn duplicate_names_in_one_batch_are_refused_through_slash_spellings() {
-    let (_dir, path) = fixture(&sheet(&base_items()));
-    let response = refused(
-        &path,
-        json!({ "labels": [
-            { "name": "A/B", "x": 50.8, "y": 50.8 },
-            { "name": "OTHER", "x": 50.8, "y": 55.88 },
-            { "name": "A{slash}B", "x": 50.8, "y": 60.96 },
-        ]}),
-        "plan_blocked",
-        &[(0, "plan_blocked"), (2, "plan_blocked")],
-    )
-    .await;
-    assert_eq!(response["error"]["operation"], TOOL, "{response}");
-}
-
-#[tokio::test]
-async fn an_existing_hierarchical_label_of_the_name_blocks_the_item() {
-    let mut items = base_items();
-    items.push(hierarchical("IFACE", "input", 50.8, 50.8, "h-1"));
-    let (_dir, path) = fixture(&sheet(&items));
-    let response = refused(
-        &path,
-        json!({ "labels": [{ "name": "IFACE", "x": 63.5, "y": 50.8 }] }),
-        "plan_blocked",
-        &[(0, "plan_blocked")],
-    )
-    .await;
-    assert!(response.to_string().contains("h-1"), "{response}");
-    refused(
-        &path,
-        json!({ "labels": [{ "name": "IFACE", "shape": "output", "x": 50.8, "y": 50.8 }] }),
-        "plan_blocked",
-        &[(0, "plan_blocked")],
-    )
-    .await;
-    let response = added(
-        &path,
-        json!({ "labels": [{ "name": "IFACE", "x": 50.8, "y": 50.8 }] }),
-    )
-    .await;
-    assert_eq!(response["labels"][0]["status"], "already_present");
-    assert_eq!(response["labels"][0]["uuid"], "h-1");
-}
-
-#[tokio::test]
-async fn two_items_on_one_point_are_refused_including_stacked_pins() {
-    // R5 pin 2 and R6 pin 1 share (177.8, 105.41).
-    let mut items = base_items();
-    items.push(resistor_at("R5", 177.8, 101.6));
-    items.push(resistor_at("R6", 177.8, 109.22));
-    let (_dir, path) = fixture(&sheet(&items));
-    refused(
-        &path,
-        json!({ "labels": [
-            { "name": "A", "x": 50.8, "y": 50.8 },
-            { "name": "B", "x": 50.8, "y": 50.8 },
-        ]}),
-        "plan_blocked",
-        &[(0, "plan_blocked"), (1, "plan_blocked")],
-    )
-    .await;
-    refused(
-        &path,
-        json!({ "labels": [
-            { "name": "A", "reference": "R5", "pin_number": "2" },
-            { "name": "B", "reference": "R6", "pin_number": "1" },
-        ]}),
-        "plan_blocked",
-        &[(0, "plan_blocked"), (1, "plan_blocked")],
-    )
-    .await;
-    let response = added(
-        &path,
-        json!({ "labels": [{ "name": "A", "reference": "R5", "pin_number": "2" }] }),
-    )
-    .await;
-    assert_eq!(response["labels"][0]["x"], 177.8);
-    assert_eq!(response["labels"][0]["y"], 105.41);
-    assert_eq!(
-        hier_labels(&read(&path)).len(),
-        1,
-        "one label serves both pins"
-    );
-}
-
-// ─── A5: joins ──────────────────────────────────────────────────────────────
-
-#[tokio::test]
-async fn a_name_already_used_by_a_local_label_on_another_net_is_a_join() {
-    let (_dir, path) = fixture(&sheet(&base_items()));
-    let args = json!({ "labels": [{ "name": "SIG", "reference": "R2", "pin_number": "1" }] });
-    let response = refused(
-        &path,
-        args.clone(),
-        "would_join_nets",
-        &[(0, "would_join_nets")],
-    )
-    .await;
-    assert!(
-        response["error"]["nets"].to_string().contains("SIG"),
-        "{response}"
-    );
-    let message = response["outcome"]["failures"][0]["message"].to_string();
-    assert!(
-        message.contains("R1 pin 1") && message.contains("R2 pin 1"),
-        "{message}"
-    );
-
-    let mut allowed = args;
-    allowed["allow_join"] = json!(true);
-    let response = added(&path, allowed).await;
-    assert_eq!(response["added_count"], 1);
-    assert_eq!(response["joins"].as_array().unwrap().len(), 1, "{response}");
-}
-
-#[tokio::test]
-async fn a_pin_whose_net_already_carries_another_name_is_a_join() {
-    let (_dir, path) = fixture(&sheet(&base_items()));
-    let response = refused(
-        &path,
-        json!({ "labels": [{ "name": "DATA", "reference": "R1", "pin_number": "1" }] }),
-        "would_join_nets",
-        &[(0, "would_join_nets")],
-    )
-    .await;
-    let nets = response["error"]["nets"].to_string();
-    assert!(nets.contains("SIG") && nets.contains("DATA"), "{nets}");
-    let response = added(
-        &path,
-        json!({ "labels": [{ "name": "DATA", "reference": "R1", "pin_number": "1" }], "allow_join": true }),
-    )
-    .await;
-    assert!(
-        !response["joins"].as_array().unwrap().is_empty(),
-        "{response}"
-    );
-}
-
-#[tokio::test]
-async fn the_same_name_already_on_the_anchor_net_is_not_a_join() {
-    let (_dir, path) = fixture(&sheet(&base_items()));
-    let response = added(
-        &path,
-        json!({ "labels": [{ "name": "SIG", "reference": "R1", "pin_number": "1" }] }),
-    )
-    .await;
-    assert_eq!(response["joins"], json!([]), "{response}");
-    assert_eq!(response["added_count"], 1);
-}
-
-#[tokio::test]
-async fn a_point_on_a_wire_joins_that_wire_net() {
-    // Mid-span of R1's wire, which carries SIG.
-    let (_dir, path) = fixture(&sheet(&base_items()));
-    refused(
-        &path,
-        json!({ "labels": [{ "name": "DATA", "x": 101.6, "y": 93.98 }] }),
-        "would_join_nets",
-        &[(0, "would_join_nets")],
-    )
-    .await;
-    added(
-        &path,
-        json!({ "labels": [{ "name": "DATA", "x": 101.6, "y": 93.98 }], "allow_join": true }),
-    )
-    .await;
-
-    // An unnamed wire: the label names it, so the wire's pin is now on it.
-    let mut items = base_items();
-    items.push(wire(127.0, 97.79, 127.0, 88.9, "w-R2"));
-    let (_dir, path) = fixture(&sheet(&items));
-    let response = added(
-        &path,
-        json!({ "labels": [{ "name": "NEW", "x": 127.0, "y": 93.98 }] }),
-    )
-    .await;
-    assert!(!warnings(&response).contains("dangling"), "{response}");
-    refused(
-        &path,
-        json!({ "labels": [{ "name": "OTHER", "reference": "R2", "pin_number": "1" }] }),
-        "would_join_nets",
-        &[(0, "would_join_nets")],
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn two_new_names_on_one_unnamed_net_are_a_join() {
-    // R2 pin 1 and R3 pin 1 on one wire, and a wire end above R2.
-    let mut items = base_items();
-    items.push(wire(127.0, 97.79, 152.4, 97.79, "w-R2-R3"));
-    items.push(wire(127.0, 97.79, 127.0, 88.9, "w-R2-up"));
-    let (_dir, path) = fixture(&sheet(&items));
-    refused(
-        &path,
-        json!({ "labels": [
-            { "name": "A", "reference": "R2", "pin_number": "1" },
-            { "name": "B", "reference": "R3", "pin_number": "1" },
-        ]}),
-        "would_join_nets",
-        &[(0, "would_join_nets"), (1, "would_join_nets")],
-    )
-    .await;
-    refused(
-        &path,
-        json!({ "labels": [
-            { "name": "A", "x": 127.0, "y": 88.9 },
-            { "name": "B", "reference": "R3", "pin_number": "1" },
-        ]}),
-        "would_join_nets",
-        &[(0, "would_join_nets"), (1, "would_join_nets")],
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn a_power_symbol_name_on_another_net_is_a_join_and_a_warning_when_allowed() {
-    let mut items = base_items();
-    items.push(power("#PWR01", "GND", 76.2, 120.0));
-    let (_dir, path) = fixture(&sheet(&items));
-    let args = json!({ "labels": [{ "name": "GND", "reference": "R2", "pin_number": "2" }] });
-    refused(
-        &path,
-        args.clone(),
-        "would_join_nets",
-        &[(0, "would_join_nets")],
-    )
-    .await;
-    let mut allowed = args;
-    allowed["allow_join"] = json!(true);
-    let response = added(&path, allowed).await;
-    assert!(warnings(&response).contains("power symbol"), "{response}");
-}
-
-// ─── A6: a mixed batch writes nothing ───────────────────────────────────────
-
-#[tokio::test]
-async fn a_valid_item_next_to_a_refused_one_is_not_written() {
-    let (_dir, path) = fixture(&sheet(&base_items()));
-    refused(
-        &path,
-        json!({ "labels": [
-            { "name": "A", "reference": "R2", "pin_number": "1" },
-            { "name": "DATA", "reference": "R1", "pin_number": "1" },
-        ]}),
-        "would_join_nets",
-        &[(1, "would_join_nets")],
-    )
-    .await;
-    refused(
-        &path,
-        json!({ "labels": [
-            { "name": "A", "reference": "R2", "pin_number": "1" },
-            { "name": "B", "reference": "R99", "pin_number": "1" },
-        ]}),
-        "plan_blocked",
-        &[(1, "not_found")],
-    )
-    .await;
 }
 
 // ─── A7: names are escaped and read back exactly ───────────────────────────
@@ -955,6 +635,15 @@ fn the_additions_only_variant_reports_merges_and_nothing_else() {
     let fewer = SheetNets::of(&sheet(&base[..2])).unwrap();
     assert!(merges_from_additions(&before, &fewer).is_err());
 }
+
+#[path = "sch_hier_labels_refusal_tests.rs"]
+mod refusals;
+
+#[path = "sch_hier_labels_join_tests.rs"]
+mod joins;
+
+#[path = "sch_hier_labels_splice_tests.rs"]
+mod splice;
 
 // ─── A11: KiCad's netlister is the oracle ──────────────────────────────────
 

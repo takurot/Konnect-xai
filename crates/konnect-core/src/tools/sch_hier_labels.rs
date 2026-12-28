@@ -44,8 +44,8 @@ pub(super) fn tool() -> ToolDef {
          item is listed in outcome.failures, and nothing is written. Repeating the call is a \
          no-op (status already_present). Refused: two items with one name or on one point, \
          and a name that an existing hierarchical label already has elsewhere on the sheet or \
-         with another shape (also after that label was moved by hand: drop the item or move \
-         the label back). A label that joins nets is refused with would_join_nets unless \
+         with another shape or rotation (also after that label was moved by hand: drop the \
+         item or move the label back). A label that joins nets is refused with would_join_nets unless \
          allow_join is true, then listed in joins: a name that a local or global label or a \
          power symbol already gives another net on this sheet (labelling an unnamed pin net \
          SIG while a local SIG sits elsewhere joins the two), or a net that would carry two \
@@ -150,6 +150,7 @@ struct Existing {
     shape: String,
     x: f64,
     y: f64,
+    rotation: f64,
     uuid: String,
 }
 
@@ -157,7 +158,7 @@ fn existing_labels(tree: &SexpNode) -> Vec<Existing> {
     tree.find_all("hierarchical_label")
         .into_iter()
         .filter_map(|node| {
-            let (x, y, _) = konnect_sexp::schematic::parse_at(node)?;
+            let (x, y, rotation) = konnect_sexp::schematic::parse_at(node)?;
             Some(Existing {
                 name: node.get(1)?.as_str()?.to_owned(),
                 shape: node
@@ -168,6 +169,7 @@ fn existing_labels(tree: &SexpNode) -> Vec<Existing> {
                     .to_owned(),
                 x,
                 y,
+                rotation: rotation.rem_euclid(360.0),
                 uuid: node.find_str("uuid").unwrap_or_default().to_owned(),
             })
         })
@@ -191,6 +193,18 @@ impl Failures {
 
     fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+
+    fn contains(&self, index: usize) -> bool {
+        self.0.contains_key(&index)
+    }
+
+    fn merge(&mut self, other: Failures) {
+        for (index, (kind, reasons)) in other.0 {
+            for reason in reasons {
+                self.add(index, &kind, reason);
+            }
+        }
     }
 
     fn reasons(&self) -> Vec<String> {
@@ -296,10 +310,11 @@ fn check_duplicates(planned: &mut [PlannedLabel], existing: &[Existing], failure
             .iter()
             .filter(|e| analysis_net_name(&e.name) == key)
             .collect();
-        if let Some(present) = same_name
-            .iter()
-            .find(|e| coincident((e.x, e.y), (label.x, label.y)) && e.shape == label.shape)
-        {
+        if let Some(present) = same_name.iter().find(|e| {
+            coincident((e.x, e.y), (label.x, label.y))
+                && e.shape == label.shape
+                && e.rotation == label.rotation
+        }) {
             label.existing = true;
             label.uuid = present.uuid.clone();
             continue;
@@ -309,13 +324,15 @@ fn check_duplicates(planned: &mut [PlannedLabel], existing: &[Existing], failure
                 label.index,
                 "plan_blocked",
                 format!(
-                    "hierarchical label '{}' (uuid {}) already exists at ({}, {}) with shape {}; \
-                     this tool does not move or reshape it, so drop the item or edit the label",
+                    "hierarchical label '{}' (uuid {}) already exists at ({}, {}) with shape {} \
+                     and rotation {}; this tool does not move, reshape or turn it, so drop the \
+                     item or edit the label",
                     e.name,
                     e.uuid,
                     round6(e.x),
                     round6(e.y),
-                    e.shape
+                    e.shape,
+                    e.rotation
                 ),
             );
         }
@@ -341,53 +358,42 @@ pub(crate) fn add_hierarchical_labels(
     let mut failures = Failures::default();
     let mut planned = place(&request.items, &tree, &mut failures);
     check_duplicates(&mut planned, &existing_labels(&tree), &mut failures);
-    if !failures.is_empty() {
-        let refusal = plan_blocked(failures.reasons());
-        return Ok(outcome::refuse_batch(
-            &refusal,
-            failures.into_items(),
-            requested,
-            path,
-        ));
-    }
+    // The join guard reads the items that passed the plan checks, so a call
+    // refused for both reasons lists both.
     let new: Vec<PlannedLabel> = planned
         .iter()
-        .filter(|label| !label.existing)
+        .filter(|label| !label.existing && !failures.contains(label.index))
         .cloned()
         .collect();
+    let mut staged = None;
+    if !new.is_empty() {
+        let candidate = insert_before_close(before, &blocks(before, &new))?;
+        match join_guard(before, &candidate, &new) {
+            Ok((guard, after)) => staged = Some((candidate, guard, after)),
+            Err(reason) => {
+                let mut reasons = failures.reasons();
+                reasons.push(reason);
+                let refusal = plan_blocked(reasons);
+                let items = failures.into_items();
+                return Ok(outcome::refuse_batch(&refusal, items, requested, path));
+            }
+        }
+    }
+    if !failures.is_empty() {
+        if let Some((_, guard, _)) = staged.filter(|_| !request.allow_join) {
+            failures.merge(guard.failures);
+        }
+        let refusal = plan_blocked(failures.reasons());
+        let items = failures.into_items();
+        return Ok(outcome::refuse_batch(&refusal, items, requested, path));
+    }
     let mut result = BatchOutcome::new(requested);
     result.applied = (0..requested).collect();
-    if new.is_empty() {
+    let Some((candidate, guard, after)) = staged else {
         return Ok(respond(path, &planned, Vec::new(), Vec::new(), &result));
-    }
-
-    let candidate = insert_before_close(before, &blocks(before, &new))?;
-    let (guard, after) = match join_guard(before, &candidate, &new) {
-        Ok(found) => found,
-        Err(reason) => {
-            let refusal = plan_blocked(vec![reason]);
-            return Ok(outcome::refuse_batch(&refusal, Vec::new(), requested, path));
-        }
     };
     if !guard.failures.is_empty() && !request.allow_join {
-        let reasons = guard.failures.reasons();
-        let message = format!(
-            "{OPERATION} wrote nothing: {}; set allow_join: true to join the nets explicitly",
-            reasons.join("; ")
-        );
-        let refusal = CallToolResult::error_kind(
-            ToolErrorKind::WouldJoinNets {
-                nets: guard.nets.into_iter().collect(),
-                at: guard.at,
-            },
-            message,
-        );
-        return Ok(outcome::refuse_batch(
-            &refusal,
-            guard.failures.into_items(),
-            requested,
-            path,
-        ));
+        return Ok(refuse_joins(guard, requested, path));
     }
     check_plan(before, &candidate, &new)?;
     let warnings = warnings(path, &tree, &after, &new);
@@ -399,6 +405,22 @@ pub(crate) fn add_hierarchical_labels(
         return Ok(BatchOutcome::new(requested).uncertain(uncertain, path));
     }
     Ok(respond(path, &planned, warnings, guard.joins, &result))
+}
+
+fn refuse_joins(guard: Guard, requested: usize, path: &Path) -> CallToolResult {
+    let reasons = guard.failures.reasons();
+    let message = format!(
+        "{OPERATION} wrote nothing: {}; set allow_join: true to join the nets explicitly",
+        reasons.join("; ")
+    );
+    let refusal = CallToolResult::error_kind(
+        ToolErrorKind::WouldJoinNets {
+            nets: guard.nets.into_iter().collect(),
+            at: guard.at,
+        },
+        message,
+    );
+    outcome::refuse_batch(&refusal, guard.failures.into_items(), requested, path)
 }
 
 fn plan_blocked(reasons: Vec<String>) -> CallToolResult {
@@ -433,9 +455,13 @@ fn respond(
     outcome::batch_result(body, result, path, outcome::SAVED_FILE)
 }
 
-/// The new labels as file text, in the file's own indentation.
+/// The new labels as file text, in the file's own indentation and line ending.
 fn blocks(before: &str, new: &[PlannedLabel]) -> String {
     let indent = cse::sexp::writer::detect_indent(before);
+    let eol = match before.find('\n') {
+        Some(at) if before[..at].ends_with('\r') => "\r\n",
+        _ => "\n",
+    };
     new.iter()
         .map(|planned| {
             let mut label = cse::HierarchicalLabel {
@@ -454,9 +480,9 @@ fn blocks(before: &str, new: &[PlannedLabel]) -> String {
             // it on the opening line.
             let head = lines.next().unwrap_or_default();
             let name = lines.next().unwrap_or_default().trim_start();
-            let mut block = format!("{indent}{head} {name}\n");
+            let mut block = format!("{indent}{head} {name}{eol}");
             for line in lines {
-                block.push_str(&format!("{indent}{line}\n"));
+                block.push_str(&format!("{indent}{line}{eol}"));
             }
             block
         })
