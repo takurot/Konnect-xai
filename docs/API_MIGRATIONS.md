@@ -3,6 +3,31 @@
 Konnect's tool schemas are public API. This file records intentional argument
 removals and the supported replacement workflow.
 
+## Unreleased: set footprint field text (#134)
+
+`edit_footprint_fields` accepts a new per-edit key, `text`: the new text of
+the named field (Reference, Value, Datasheet, Description or an existing user
+field). It works live and on a closed board, alone or together with the
+geometry keys, and the response already reported each field's `text` in
+`before` and `after`. Existing calls are unchanged.
+
+`text` is refused, and nothing is written, when it is not a string, when it
+contains a control character (TAB and LF included), when it would leave a
+Reference empty, or when another footprint would carry the same Reference
+once the whole batch is applied (`reference_conflict`, exact and
+case-sensitive; swapping two references in one batch is allowed). An empty
+Value, Datasheet, Description or user field is allowed and keeps the
+property. On a closed board a field still saved in the legacy `fp_text` form
+is refused as before. Repeating the current text writes nothing.
+
+A response that changes a Reference or Value carries `board_only_warning`:
+the edit is on the board only, and KiCad's Update PCB from Schematic puts the
+schematic's text back. Use it for a Reference rename only when that is what
+you want, or re-annotate the schematic instead.
+
+`edit_component` keeps its Value-only contract; its description now points
+to `edit_footprint_fields` for the other fields.
+
 ## Unreleased: live-only tools say so first (#134)
 
 No argument or response changes. Every tool registered as live-only now serves
