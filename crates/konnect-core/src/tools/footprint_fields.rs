@@ -80,9 +80,8 @@ const CHANGE_KEYS: &[&str] = &[
     "text",
 ];
 
-const BOARD_ONLY_WARNING: &str = "Reference and Value text edits change the board only: KiCad's \
-     Update PCB from Schematic puts the schematic's text back (it matches footprints by their \
-     schematic path, so a renamed Reference reverts too).";
+const BOARD_ONLY_WARNING: &str = "Reference and Value text edits change the board only. KiCad's \
+     Update PCB from Schematic is expected to restore the schematic's text; not verified.";
 
 pub(crate) fn tool() -> ToolDef {
     tool!(
@@ -91,9 +90,11 @@ pub(crate) fn tool() -> ToolDef {
          or an existing user field by name), or move, rotate, resize, hide or re-layer that text \
          without moving the footprints, e.g. to clear silk_overlap / silk_over_copper / \
          silk_edge_clearance DRC warnings. A 'text' with control characters, an empty Reference, \
-         or a Reference another footprint would also carry once the whole batch is applied \
-         (reference_conflict; a swap is fine) is refused. Reference and Value text edits are \
-         board-only: Update PCB from Schematic restores the schematic's text \
+         a 'REF**' or whitespace-padded Reference, or a Reference another footprint would also \
+         carry once the whole batch is applied (reference_conflict; a swap is fine) is refused. \
+         Each edit names its footprint by its Reference before the batch, so in a chain A to B, \
+         B to C the second entry names B. Reference and Value text edits are board-only: Update \
+         PCB from Schematic is expected to restore the schematic's text; not verified \
          ('board_only_warning'). With the board open in KiCad the whole batch is one KiCad undo \
          step and the result comes from a fresh read after the commit ('source': 'ipc'). When \
          KiCad does not hold the board and the saved file is safe to edit, the saved file is \
@@ -328,6 +329,10 @@ fn parse_edits(args: &Value) -> Result<Vec<FieldEdit>, CallToolResult> {
     Ok(edits)
 }
 
+fn addressable_reference(reference: &str) -> bool {
+    !reference.trim().is_empty() && reference != "REF**"
+}
+
 fn parse_edit(index: usize, value: &Value) -> Result<FieldEdit, CallToolResult> {
     let key = |name: &str| format!("edits[{index}].{name}");
     let Some(object) = value.as_object() else {
@@ -338,7 +343,7 @@ fn parse_edit(index: usize, value: &Value) -> Result<FieldEdit, CallToolResult> 
     }
     let reference =
         match object.get("reference").and_then(Value::as_str) {
-            Some(r) if !r.trim().is_empty() && r != "REF**" => r.to_string(),
+            Some(r) if addressable_reference(r) => r.to_string(),
             Some(_) => return Err(invalid_arg(
                 &key("reference"),
                 "must name a placed footprint; an empty or 'REF**' reference cannot be addressed",
@@ -806,11 +811,22 @@ fn check_text(kind: &FieldKind, text: &str) -> Result<(), (&'static str, String)
             format!("the {} text {reason}", kind.name()),
         )
     })?;
-    if *kind == FieldKind::Reference && text.trim().is_empty() {
+    if *kind != FieldKind::Reference {
+        return Ok(());
+    }
+    if !addressable_reference(text) {
         return Err((
             "invalid_value",
-            "a Reference cannot be empty; position files and the BOM would carry an empty \
-             reference"
+            "a Reference cannot be empty or 'REF**'; position files and the BOM would carry it \
+             and no later edit could address the footprint"
+                .into(),
+        ));
+    }
+    if text.trim() != text {
+        return Err((
+            "invalid_value",
+            "a Reference cannot have leading or trailing whitespace; it would not match the \
+             trimmed reference"
                 .into(),
         ));
     }
@@ -1180,6 +1196,9 @@ fn run_live(
     let footprints = read_footprints(client, &document)?;
     let source = client.save_document_to_string_in(document.clone())?;
     let blocked = field_edit_loss_diagnostics(&source)?;
+    // Reference uniqueness is judged on this preflight read only: commit_edits
+    // and the readback re-check just the edited footprints, so another editor's
+    // rename in between is not caught.
     let planned = match plan_edits(&footprints, &blocked, edits) {
         Ok(planned) => planned,
         Err(refusals) => return Ok(LiveOutcome::Blocked(refusals)),

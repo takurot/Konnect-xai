@@ -1307,6 +1307,9 @@ fn the_schema_advertises_exactly_the_accepted_edit_keys() {
     assert_eq!(item["properties"]["text"]["type"], "string");
     assert!(CHANGE_KEYS.contains(&"text"));
     assert!(tool().description.contains("'text'"));
+    let description = tool().description;
+    assert!(description.contains("not verified"), "{description}");
+    assert!(description.contains("before the batch"), "{description}");
 }
 
 #[test]
@@ -1430,7 +1433,7 @@ async fn a_reference_text_edit_is_one_commit_read_back_by_kiid() {
     assert!(
         body["board_only_warning"]
             .as_str()
-            .is_some_and(|w| w.contains("Update PCB from Schematic")),
+            .is_some_and(|w| w.contains("Update PCB from Schematic") && w.contains("not verified")),
         "{body}"
     );
     let held = scene.held();
@@ -1601,4 +1604,105 @@ async fn repeating_the_current_text_commits_nothing() {
     let held = scene.held();
     assert_eq!(held.count("BeginCommit"), 0);
     assert!(held.updated.is_empty());
+}
+
+#[test]
+fn an_unaddressable_or_padded_reference_is_refused() {
+    let board = board_with_mpn();
+    let none = BTreeMap::new();
+    for text in ["REF**", " R6", "R6 ", " R6 "] {
+        let refusals = plan_edits(
+            &board,
+            &none,
+            &[with_text(0, "R5", FieldKind::Reference, text)],
+        )
+        .expect_err(&format!("Reference {text:?} must be refused"));
+        assert_eq!(codes(&refusals), ["invalid_value"], "{text:?}");
+    }
+    for kind in [FieldKind::Value, mpn()] {
+        let planned = plan_edits(&board, &none, &[with_text(0, "R5", kind.clone(), " 4k7 ")])
+            .unwrap_or_else(|r| panic!("a padded {kind:?} is kept as given: {r:?}"));
+        assert_eq!(field_text(&planned[0].after), " 4k7 ");
+    }
+}
+
+#[tokio::test]
+async fn unaddressable_references_write_nothing_live() {
+    let scene = scene(Held::new(ten_resistors()));
+    let result = scene
+        .call(
+            json!([
+                { "reference": "R1", "field": "Reference", "text": "REF**" },
+                { "reference": "R2", "field": "Reference", "text": "R20 " }
+            ]),
+            false,
+        )
+        .await;
+    assert_eq!(extract_error_kind(&result).as_deref(), Some("plan_blocked"));
+    let text = format!("{:?}", result.content);
+    for reason in [
+        "edits[0] (R1): invalid_value",
+        "edits[1] (R2): invalid_value",
+    ] {
+        assert!(text.contains(reason), "{reason} missing from {text}");
+    }
+    let held = scene.held();
+    assert_eq!(held.count("BeginCommit"), 0);
+    assert!(held.updated.is_empty());
+}
+
+#[tokio::test]
+async fn a_padded_value_is_committed_as_given() {
+    let scene = scene(Held::new(ten_resistors()));
+    let result = scene
+        .call(
+            json!([{ "reference": "R3", "field": "Value", "text": " 4k7 " }]),
+            false,
+        )
+        .await;
+    assert!(!result.is_error, "{:?}", result.content);
+    assert_eq!(
+        field_text(&scene.by_id("R3-id").value_field.unwrap()),
+        " 4k7 "
+    );
+}
+
+#[tokio::test]
+async fn a_chain_names_each_footprint_by_its_reference_before_the_batch() {
+    let scene = scene(Held::new(ten_resistors()));
+    let result = scene
+        .call(
+            json!([
+                { "reference": "R1", "field": "Reference", "text": "R2" },
+                { "reference": "R2", "field": "Reference", "text": "R11" }
+            ]),
+            false,
+        )
+        .await;
+    assert!(!result.is_error, "{:?}", result.content);
+    assert_eq!(scene.held().updated, [2]);
+    assert_eq!(reference_of(&scene.by_id("R1-id")), "R2");
+    assert_eq!(reference_of(&scene.by_id("R2-id")), "R11");
+}
+
+#[test]
+fn renaming_onto_a_reference_the_board_already_doubles_is_a_conflict() {
+    let mut board = ten_resistors();
+    let mut second = footprint("R2", true, 200);
+    second.id = Some(ct::Kiid {
+        value: "R2-second-id".into(),
+    });
+    board.push(second);
+    let refusals = plan_edits(
+        &board,
+        &BTreeMap::new(),
+        &[with_text(0, "R1", FieldKind::Reference, "R2")],
+    )
+    .unwrap_err();
+    assert_eq!(codes(&refusals), ["reference_conflict"]);
+    assert!(
+        refusals[0].detail.starts_with('3'),
+        "{}",
+        refusals[0].detail
+    );
 }
