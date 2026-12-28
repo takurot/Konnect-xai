@@ -445,10 +445,17 @@ fn blocks(before: &str, new: &[PlannedLabel]) -> String {
                 raw_sub_nodes: Vec::new(),
             };
             label.set_rotation(planned.rotation);
-            cse::sexp::writer::write_with_indent(&label.to_sexp(), &indent)
-                .lines()
-                .map(|line| format!("{indent}{line}\n"))
-                .collect::<String>()
+            let written = cse::sexp::writer::write_with_indent(&label.to_sexp(), &indent);
+            let mut lines = written.lines();
+            // The model writer puts the name on a line of its own; KiCad keeps
+            // it on the opening line.
+            let head = lines.next().unwrap_or_default();
+            let name = lines.next().unwrap_or_default().trim_start();
+            let mut block = format!("{indent}{head} {name}\n");
+            for line in lines {
+                block.push_str(&format!("{indent}{line}\n"));
+            }
+            block
         })
         .collect()
 }

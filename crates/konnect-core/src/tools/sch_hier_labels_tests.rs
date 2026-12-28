@@ -273,6 +273,10 @@ async fn twenty_six_point_labels_land_in_one_write_and_keep_every_other_byte() {
         panic!("not a list")
     };
     assert_eq!(children.len(), 27, "only the 26 new blocks are inserted");
+    assert!(
+        inserted.starts_with("\t(hierarchical_label \"SIG0\"\n\t\t(shape input)\n"),
+        "KiCad's layout, the name on the opening line: {inserted}"
+    );
     assert!(children[1..]
         .iter()
         .all(|child| child.get(0).and_then(|n| n.as_str()) == Some("hierarchical_label")));
