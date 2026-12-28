@@ -366,10 +366,10 @@ and Windows servers do not.
 | `list_symbols_in_library` | List all symbol names defined in a `.kicad_sym` library file. |
 | `register_symbol_library` | Register an existing `.kicad_sym` file (absolute path) in the KiCAD global or project symbol table; `project` is the `.kicad_pro` or its directory. Reports `inserted`/`unchanged`/`updated`; a nickname bound to another URI fails with `state: "conflict"` and the table's `uri`. Set `replace_existing` to update a stale URI in place while preserving entry metadata. |
 | `list_symbol_libraries` | List all registered symbol libraries (global and/or project). |
-| `search_symbols` | Search for symbols across all registered libraries by name or keyword. |
+| `search_symbols` | Search combined and split symbol libraries by name or `ki_keywords`. |
 | `list_library_footprints` | List all footprints in a specific registered library (`.pretty` directory). |
 | `get_footprint_info` | Return detailed information about a footprint. Set `include_graphics` (and optionally `graphics_layer`) to inspect supported top-level primitives, geometry, stroke, fill, and item IDs. |
-| `search_footprints` | Search for footprints across all registered libraries by name or keyword. |
+| `search_footprints` | Search registered footprint libraries by name or `tags`. |
 | `get_symbol_info` | Return detailed information about a schematic symbol: pins, properties, description. |
 
 ---
