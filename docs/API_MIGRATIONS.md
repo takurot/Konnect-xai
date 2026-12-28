@@ -21,9 +21,11 @@ read.
 
 The response gains `value_source`: `argument`, `schematic` or `library`.
 `library` means the library name was kept, and comes with `value_warning`
-saying why: no sibling schematic, no symbol with that reference, or a
-netlist export or parse that failed (kicad-cli missing, the export taking
-longer than 60 seconds, or a duplicate reference in the schematic). Placement
+saying why: no sibling schematic, a schematic path that is not valid UTF-8,
+no symbol with that reference, a schematic Value that is empty or contains a
+control character, or a netlist export or parse that failed (kicad-cli
+missing, the export taking longer than 60 seconds, or a duplicate reference
+in the schematic). Placement
 itself still succeeds in each of these cases.
 
 Each placement without `value` now runs one `kicad-cli sch export netlist`

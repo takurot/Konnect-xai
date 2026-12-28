@@ -221,6 +221,74 @@ async fn a_duplicate_schematic_reference_falls_back_with_the_parse_error() {
 }
 
 #[tokio::test]
+async fn a_schematic_value_with_a_control_character_keeps_the_library_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let board = project(dir.path(), "sheet_pin_edges", Some("(kicad_sch)"));
+    let unwritable = CHILD_SHEET_NETLIST.replace("(value \"10k\")", "(value \"10k\t1%\")");
+    let (cli, _) = netlist_cli(dir.path(), &unwritable);
+
+    let placed = place(context(&cli, String::new()), &board, "R1").await;
+
+    assert_eq!(placed["value_source"], "library", "{placed}");
+    assert!(
+        placed["value_warning"]
+            .as_str()
+            .is_some_and(|warning| warning.contains("schematic Value of R1 cannot be written")),
+        "{placed}"
+    );
+    assert_eq!(saved_value(&board, "R1").as_deref(), Some(LIBRARY_NAME));
+}
+
+#[tokio::test]
+async fn an_empty_schematic_value_keeps_the_library_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let board = project(dir.path(), "sheet_pin_edges", Some("(kicad_sch)"));
+    let empty = CHILD_SHEET_NETLIST.replace("(value \"10k\")", "(value \"\")");
+    let (cli, _) = netlist_cli(dir.path(), &empty);
+
+    let placed = place(context(&cli, String::new()), &board, "R1").await;
+
+    assert_eq!(placed["value_source"], "library", "{placed}");
+    assert!(
+        placed["value_warning"]
+            .as_str()
+            .is_some_and(|warning| warning.contains("schematic Value of R1 is empty")),
+        "{placed}"
+    );
+    assert_eq!(saved_value(&board, "R1").as_deref(), Some(LIBRARY_NAME));
+}
+
+/// macOS file systems refuse non-UTF-8 names, so the board and its
+/// schematic cannot exist; the guard must therefore run before the
+/// schematic lookup for this to reach it.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_non_utf8_board_path_falls_back_without_running_kicad_cli() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (cli, calls) = netlist_cli(dir.path(), CHILD_SHEET_NETLIST);
+    let board = dir
+        .path()
+        .join(std::ffi::OsStr::from_bytes(b"board-\xff.kicad_pcb"));
+
+    let resolved = resolve(
+        &cli.to_string_lossy(),
+        &board,
+        "R1",
+        None,
+        Duration::from_secs(10),
+    )
+    .await;
+
+    let PlacementValue::Library { warning } = resolved else {
+        panic!("expected the library fallback, got {resolved:?}");
+    };
+    assert!(warning.contains("not valid UTF-8"), "{warning}");
+    assert!(!calls.exists());
+}
+
+#[tokio::test]
 async fn a_missing_kicad_cli_falls_back_with_a_warning() {
     let dir = tempfile::tempdir().unwrap();
     let board = project(dir.path(), "sheet_pin_edges", Some("(kicad_sch)"));

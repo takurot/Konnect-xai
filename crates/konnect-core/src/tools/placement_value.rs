@@ -49,6 +49,12 @@ pub(super) async fn resolve(
         return PlacementValue::Argument(value);
     }
     let schematic = board.with_extension("kicad_sch");
+    if schematic.to_str().is_none() {
+        return library(format!(
+            "the schematic path {} is not valid UTF-8, so kicad-cli cannot be given it; the footprint's library name was used as the Value",
+            schematic.display()
+        ));
+    }
     if !schematic.is_file() {
         return library(format!(
             "no schematic at {}; the footprint's library name was used as the Value",
@@ -69,6 +75,11 @@ pub(super) async fn resolve(
             schematic.display()
         ));
     };
+    if value.is_empty() {
+        return library(format!(
+            "the schematic Value of {reference} is empty; the footprint's library name was used as the Value"
+        ));
+    }
     match super::pcb_saved_reads::validate_value(value) {
         Ok(()) => PlacementValue::Schematic(value.clone()),
         Err(reason) => library(format!(
@@ -88,6 +99,12 @@ async fn exported_values(
 ) -> anyhow::Result<HashMap<String, String>> {
     let staged = tempfile::tempdir()?;
     let netlist = staged.path().join("components.net");
+    if netlist.to_str().is_none() {
+        anyhow::bail!(
+            "the temporary netlist path {} is not valid UTF-8",
+            netlist.display()
+        );
+    }
     tokio::time::timeout(
         limit,
         super::cli::export_netlist(cli, schematic, &netlist, "kicadsexpr"),
