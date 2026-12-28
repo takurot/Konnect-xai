@@ -34,3 +34,14 @@ fixture values, not calculated by the classifier under test. Each call checks
 that both input files remain byte-identical. The original mismatching record
 must be checked before KiCad resaves it: this validation does not reconstruct
 intent after KiCad has already moved a pin and merged its nets.
+
+## `r1_10k.net` (#134)
+
+A real `kicad-cli sch export netlist --format kicadsexpr` export (KiCad
+10.0.8, 2026-12-28) of a copy of this pair in which the child's `R1` has
+Value `10k` and Footprint `Resistor_SMD:R_0805_2012Metric`. `R2` keeps Value
+`R` and an empty Footprint. Both references exist only in the `/child/`
+sheet instance. The only edit to the export is the top-level `(source …)`
+path, replaced by the bare file name. The `place_component` tests use it as
+the output of a fake kicad-cli. The ignored real-KiCad test applies the same
+two edits to the committed pair and runs the real export.
