@@ -174,9 +174,8 @@ noted.
     `dry_run` returns the revision the file path would check, as the
     existing keys do. The acceptance list states both.
   - A warning in every response that changes Reference or Value. The edit is
-    board-only, and Update PCB from Schematic restores the schematic's text.
-    For Reference, KiCad matches footprints by `path`, so the schematic
-    reference comes back.
+    board-only, and Update PCB from Schematic is expected to restore the
+    schematic's text. That behavior was not measured, so the warning says so.
   - `edit_component` keeps its Value contract. Its description points to
     `edit_footprint_fields` for the other fields.
 - **Prerequisite measurement.** No one has measured how KiCad 10.0.8 handles
