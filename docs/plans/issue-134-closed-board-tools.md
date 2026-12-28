@@ -411,3 +411,15 @@ against the demo.
 `tool-directory.md` (slices 1 to 3), `docs/API_MIGRATIONS.md` (slice 3, and
 slice 1 if a tool is reclassified), and the `kicad-pcb` skill asset if it
 describes Value or Reference editing.
+
+## Decisions after the live measurement (slice 2)
+
+KiCad 10.0.8 validates none of these edits, so Konnect's checks are the only guard on both paths.
+
+- All five field kinds (Reference, Value, Datasheet, Description, existing user fields) are supported live and on the file path. None needs `unsupported_capability`.
+- Required checks on both paths: `reference_conflict` (batch-final evaluation, as above) and `validate_value` (control characters, including TAB and LF).
+- An empty Reference is refused (`invalid_value`). KiCad accepts it, but it breaks the position file and the BOM.
+- An empty Value is allowed, because `validate_value` and the existing `edit_component` Value path allow it today, and changing that is outside this slice.
+- Clearing Datasheet, Description or a user field to an empty string is allowed and keeps the property.
+- The live readback finds the footprint by KIID, not by reference, because a Reference edit changes the lookup key.
+- Not observed, so not claimed: GUI undo, what the canvas draws, DRC, Update PCB from Schematic after a rename, non-ASCII text, locked or B.Cu or child-sheet footprints. The PR states them as unverified.
