@@ -177,13 +177,16 @@ touch that file.
      hierarchical label per name is one sheet pin; a fan-out inside the
      child uses local labels of the same name (`batch_connect_to_net`).
    - An existing hierarchical label of that name at the planned point
-     (coincident within `COINCIDENT_TOLERANCE`) with the same shape:
-     `AlreadyPresent`, no write for that item. This makes the same call twice
-     a no-op.
+     (coincident within `COINCIDENT_TOLERANCE`) with the same shape and the
+     same rotation (normalised to 0/90/180/270): `AlreadyPresent`, no write
+     for that item. This makes the same call twice a no-op, and the
+     `already_present` entry's rotation is the file's.
    - An existing hierarchical label of that name elsewhere on the sheet, or at
-     the planned point with another shape: `plan_blocked` naming its uuid and
-     position. Changing an existing label's shape or position is out of
-     scope. Cost, stated in the tool description: after a user moves an
+     the planned point with another shape or rotation: `plan_blocked` naming
+     its uuid, position, shape and rotation. Changing an existing label's
+     shape, position or rotation is out of scope, so a re-run with another
+     `rotation` or `direction` is refused rather than reported present with a
+     rotation the file does not hold. Cost, stated in the tool description: after a user moves an
      interface label by hand, re-running the original call is refused rather
      than a no-op; the caller drops that item or moves the label back.
    - Two items whose planned points coincide: `plan_blocked` (two labels on
@@ -194,12 +197,19 @@ touch that file.
    top-level kind is `plan_blocked` (`operation:
    "batch_add_hierarchical_labels"`, one reason per failing item), built
    with the same `PlanBlocked` kind `sch_field_edit::plan_blocked` uses.
-   When every failure is a join (step 6), the top-level kind is
-   `would_join_nets` instead, with the union of `nets` and `at`, so a caller
+   The join guard (step 6) runs on the items that pass steps 2 and 3, so its
+   failures are listed next to theirs in the same refusal; an item that
+   failed step 2 or 3 has no join check. When every failure is a join, the
+   top-level kind is `would_join_nets` instead, with the union of `nets` and `at`, so a caller
    can retry with `allow_join` without parsing reasons.
-5. Candidate: `Schematic::from_source(path, content)`, then for each `New`
-   item `add_hierarchical_label(name, shape, x, y)` and `set_rotation`, in
-   item order. `to_source()` is the candidate. When every item is
+5. Candidate: each `New` item is written as a block in KiCad's layout, in
+   the file's indentation and line ending (CRLF stays CRLF), and spliced in
+   with `insert_before_close` before the first top-level symbol. A sheet with
+   no top-level symbol gets the blocks before the root's closing paren,
+   after `sheet_instances` and `embedded_fonts`; kicad-cli 10.0.8 loads that
+   (`sch upgrade --force` exit 0, the label kept and moved by KiCad's own
+   save; ERC reports it, so it is not dropped), measured and pinned by the
+   ignored test `kicad_loads_labels_spliced_into_a_symbolless_crlf_sheet`. When every item is
    `AlreadyPresent`, skip to the response with `written: false`.
 6. Net-join guard (#22), on the before source and the candidate, skipped
    when `allow_join` is true. Both checks read the analysis graph that
@@ -359,8 +369,9 @@ committed):
   `outcome.failures` with the expected kind: malformed item (both anchors,
   neither, `x` without `y`, unknown key, bad shape, blank or control-character
   name, bus name), missing reference or pin, duplicate name in the batch,
-  existing hierarchical label of that name elsewhere or with another shape,
-  two items on one point. Several bad items in one call are all listed.
+  existing hierarchical label of that name elsewhere or with another shape
+  or rotation, two items on one point. Several bad items in one call are all
+  listed, a join next to a plan failure included.
 - A5: joins are refused with `would_join_nets` and the file is unchanged:
   a name already used by a local label on another net of the sheet; a pin
   whose net already carries another label name; a point on a wire that
@@ -418,7 +429,10 @@ and small hand-written sheets for join cases:
    - a name in `{slash}` form: stored as given, equal to `A/B` for
      duplicates;
    - the `SexpNode::Str` writer round trip: names with `"`, `\`, non-ASCII
-     parse back through `parse_sexp` to the same string.
+     parse back through `parse_sexp` to the same string;
+   - splicing into a CRLF sheet (no bare LF afterwards), a sheet without a
+     trailing newline, and a sheet without a top-level symbol that ends in
+     `embedded_fonts`: every other byte kept, the blocks parse.
 6. Negative controls after Green: disable the merge check (A5 first case
    fails), the alias check (A5 second case and the two-names case fail),
    the in-batch duplicate check, the already-present no-op (A3 fails), the
