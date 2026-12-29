@@ -60,3 +60,13 @@ kicad-cli fp upgrade --force --output up.pretty Lib.pretty
 Exit code 0, and the upgraded file is byte-identical to Konnect's output, so
 KiCad keeps every edited clause where Konnect wrote it. The fixture is that
 upgraded file. SHA-256 (first 16): `af18d1617c9e8d03`.
+
+## Drill on a pad without a hole
+
+Measured for the second P1a review, with the same headless KiCad 10.0.8
+command and no fixture kept. A hand-written footprint with
+`(pad "1" smd rect … (drill 0.6) (layers …))`, and another with a `connect`
+pad carrying the same drill, both upgraded with exit code 0, and KiCad wrote
+both pads without `(drill …)`. A `thru_hole` pad in the same file kept its
+`(drill 0.6)`. `edit_footprint_pad` therefore refuses `drill` on `smd` and
+`connect` pads instead of adding a drill KiCad discards.

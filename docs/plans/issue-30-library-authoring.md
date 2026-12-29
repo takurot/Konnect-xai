@@ -103,6 +103,9 @@ that only appear in Konnect-authored test text do not count.
 | `(drill oval W H)` | Observed: kept by headless KiCad 10.0.8 `fp upgrade --force`, `pad_drill_shapes_kicad10.kicad_mod` | P1a (measured) |
 | `(drill oval W H (offset X Y))`, `(drill D (offset X Y))` | Observed: kept, with the offset nested inside `drill` on its own line, same fixture | P1a (measured) |
 | `(offset X Y)` as a direct pad child, outside `drill` | Rejected: the same command refuses the footprint, exit 2 ("cannot load library") | P1a (measured) |
+| `(drill D)` on an `smd` or `connect` pad | Dropped: headless `fp upgrade --force` exits 0 and writes the pad without it; a `thru_hole` control keeps it. `edit_footprint_pad` refuses `drill` on such pads | P1a (measured) |
+| Pad child order `at size rect_delta drill property layers remove_unused_layers keep_end_layers roundrect_rratio chamfer_ratio chamfer die_length solder_mask_margin solder_paste_margin solder_paste_margin_ratio clearance zone_connect thermal_bridge_width thermal_bridge_angle thermal_gap options primitives teardrops tenting uuid` | Observed: three scrambled pads (round-trip `fp upgrade --force`, exit 0) were written in this order. `net pinfunction pintype` are dropped from a footprint library; KiCad-saved boards (`drc_ownership_j1.kicad_pcb`) show them after `roundrect_rratio` and before `uuid`. `zone_layer_connections` was dropped and `padstack` not tried: unverified | P1a (measured) |
+| `chamfered_rect` as the pad shape token | Rejected: the same command refuses a footprint with an `smd chamfered_rect` pad, exit 2; `roundrect` with `chamfer_ratio` and `chamfer` is accepted | P1a (measured), for P3 |
 | `pad_prop_castellated`, `pad_prop_bga`, `pad_prop_testpoint`, `pad_prop_mechanical` | Unverified (`pad_prop_mechanical` only in `library.rs:8051` test text) | P3 |
 | `pad_prop_fiducial_glob`, `pad_prop_fiducial_loc` | Unverified | P3 |
 | `chamfered_rect` with `(chamfer_ratio r) (chamfer top_left …)` | Konnect test text only (`pcb_components.rs:5103-5111`, `pcb_footprint_update.rs:5305`) | P3 |
@@ -231,7 +234,8 @@ their own worktree. Sizes count production and test lines together.
   it for `None`, or inserts before the first sibling that KiCad writes after
   `head`, copying that sibling's leading whitespace so tabs and CRLF survive.
   The siblings that follow each head come from one ordered `PAD_CHILD_ORDER`
-  table, taken from the observed child order above, that replaces
+  table, taken from the observed child order above (the places of
+  `zone_layer_connections` and `padstack` are unverified), that replaces
   `PAD_CHILDREN_AFTER_ZONE_CONNECT` (`library.rs:1228-1240`); separate
   per-head tables would each be a suffix of it. A value inside a child (one
   `at` coordinate, one `size` dimension, the drill diameter) is replaced as
@@ -249,7 +253,12 @@ their own worktree. Sizes count production and test lines together.
   refused as a malformed `footprint_path`. A numeric `drill` keeps an existing
   offset. A round hole written `(drill D D)` has both numbers replaced; two
   unequal numbers, a quoted `"oval"` (decoded as the readers decode it) and a
-  non-numeric first atom are refused on `drill`, file unchanged. A newly added `drill` goes where KiCad writes it, before `property`
+  non-numeric first atom are refused on `drill`, file unchanged. So are a
+  drill that is not finite (`nan`, `inf`) and a `drill` on an `smd` or
+  `connect` pad, which KiCad drops (measured above). A pad with two children
+  of the edited head, or with any quoted child head, is refused on the edited
+  field before writing, also under `match_all`. A bare number replacing a
+  quoted token gets a space where it would touch the next token. A newly added `drill` goes where KiCad writes it, before `property`
   and `layers`, not at the end of the pad. The `(roundrect_rratio 0.25)` that a
   change to `roundrect` adds also goes where KiCad writes it, after `layers`
   and before `net`, `zone_connect` and `uuid`, instead of after the pad's last

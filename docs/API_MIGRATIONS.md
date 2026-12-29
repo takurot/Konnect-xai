@@ -25,9 +25,27 @@ write the same values. These results change:
   `drill` and nothing is written.
 - A `drill` added to a pad that had none is written after `size` and before
   `property` and `layers`, where KiCad writes it, not at the end of the pad.
+- `drill` on an `smd` or `connect` pad is refused on `drill` and nothing is
+  written. Before, `(drill D)` was added, and headless KiCad 10.0.8
+  (`kicad-cli fp upgrade`) drops it from such a pad when it loads the
+  footprint, so the edit reported success and had no effect in KiCad.
+- A pad with two children of a head the edit replaces or deletes, such as
+  `(drill 0.8) (drill oval 1 2)`, or with a quoted child head such as
+  `("drill" oval 1 2)`, is refused on the edited field and nothing is
+  written, also under `match_all`. Before, the later duplicates were deleted
+  (losing an oval slot or an offset), and a quoted head was missed, so a
+  second child was added or the old one was kept while success was reported.
+- A drill diameter in the file that is not a finite number (`nan`, `inf`) is
+  refused on `drill` instead of being replaced.
+- A number replacing a quoted token that touches the next token, as in
+  `(at "1"2 90)`, is written with a space, `(at 3 2 90)`. Before, the tokens
+  merged into `(at 32 90)`, losing `y`.
 - The `(roundrect_rratio 0.25)` added by `shape: "roundrect"` is written after
   `layers` and before `net`, `zone_connect` and `uuid`, with the pad's own
   indentation and line endings, not after the pad's last child.
+- An added child is placed by the pad child order KiCad 10.0.8 was observed
+  to write (listed in `docs/plans/issue-30-library-authoring.md`). The places
+  of `zone_layer_connections` and `padstack` are unverified.
 - Children removed by a shape change take their leading whitespace with them,
   so no blank line is left behind.
 - A present `x` or `y` that is not a number, sent directly to the handler, is
