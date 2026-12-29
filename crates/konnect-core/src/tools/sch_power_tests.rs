@@ -63,7 +63,7 @@ const ESCAPED_DEF: &str = "\t\t(symbol \"power:A\\\"B\\\\C\" (power)\n\
      \t\t)\n";
 
 /// A placed symbol whose instance record matches a sheet file named `p`.
-fn part(lib_id: &str, reference: &str, value: &str, x: f64, y: f64) -> String {
+pub(super) fn part(lib_id: &str, reference: &str, value: &str, x: f64, y: f64) -> String {
     format!(
         "\t(symbol (lib_id \"{lib_id}\") (at {x} {y} 0) (unit 1) (uuid \"u-{reference}\")\n\
          \t\t(property \"Reference\" \"{reference}\" (at {x} {y} 0))\n\
@@ -74,15 +74,15 @@ fn part(lib_id: &str, reference: &str, value: &str, x: f64, y: f64) -> String {
 }
 
 /// A resistor with pin 1 at (`x`, `y` - 3.81) and pin 2 at (`x`, `y` + 3.81).
-fn resistor(reference: &str, x: f64, y: f64) -> String {
+pub(super) fn resistor(reference: &str, x: f64, y: f64) -> String {
     part("Device:R", reference, "10k", x, y)
 }
 
-fn wire(x1: f64, y1: f64, x2: f64, y2: f64, uuid: &str) -> String {
+pub(super) fn wire(x1: f64, y1: f64, x2: f64, y2: f64, uuid: &str) -> String {
     format!("\t(wire (pts (xy {x1} {y1}) (xy {x2} {y2})) (uuid \"{uuid}\"))\n")
 }
 
-fn label(net: &str, x: f64, y: f64, uuid: &str) -> String {
+pub(super) fn label(net: &str, x: f64, y: f64, uuid: &str) -> String {
     format!(
         "\t(label \"{net}\" (at {x} {y} 0) (effects (font (size 1.27 1.27)) (justify left bottom)) (uuid \"{uuid}\"))\n"
     )
@@ -102,7 +102,7 @@ fn sheet_block(name: &str, x: f64, y: f64) -> String {
     )
 }
 
-fn sheet(items: &[String]) -> String {
+pub(super) fn sheet(items: &[String]) -> String {
     format!(
         "(kicad_sch\n\t(version 20250610)\n\t(generator \"eeschema\")\n\t(uuid \"{ROOT}\")\n\t(paper \"A4\")\n\
          {LIB_SYMBOLS}{}\
@@ -111,14 +111,14 @@ fn sheet(items: &[String]) -> String {
     )
 }
 
-fn fixture(content: &str) -> (tempfile::TempDir, PathBuf) {
+pub(super) fn fixture(content: &str) -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("p.kicad_sch");
     std::fs::write(&path, content).unwrap();
     (dir, path)
 }
 
-fn read(path: &Path) -> String {
+pub(super) fn read(path: &Path) -> String {
     std::fs::read_to_string(path).unwrap()
 }
 
@@ -126,27 +126,27 @@ fn ctx() -> ToolContext {
     ToolContext::new(ServerConfig::default(), Arc::new(ToolRouter::new()))
 }
 
-async fn call(path: &Path, mut args: Value) -> CallToolResult {
+pub(super) async fn call(path: &Path, mut args: Value) -> CallToolResult {
     args["schematic"] = json!(path.display().to_string());
     handle_add_power_symbol(&args, &ctx()).await.unwrap()
 }
 
-fn body(result: &CallToolResult) -> Value {
+pub(super) fn body(result: &CallToolResult) -> Value {
     match &result.content[0] {
         ToolContent::Text { text } => serde_json::from_str(text).unwrap(),
         other => panic!("expected a JSON text response, got {other:?}"),
     }
 }
 
-fn gnd(x: f64, y: f64) -> Value {
+pub(super) fn gnd(x: f64, y: f64) -> Value {
     json!({ "power_net": "GND", "x": x, "y": y })
 }
 
-fn joined(x: f64, y: f64) -> Value {
+pub(super) fn joined(x: f64, y: f64) -> Value {
     json!({ "power_net": "GND", "x": x, "y": y, "allow_join": true })
 }
 
-fn assert_kind(result: &CallToolResult, kind: &str) {
+pub(super) fn assert_kind(result: &CallToolResult, kind: &str) {
     assert!(result.is_error, "{result:?}");
     assert_eq!(
         extract_error_kind(result).as_deref(),
@@ -156,7 +156,7 @@ fn assert_kind(result: &CallToolResult, kind: &str) {
 }
 
 /// Refused with `kind`, nothing written.
-async fn assert_refused(path: &Path, args: Value, kind: &str) -> Value {
+pub(super) async fn assert_refused(path: &Path, args: Value, kind: &str) -> Value {
     let before = read(path);
     let result = call(path, args).await;
     assert_kind(&result, kind);
@@ -164,7 +164,7 @@ async fn assert_refused(path: &Path, args: Value, kind: &str) -> Value {
     body(&result)
 }
 
-fn placed(path: &Path, lib_id: &str) -> Vec<(String, String, f64, f64)> {
+pub(super) fn placed(path: &Path, lib_id: &str) -> Vec<(String, String, f64, f64)> {
     let tree = konnect_sexp::parse_sexp(&read(path)).unwrap();
     konnect_sexp::schematic::extract_symbol_instances(&tree)
         .into_iter()
@@ -173,7 +173,7 @@ fn placed(path: &Path, lib_id: &str) -> Vec<(String, String, f64, f64)> {
         .collect()
 }
 
-fn junctions(path: &Path) -> Vec<(f64, f64)> {
+pub(super) fn junctions(path: &Path) -> Vec<(f64, f64)> {
     let tree = konnect_sexp::parse_sexp(&read(path)).unwrap();
     konnect_sexp::schematic::extract_junctions(&tree)
 }
@@ -547,7 +547,7 @@ fn kicad_cli() -> PathBuf {
 }
 
 /// Each net of the kicad-cli netlist as (name, sorted "REF:PIN" nodes).
-fn kicad_nets(path: &Path) -> Vec<(String, Vec<String>)> {
+pub(super) fn kicad_nets(path: &Path) -> Vec<(String, Vec<String>)> {
     let output = path.with_extension("net");
     let status = std::process::Command::new(kicad_cli())
         .args(["sch", "export", "netlist", "--format", "kicadsexpr", "-o"])

@@ -61,6 +61,11 @@ pub(crate) fn schematic_point(x: f64, y: f64) -> (i64, i64) {
     (schematic_unit(x), schematic_unit(y))
 }
 
+/// Whether `(x, y)` lies on `wire` in KiCad's internal units, ends included.
+pub(crate) fn wire_covers_point(x: f64, y: f64, wire: &Wire) -> bool {
+    Precision::Electrical.wire_covers(x, y, wire)
+}
+
 #[derive(Clone, Copy)]
 enum Precision {
     Proximity(f64),

@@ -2,7 +2,7 @@
 //! would join nets the caller did not name, written once (#37,
 //! `docs/plans/issue-37-power-symbols.md`).
 
-use super::sch_connectivity::{analysis_net_name, COINCIDENT_TOLERANCE};
+use super::sch_connectivity::{analysis_net_name, schematic_point, wire_covers_point};
 use super::sch_label_rename_guard::{merges_from_additions, SheetNets};
 use crate::mcp::{error::ToolErrorKind, protocol::CallToolResult};
 use crate::tool;
@@ -14,11 +14,11 @@ use crate::tools::{
     ToolContext, ToolDef,
 };
 use konnect_schematic_editor as cse;
-use konnect_sexp::geometry::{point_on_segment, points_coincident, round6};
+use konnect_sexp::geometry::round6;
 use konnect_sexp::schematic::{
-    extract_all_net_labels, extract_lib_pins_for_unit, extract_sheet_pins,
-    extract_symbol_instances, extract_wires, find_lib_symbol, pin_endpoint,
-    write_schematic_if_unchanged,
+    extract_all_net_labels, extract_lib_pins_for_placement, extract_sheet_pins,
+    extract_symbol_instance, extract_wires, find_lib_symbol, pin_endpoint,
+    write_schematic_if_unchanged, SymbolInstance,
 };
 use konnect_sexp::writer::read_consistent;
 use konnect_sexp::{parse_sexp, SexpNode};
@@ -29,6 +29,10 @@ use std::path::Path;
 #[cfg(test)]
 #[path = "sch_power_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "sch_power_role_tests.rs"]
+mod role_tests;
 
 const OPERATION: &str = "add_power_symbol";
 
@@ -43,8 +47,10 @@ pub(super) fn tool() -> ToolDef {
          another name (a label, another power symbol, a hidden power pin, or a sheet pin of \
          another name), and a junction that joins two nets at the point. A placement whose \
          symbol definition does not resolve hides its pins from this check, so the call is then \
-         refused with plan_blocked unless allow_join is true. The check reads this sheet only. \
-         The same rail already at the point is a no-op (already_present, written false). A pin \
+         refused with plan_blocked unless allow_join is true, as is one that the new definition \
+         would resolve. A PWR_FLAG names no net, so any join it makes is refused. The check \
+         reads this sheet only. The same rail already at the point, with a pin of the same \
+         type where the new pin would land, is a no-op (already_present, written false). A pin \
          landing mid-wire gets its junction in the same write. Preserves every saved hierarchy \
          instance and reports committed-file readback; refuses stale instance metadata before \
          writing.",
@@ -162,9 +168,6 @@ pub(crate) fn add_power_symbol(
         return Ok(error.into_tool_result());
     }
     let before_tree = parse_sexp(before)?;
-    if let Some(existing) = existing_symbol_at(&before_tree, request) {
-        return Ok(CallToolResult::json(&existing));
-    }
     let lib_id = format!("power:{}", request.power_net);
     let src = match crate::tools::library::KiCadSymbolSource::for_file(path) {
         Ok(source) => source,
@@ -193,25 +196,35 @@ pub(crate) fn add_power_symbol(
         rotation: request.rotation,
     };
     let placement = add_power_symbol_to(&mut sch, &context, &request.power_net, &plan);
+    let placed_tree = parse_sexp(&sch.to_source())?;
+    // Where the new symbol's pins land and what they are, read from the
+    // placed definition: a pin need not sit at the origin.
+    let planned = placed_power_symbols(&placed_tree)
+        .into_iter()
+        .find(|symbol| symbol.instance.uuid.as_deref() == Some(plan.uuid.as_str()))
+        .map(|symbol| symbol.pins)
+        .unwrap_or_default();
+    if let Some(existing) = existing_symbol_at(&before_tree, request, &planned) {
+        return Ok(CallToolResult::json(&existing));
+    }
     // A power pin landing mid-segment on an existing wire needs a junction
     // dot, or KiCad ERC reports it as not connected. It goes into the same
     // candidate, so the guard sees it and one write carries both.
-    let junctions =
-        crate::tools::pin_midwire_junctions(&parse_sexp(&sch.to_source())?, &plan.reference);
+    let junctions = crate::tools::pin_midwire_junctions(&placed_tree, &plan.reference);
     for &(x, y) in &junctions {
         sch.add_junction(x, y);
     }
     let candidate = sch.to_source();
 
-    let (guard, after) = match join_guard(before, &candidate, &plan, request) {
+    let names_rail = planned.iter().any(|pin| pin.kind == "power_in");
+    let guard = match join_guard(before, &candidate, &plan, request, names_rail) {
         Ok(found) => found,
         Err(reason) => return Ok(plan_blocked(vec![reason])),
     };
-    let unlisted = after.unlisted().to_vec();
-    if let Some(refusal) = refusal(&guard, &unlisted, request) {
+    if let Some(refusal) = refusal(&guard, request) {
         return Ok(refusal);
     }
-    let warnings = warnings(&before_tree, request, &unlisted);
+    let warnings = warnings(&before_tree, request, &planned, &guard.unlisted);
 
     write_schematic_if_unchanged(path, before, &candidate)?;
     match read_back(path, &candidate, &placement, &context) {
@@ -241,13 +254,13 @@ fn respond(
 
 /// The refusal for a call that would join nets, or that the guard could not
 /// check, unless the caller allowed joins.
-fn refusal(guard: &Guard, unlisted: &[String], request: &PowerRequest) -> Option<CallToolResult> {
+fn refusal(guard: &Guard, request: &PowerRequest) -> Option<CallToolResult> {
     if request.allow_join {
         None
     } else if !guard.reasons.is_empty() {
         Some(refuse_joins(guard, request))
-    } else if !unlisted.is_empty() {
-        Some(plan_blocked(vec![unlisted_reason(unlisted)]))
+    } else if !guard.unlisted.is_empty() {
+        Some(plan_blocked(vec![unlisted_reason(&guard.unlisted)]))
     } else {
         None
     }
@@ -375,42 +388,90 @@ fn is_power_definition(sch: &cse::Schematic, lib_id: &str) -> bool {
         .any(|symbol| symbol.find("power").is_some())
 }
 
-/// A `(power)` symbol already at the point whose placed Value names the
-/// requested rail, as the no-write response. The Value names the net in
-/// KiCad, not the `lib_id`, and a pin of any type counts, so `PWR_FLAG` is
-/// found too.
-fn existing_symbol_at(tree: &SexpNode, request: &PowerRequest) -> Option<Value> {
-    let rail = analysis_net_name(&request.power_net);
+/// A pin of a placed symbol: where it lands and its electrical type.
+struct PlacedPin {
+    at: (f64, f64),
+    kind: String,
+}
+
+impl PlacedPin {
+    /// The same point in KiCad's internal units, as the electrical graph
+    /// compares them.
+    fn at_same_point(&self, (x, y): (f64, f64)) -> bool {
+        schematic_point(self.at.0, self.at.1) == schematic_point(x, y)
+    }
+}
+
+/// A placed `(power)` symbol and the pins of its active unit and body style.
+struct PlacedPower {
+    instance: SymbolInstance,
+    pins: Vec<PlacedPin>,
+}
+
+fn placed_power_symbols(tree: &SexpNode) -> Vec<PlacedPower> {
     let library = tree
         .find("lib_symbols")
         .map(|node| node.find_all("symbol"))
         .unwrap_or_default();
-    extract_symbol_instances(tree)
+    tree.find_all("symbol")
         .into_iter()
-        .find_map(|instance| {
+        .filter_map(|placement| {
+            let instance = extract_symbol_instance(placement)?;
             let definition = find_lib_symbol(&library, &instance)?;
-            let on_point = definition.find("power").is_some()
-                && analysis_net_name(&instance.value) == rail
-                && extract_lib_pins_for_unit(definition, instance.unit)
-                    .iter()
-                    .any(|pin| {
-                        let (x, y) = pin_endpoint(pin, instance.pin_transform());
-                        points_coincident(x, y, request.x, request.y, COINCIDENT_TOLERANCE)
-                    });
-            on_point.then(|| {
-                json!({
-                    "reference": instance.reference,
-                    "uuid": instance.uuid,
-                    "lib_id": instance.lib_id,
-                    "value": instance.value,
-                    "x": round6(request.x),
-                    "y": round6(request.y),
-                    "already_present": true,
-                    "written": false,
-                    "joins": [],
-                    "warnings": [],
-                    "junctions_added": [],
+            definition.find("power")?;
+            let t = instance.pin_transform();
+            let pins = extract_lib_pins_for_placement(definition, placement, instance.unit)
+                .iter()
+                .map(|pin| PlacedPin {
+                    at: pin_endpoint(pin, t),
+                    kind: pin.electrical_type.clone(),
                 })
+                .collect();
+            Some(PlacedPower { instance, pins })
+        })
+        .collect()
+}
+
+/// A `(power)` symbol already where the new one would go, as the no-write
+/// response: its placed Value names the requested rail (the Value names the
+/// net in KiCad, not the `lib_id`), and every planned pin has a pin of the
+/// same electrical type at the same point. The type keeps a `PWR_FLAG`
+/// (`power_out`, names nothing) and a rail (`power_in`) apart whatever their
+/// Values read.
+fn existing_symbol_at(
+    tree: &SexpNode,
+    request: &PowerRequest,
+    planned: &[PlacedPin],
+) -> Option<Value> {
+    let rail = analysis_net_name(&request.power_net);
+    if planned.is_empty() {
+        return None;
+    }
+    placed_power_symbols(tree)
+        .into_iter()
+        .find(|symbol| {
+            analysis_net_name(&symbol.instance.value) == rail
+                && planned.iter().all(|want| {
+                    symbol
+                        .pins
+                        .iter()
+                        .any(|pin| pin.kind == want.kind && pin.at_same_point(want.at))
+                })
+        })
+        .map(|symbol| {
+            let instance = symbol.instance;
+            json!({
+                "reference": instance.reference,
+                "uuid": instance.uuid,
+                "lib_id": instance.lib_id,
+                "value": instance.value,
+                "x": round6(request.x),
+                "y": round6(request.y),
+                "already_present": true,
+                "written": false,
+                "joins": [],
+                "warnings": [],
+                "junctions_added": [],
             })
         })
 }
@@ -420,6 +481,10 @@ struct Guard {
     reasons: Vec<String>,
     nets: BTreeSet<String>,
     joins: Vec<Value>,
+    /// Placements whose pins the guard cannot see, before or after the
+    /// write. A placement the new definition resolves counts: embedding it
+    /// gives that placement pins, and so a net, the caller never named.
+    unlisted: Vec<String>,
 }
 
 impl Guard {
@@ -433,26 +498,36 @@ impl Guard {
 /// Joins the new symbol makes on this sheet: a second name on its net (a
 /// label, power symbol or hidden power pin, read on the candidate graph), a
 /// sheet pin of another name, and a merge that reaches more than the net at
-/// the point and groups already named only `power_net`.
+/// the point and groups already named only `power_net`. A symbol that names
+/// no net (`names_rail` false, a `PWR_FLAG`) shares no name with any group,
+/// so every merge it makes is foreign.
 fn join_guard(
     before: &str,
     candidate: &str,
     plan: &PowerSymbolPlan,
     request: &PowerRequest,
-) -> Result<(Guard, SheetNets), String> {
+    names_rail: bool,
+) -> Result<Guard, String> {
     let before_nets = SheetNets::of(before)?;
     let mut after = SheetNets::of(candidate)?;
     let rail = analysis_net_name(&request.power_net);
+    let unlisted: BTreeSet<String> = before_nets
+        .unlisted()
+        .iter()
+        .chain(after.unlisted())
+        .cloned()
+        .collect();
     let mut guard = Guard {
         reasons: Vec::new(),
         nets: BTreeSet::new(),
         joins: Vec::new(),
+        unlisted: unlisted.into_iter().collect(),
     };
     for merge in merges_from_additions(&before_nets, &after)? {
         let names = merge.before_names();
         let foreign = names
             .iter()
-            .filter(|names| **names != [rail.clone()])
+            .filter(|names| !names_rail || **names != [rail.clone()])
             .count();
         if foreign < 2 {
             continue;
@@ -497,7 +572,7 @@ fn join_guard(
         let join = json!({ "kind": "sheet_pin", "sheet_pins": pins, "nets": nets });
         guard.refuse(reason, nets, join);
     }
-    Ok((guard, after))
+    Ok(guard)
 }
 
 fn quoted(names: &[String]) -> String {
@@ -567,17 +642,25 @@ fn read_back(
 }
 
 /// What KiCad ERC will flag, or the guard could not check, that is not refused.
-fn warnings(tree: &SexpNode, request: &PowerRequest, unlisted: &[String]) -> Vec<String> {
-    let (x, y) = (request.x, request.y);
-    let on_point = |(px, py): (f64, f64)| points_coincident(px, py, x, y, COINCIDENT_TOLERANCE);
-    let touches = extract_wires(tree)
-        .iter()
-        .any(|w| point_on_segment(x, y, w.x1, w.y1, w.x2, w.y2, COINCIDENT_TOLERANCE))
-        || super::all_pin_endpoints(tree).into_iter().any(on_point)
-        || extract_sheet_pins(tree).into_iter().any(on_point)
-        || extract_all_net_labels(tree)
-            .iter()
-            .any(|label| on_point((label.x, label.y)));
+fn warnings(
+    tree: &SexpNode,
+    request: &PowerRequest,
+    planned: &[PlacedPin],
+    unlisted: &[String],
+) -> Vec<String> {
+    let wires = extract_wires(tree);
+    let pins = super::all_pin_endpoints(tree);
+    let sheet_pins = extract_sheet_pins(tree);
+    let labels = extract_all_net_labels(tree);
+    let touches = planned.iter().any(|pin| {
+        let (x, y) = pin.at;
+        wires.iter().any(|w| wire_covers_point(x, y, w))
+            || pins.iter().any(|&at| pin.at_same_point(at))
+            || sheet_pins.iter().any(|&at| pin.at_same_point(at))
+            || labels
+                .iter()
+                .any(|label| pin.at_same_point((label.x, label.y)))
+    });
     let mut warnings = Vec::new();
     if !touches {
         warnings.push(format!(
