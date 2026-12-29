@@ -318,6 +318,12 @@ the guard sees exactly what KiCad will load. The check is skipped when
   rule allowed none, which refused a GND placed on an unnamed pin net
   whenever another GND sat elsewhere on the sheet, because the name joins the
   two groups.
+- **A symbol that names no net.** The exemption for groups named only
+  `power_net` holds only when the new symbol names that rail, that is when
+  its placed definition has a `power_in` pin. A `PWR_FLAG` (`power_out`)
+  names nothing, so a group whose label reads `PWR_FLAG` shares no name with
+  it, and every merge it makes of two or more before groups is foreign (fix
+  round 1).
 
 What the guard does not see:
 
@@ -330,9 +336,12 @@ What the guard does not see:
   counts the wire, so a bar does not land on it.
 - **Unresolved symbols.** `SheetNets::unlisted()` names placements whose
   library definition does not resolve. Their pins are in no group, so a
-  merge through them is invisible. When `unlisted()` of the candidate is
-  non-empty, the call is refused as `plan_blocked`, naming those references,
-  unless `allow_join` is true. With `allow_join` the write goes ahead and
+  merge through them is invisible. When `unlisted()` of the file as read or
+  of the candidate is non-empty, the call is refused as `plan_blocked`,
+  naming those references, unless `allow_join` is true. The file as read
+  counts because embedding the new definition can resolve an existing
+  placement of the same `lib_id`: its pin then names a net the caller never
+  pointed at, and the candidate alone no longer lists it (fix round 1). With `allow_join` the write goes ahead and
   `warnings` names them. Refusing follows the semantics rule that wiring must
   never join a net the caller did not name. It costs only sheets that KiCad
   itself shows with a broken symbol (Q11).
@@ -363,8 +372,13 @@ The mid-wire junction pass moves before the write. A new pure function,
 `pin_midwire_junctions(tree, reference) -> Vec<(f64, f64)>`, is split out of
 `add_pin_midwire_junctions` (`tools/mod.rs:1583`), and the in-memory model
 gets those junctions. The guard must see them because a power pin mid-wire is
-not connected in KiCad without a junction. The finder skips a point that
-already holds a junction in the tree it reads (`tools/mod.rs:1622-1625`). So
+not connected in KiCad without a junction. Since fix round 1 the finder
+compares wire ends and existing dots in KiCad's internal units, as the
+electrical graph does, and reads only the placement's active unit and body
+style. Within 0.01 mm it took a pin 0.005 mm inside a wire end for the end
+and wrote no dot, and it could put a dot on an inactive body style's pin.
+`add_schematic_component` shares the finder and gets the same fix. The finder
+skips a point that already holds a junction in the tree it reads. So
 the order is fixed: planned junctions (slice B's interior stub ends) go into
 the model first, and the finder runs on the tree of that model. A power pin
 on a planned junction then gets no second dot. A test counts the junctions
@@ -473,8 +487,21 @@ covered.
   that net as `GND` already. A Value-edited `power:GND` named `SIG` on the
   pin is not a match. The call then reaches the guard, which refuses it as a
   second name (`SIG`).
-- **Point anchor.** Such a symbol whose pin is already at the snapped point
-  is `already_present`, with no write. A second GND symbol elsewhere on a
+- **Point anchor.** Such a symbol is `already_present`, with no write, when
+  each pin the new symbol would place has a pin of the same electrical type
+  at the same point. Fix round 1 tightened this in four ways. The point is
+  where the new pin lands, from the placed definition and rotation, not the
+  requested origin, so a definition whose pin sits off its origin is still
+  a no-op the second time. Points compare in KiCad's internal units
+  (`sch_connectivity::schematic_point`), not within 0.01 mm. Only the
+  placement's active unit and body style count
+  (`extract_lib_pins_for_placement`). The pin type must match, so a
+  `PWR_FLAG` whose Value reads `GND` does not satisfy a GND call and a
+  `power:GND` whose Value reads `PWR_FLAG` does not satisfy a flag call. The
+  check therefore runs after the definition is embedded, and a call whose
+  `power:<name>` does not resolve is `lib_symbol_not_found` even when a
+  symbol of that Value is already there. The contact warning reads the same
+  planned pin points at the same precision. A second GND symbol elsewhere on a
   GND net is still placed, because a caller can want two arrows on one rail
   for readability (Q2).
 

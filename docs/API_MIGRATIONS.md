@@ -19,15 +19,20 @@ These results change:
   unconnected wires or on a pin endpoint that lies mid-wire with no junction,
   is refused the same way. A merge with groups already named only
   `power_net`, such as a GND symbol placed while another GND sits elsewhere
-  on the sheet, is the point of the call and is allowed.
+  on the sheet, is the point of the call and is allowed. A `PWR_FLAG` names
+  no net, so every join it would make is refused, whatever the joined nets
+  are called.
 - With `allow_join: true` those calls write, and the response lists each join
   in `joins` (`kind` `second_name`, `sheet_pin` or `merge`).
 - A sheet holding a placement whose library definition does not resolve is
   refused with `plan_blocked` naming its reference, because its pins are
-  invisible to the check. With `allow_join: true` the call writes and
-  `warnings` names it.
-- A `(power)` symbol whose placed Value names the same rail, with a pin at
-  the snapped point, makes the call a no-op: `already_present: true`,
+  invisible to the check. So is a placement that the call's own definition
+  would resolve, since its pin would then name a net. With
+  `allow_join: true` the call writes and `warnings` names it.
+- A `(power)` symbol whose placed Value names the same rail, with a pin of
+  the same electrical type exactly where the new pin would land (KiCad's
+  internal units, active unit and body style), makes the call a no-op:
+  `already_present: true`,
   `written: false`, that symbol's `reference` and `uuid`, and the file
   untouched. Before, a duplicate was stacked on top.
 - `power_net` that is blank, holds a control character, or has leading or
@@ -39,7 +44,11 @@ These results change:
 - `x` and `y` beyond KiCad's schematic coordinate range are
   `invalid_argument`.
 - The symbol and the junction for a power pin that lands mid-wire are
-  written in one revision-checked write. Before, a second write added the
+  written in one revision-checked write. A pin counts as mid-wire when it is
+  not exactly on a wire end in KiCad's internal units; within 0.01 mm of an
+  end, or of an existing dot, no longer counts as there. This also applies
+  to `add_schematic_component`, which shares the junction finder, and both
+  ignore pins of an inactive body style. Before, a second write added the
   junction, so a failure between the two could leave the symbol without it.
   A concurrent edit of the file is a `conflict`, and nothing is written.
 - Successful responses add `already_present: false`, `written: true`,
