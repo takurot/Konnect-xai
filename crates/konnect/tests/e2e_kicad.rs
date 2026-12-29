@@ -367,6 +367,51 @@ fn native_library_loading_survives_rejected_symbol_and_footprint_edits() {
 
 #[test]
 #[ignore = "requires kicad-cli; run via e2e workflow"]
+fn edited_drill_pads_survive_kicad_upgrade_unchanged() {
+    let kicad_cli = find_kicad_cli().expect("kicad-cli not found; set KICAD_CLI or install KiCad");
+    let area = tempfile::tempdir().unwrap();
+    let library = area.path().join("Lib.pretty");
+    std::fs::create_dir(&library).unwrap();
+    let footprint = library.join("PadDrills.kicad_mod");
+    let fixtures =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../konnect-core/tests/fixtures");
+    std::fs::copy(
+        fixtures.join("pad_drill_shapes_kicad10.kicad_mod"),
+        &footprint,
+    )
+    .unwrap();
+    let mut mcp = Mcp::spawn(&kicad_cli);
+    mcp.load("library");
+    for edit in [
+        json!({"pad_number": "1", "drill": 1.2}),
+        json!({"pad_number": "3", "x": 9}),
+        json!({"pad_number": "4", "shape": "roundrect"}),
+    ] {
+        let mut args = edit;
+        args["footprint_path"] = json!(footprint);
+        mcp.tool("edit_footprint_pad", args);
+    }
+    let written = std::fs::read_to_string(&footprint).unwrap();
+
+    let upgraded = area.path().join("Upgraded.pretty");
+    let result = Command::new(&kicad_cli)
+        .args(["fp", "upgrade", "--force", "--output"])
+        .arg(&upgraded)
+        .arg(&library)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let kicad = std::fs::read_to_string(upgraded.join("PadDrills.kicad_mod")).unwrap();
+    assert_eq!(kicad, written, "KiCad rewrote a clause Konnect edited");
+    assert_eq!(
+        kicad,
+        std::fs::read_to_string(fixtures.join("pad_drill_shapes_edited_kicad10.kicad_mod"))
+            .unwrap()
+    );
+}
+
+#[test]
+#[ignore = "requires kicad-cli; run via e2e workflow"]
 fn placement_courtyards_agree_with_real_kicad_on_rotated_demo_board() {
     let cli = find_kicad_cli().expect("kicad-cli not found; set KICAD_CLI or install KiCad");
     let dir = tempfile::tempdir().unwrap();

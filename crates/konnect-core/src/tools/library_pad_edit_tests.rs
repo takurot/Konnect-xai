@@ -386,3 +386,69 @@ async fn an_edit_with_nothing_to_change_in_the_pad_is_refused_on_its_field() {
         assert_eq!(after, source, "{args}");
     }
 }
+
+const DRILLS_EDITED_BY_KICAD: &str =
+    include_str!("../../tests/fixtures/pad_drill_shapes_edited_kicad10.kicad_mod");
+
+#[tokio::test]
+async fn edited_drill_pads_match_what_kicad_wrote_back_after_upgrade() {
+    let (_d, path) = footprint_file(DRILLS);
+    for args in [
+        json!({"pad_number": "1", "drill": 1.2}),
+        json!({"pad_number": "3", "x": 9}),
+        json!({"pad_number": "4", "shape": "roundrect"}),
+    ] {
+        let result = edit(&path, args.clone()).await;
+        assert!(!result.is_error, "{args}: {}", text(&result));
+    }
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        DRILLS_EDITED_BY_KICAD
+    );
+}
+
+#[tokio::test]
+async fn match_all_refuses_every_pad_when_one_matching_hole_is_oval() {
+    let source = DRILLS.replacen("(pad \"2\"", "(pad \"1\"", 1);
+    let (result, after) = edit_source(
+        &source,
+        json!({"pad_number": "1", "drill": 1.2, "match_all": true}),
+    )
+    .await;
+    assert_eq!(refused_field(&result), "drill");
+    assert_eq!(after, source);
+}
+
+#[tokio::test]
+async fn a_non_ascii_pad_number_is_edited_as_a_token() {
+    let source = DRILLS.replacen("(pad \"4\"", "(pad \"端子(at 1)\"", 1);
+    let (result, after) = edit_source(
+        &source,
+        json!({"pad_number": "端子(at 1)", "x": 5, "new_number": "端子2"}),
+    )
+    .await;
+    assert!(!result.is_error, "{}", text(&result));
+    let expected = replaced_after(&source, "(pad \"端子(at 1)\"", "(at 12 0)", "(at 5 0)")
+        .replacen("(pad \"端子(at 1)\"", "(pad \"端子2\"", 1);
+    assert_eq!(after, expected);
+}
+
+#[tokio::test]
+async fn an_explicit_null_coordinate_leaves_the_pad_alone() {
+    let (result, after) = edit_source(FOOTPRINT, json!({"pad_number": "1", "x": null})).await;
+    assert!(!result.is_error, "{}", text(&result));
+    assert_eq!(after, FOOTPRINT);
+}
+
+#[test]
+fn an_added_drill_goes_before_a_fab_property() {
+    use super::pad_edit::set_pad_child;
+    assert_eq!(
+        set_pad_child(
+            "(pad \"1\" smd rect\n\t(at 0 0)\n\t(size 1 1)\n\t(property pad_prop_bga)\n\t(layers \"F.Cu\")\n)",
+            "drill",
+            Some("(drill 0.3)")
+        ),
+        "(pad \"1\" smd rect\n\t(at 0 0)\n\t(size 1 1)\n\t(drill 0.3)\n\t(property pad_prop_bga)\n\t(layers \"F.Cu\")\n)"
+    );
+}

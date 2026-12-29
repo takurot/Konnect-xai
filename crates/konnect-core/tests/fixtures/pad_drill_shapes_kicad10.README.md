@@ -36,3 +36,27 @@ SHA-256 (first 16): `091c171c34e5790e`.
   `drill`, is not KiCad syntax: the same command refused that footprint with
   exit code 2 ("cannot load library"). Readers therefore look for the offset
   only inside `drill`.
+
+## Edited round trip
+
+`pad_drill_shapes_edited_kicad10.kicad_mod` is the P1a upgrade round trip.
+The served `konnect` binary (stdio, the project `verify` skill's `drive.py`)
+applied three `edit_footprint_pad` calls to a copy of
+`pad_drill_shapes_kicad10.kicad_mod`:
+
+| Pad | Call |
+|---|---|
+| `1` | `drill: 1.2` (round hole with an offset) |
+| `3` | `x: 9` (oval hole with an offset) |
+| `4` | `shape: "roundrect"` (adds `roundrect_rratio`) |
+
+The written file then went through the same headless command, KiCad 10.0.8 on
+macOS 27.2.1:
+
+```sh
+kicad-cli fp upgrade --force --output up.pretty Lib.pretty
+```
+
+Exit code 0, and the upgraded file is byte-identical to Konnect's output, so
+KiCad keeps every edited clause where Konnect wrote it. The fixture is that
+upgraded file. SHA-256 (first 16): `af18d1617c9e8d03`.
