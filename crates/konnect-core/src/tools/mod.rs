@@ -1585,25 +1585,42 @@ pub(crate) fn add_pin_midwire_junctions(
     sch_path: &std::path::Path,
     reference: &str,
 ) -> anyhow::Result<Vec<(f64, f64)>> {
+    committed_read_fault(CommittedRead::Junctions)?;
+    let (_, tree) = konnect_sexp::schematic::read_schematic(sch_path)?;
+    let to_add = pin_midwire_junctions(&tree, reference);
+    if !to_add.is_empty() {
+        let mut sch = konnect_schematic_editor::Schematic::load(sch_path)?;
+        for &(x, y) in &to_add {
+            sch.add_junction(x, y);
+        }
+        sch.overwrite()?;
+    }
+    Ok(to_add)
+}
+
+/// Where pins of `reference` land mid-segment on a wire of `tree` with no
+/// junction there yet.
+pub(crate) fn pin_midwire_junctions(
+    tree: &konnect_sexp::SexpNode,
+    reference: &str,
+) -> Vec<(f64, f64)> {
     use konnect_sexp::geometry::{point_on_segment, points_coincident};
     use konnect_sexp::schematic::{
         extract_junctions, extract_lib_pins_for_unit, extract_symbol_instances, extract_wires,
-        find_lib_symbol, pin_endpoint, read_schematic,
+        find_lib_symbol, pin_endpoint,
     };
-    committed_read_fault(CommittedRead::Junctions)?;
     let tol = 0.01;
-    let (_, tree) = read_schematic(sch_path)?;
-    let wires = extract_wires(&tree);
+    let wires = extract_wires(tree);
     if wires.is_empty() {
-        return Ok(Vec::new());
+        return Vec::new();
     }
-    let junctions = extract_junctions(&tree);
+    let junctions = extract_junctions(tree);
     let lib_syms = tree
         .find("lib_symbols")
         .map(|n| n.find_all("symbol"))
         .unwrap_or_default();
     let mut to_add: Vec<(f64, f64)> = Vec::new();
-    for inst in extract_symbol_instances(&tree)
+    for inst in extract_symbol_instances(tree)
         .iter()
         .filter(|i| i.reference == reference)
     {
@@ -1629,14 +1646,7 @@ pub(crate) fn add_pin_midwire_junctions(
             }
         }
     }
-    if !to_add.is_empty() {
-        let mut sch = konnect_schematic_editor::Schematic::load(sch_path)?;
-        for &(x, y) in &to_add {
-            sch.add_junction(x, y);
-        }
-        sch.overwrite()?;
-    }
-    Ok(to_add)
+    to_add
 }
 
 /// A symbol-instance property positioned in absolute sheet coordinates, with

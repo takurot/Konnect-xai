@@ -619,10 +619,37 @@ pub(crate) fn merges_from_additions(
     Ok(merges)
 }
 
+impl AddedMerge {
+    /// The names of each before group of the merge.
+    pub(crate) fn before_names(&self) -> Vec<&[String]> {
+        match &self.change {
+            NetChange::Merge { before, .. } => {
+                before.iter().map(|view| view.names.as_slice()).collect()
+            }
+            NetChange::Split { .. } => Vec::new(),
+        }
+    }
+}
+
 impl SheetNets {
     /// Symbols whose pins a report cannot list.
     pub(crate) fn unlisted(&self) -> &[String] {
         &self.unlisted
+    }
+
+    /// The names of the sheet pins on the net of the label with this uuid.
+    pub(crate) fn sheet_pins_on_label_net(&mut self, uuid: &str) -> Vec<String> {
+        let Some(root) = self.label_root(uuid) else {
+            return Vec::new();
+        };
+        self.roots
+            .iter()
+            .filter(|(_, item_root)| **item_root == root)
+            .filter_map(|(item, _)| match item {
+                Item::SheetPin { name, .. } => Some(name.clone()),
+                _ => None,
+            })
+            .collect()
     }
 }
 

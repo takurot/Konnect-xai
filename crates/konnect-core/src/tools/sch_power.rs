@@ -1,36 +1,68 @@
-//! `add_power_symbol`: a power symbol at a point on the sheet (#37,
+//! `add_power_symbol`: a power symbol at a point on the sheet, refused when it
+//! would join nets the caller did not name, written once (#37,
 //! `docs/plans/issue-37-power-symbols.md`).
 
-use crate::mcp::protocol::CallToolResult;
+use super::sch_connectivity::{analysis_net_name, COINCIDENT_TOLERANCE};
+use super::sch_label_rename_guard::{merges_from_additions, SheetNets};
+use crate::mcp::{error::ToolErrorKind, protocol::CallToolResult};
 use crate::tool;
+use crate::tools::sch_components::{ComponentTargetUnit, PlacementFields};
+use crate::tools::sch_route_safety::allow_join;
+use crate::tools::sch_values::{net_name, schematic_coord};
 use crate::tools::{
-    get_path, require_f64, require_str, schematic_rotation_arg, ToolContext, ToolDef,
+    get_path, invalid_arg, schematic_rotation_arg, CommittedRead, SheetInstanceContext,
+    ToolContext, ToolDef,
 };
 use konnect_schematic_editor as cse;
-use konnect_sexp::geometry::round6;
-use serde_json::json;
+use konnect_sexp::geometry::{point_on_segment, points_coincident, round6};
+use konnect_sexp::schematic::{
+    extract_all_net_labels, extract_lib_pins_for_unit, extract_sheet_pins,
+    extract_symbol_instances, extract_wires, find_lib_symbol, pin_endpoint,
+    write_schematic_if_unchanged,
+};
+use konnect_sexp::writer::read_consistent;
+use konnect_sexp::{parse_sexp, SexpNode};
+use serde_json::{json, Value};
+use std::collections::BTreeSet;
+use std::path::Path;
+
+#[cfg(test)]
+#[path = "sch_power_tests.rs"]
+mod tests;
+
+const OPERATION: &str = "add_power_symbol";
 
 pub(super) fn tool() -> ToolDef {
     tool!(
-            "add_power_symbol",
-            "Add a power symbol (VCC, GND, etc.) to the schematic. Snaps the position to the \
-             1.27mm grid like the other placers, and reports the placed coordinates. Auto-numbers the \
-             internal #PWR reference to the lowest number free on the sheet. Preserves every \
-             saved hierarchy instance and reports committed-file readback; refuses stale \
-             instance metadata before writing.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "schematic": { "type": "string" },
-                    "power_net": { "type": "string", "description": "Net name (e.g. 'VCC', 'GND')" },
-                    "x": { "type": "number" }, "y": { "type": "number" },
-                    "rotation": { "type": "number", "description": "Multiple of 90 degrees, normalized modulo 360", "default": 0 }
-                },
-                "required": ["schematic", "power_net", "x", "y"]
-            }),
-            |args, ctx| async move { handle_add_power_symbol(args, ctx).await }
-        )
-        .with_kicad_config()
+        "add_power_symbol",
+        "Add a power symbol (VCC, GND, etc.) to the schematic. Snaps the position to the \
+         1.27mm grid like the other placers, and reports the placed coordinates. Auto-numbers the \
+         internal #PWR reference to the lowest number free on the sheet. power_net must name a \
+         power:<name> library symbol marked (power). Refused with would_join_nets unless \
+         allow_join is true, then listed in joins: a symbol on a net that already carries \
+         another name (a label, another power symbol, a hidden power pin, or a sheet pin of \
+         another name), and a junction that joins two nets at the point. A placement whose \
+         symbol definition does not resolve hides its pins from this check, so the call is then \
+         refused with plan_blocked unless allow_join is true. The check reads this sheet only. \
+         The same rail already at the point is a no-op (already_present, written false). A pin \
+         landing mid-wire gets its junction in the same write. Preserves every saved hierarchy \
+         instance and reports committed-file readback; refuses stale instance metadata before \
+         writing.",
+        json!({
+            "type": "object",
+            "properties": {
+                "schematic": { "type": "string" },
+                "power_net": { "type": "string", "description": "Net name (e.g. 'VCC', 'GND'); the library symbol is power:<power_net>" },
+                "x": { "type": "number" }, "y": { "type": "number" },
+                "rotation": { "type": "number", "description": "Multiple of 90 degrees, normalized modulo 360", "default": 0 },
+                "allow_join": { "type": "boolean", "default": false,
+                    "description": "Place a symbol that joins nets, and list each join in joins. Default false: refuse." }
+            },
+            "required": ["schematic", "power_net", "x", "y"]
+        }),
+        |args, ctx| async move { handle_add_power_symbol(args, ctx).await }
+    )
+    .with_kicad_config()
 }
 
 /// The lowest `#PWR` number no symbol on the sheet is using.
@@ -50,66 +82,194 @@ fn next_pwr_number(sch: &cse::Schematic) -> u32 {
 }
 
 pub(super) async fn handle_add_power_symbol(
-    args: &serde_json::Value,
+    args: &Value,
     _ctx: &ToolContext,
 ) -> anyhow::Result<CallToolResult> {
-    let sch_path = get_path(args, "schematic")?;
-    let power_net = match require_str(args, "power_net") {
-        Ok(v) => v.to_string(),
-        Err(e) => return Ok(e),
+    let path = get_path(args, "schematic")?;
+    if path.extension().and_then(|ext| ext.to_str()) != Some("kicad_sch") {
+        return Ok(invalid_arg("schematic", "must be a .kicad_sch file"));
+    }
+    let request = match PowerRequest::parse(args) {
+        Ok(request) => request,
+        Err(refusal) => return Ok(refusal),
     };
-    let x = match require_f64(args, "x") {
-        Ok(v) => v,
-        Err(e) => return Ok(e),
-    };
-    let y = match require_f64(args, "y") {
-        Ok(v) => v,
-        Err(e) => return Ok(e),
-    };
-    let rotation = match schematic_rotation_arg(args.get("rotation"), "rotation", Some(0.0)) {
-        Ok(rotation) => rotation,
-        Err(error) => return Ok(error),
-    };
-    // Snap like `place_one_component` does for the other two placers. Wires and
-    // labels are snapped to this grid, so a power symbol left off it cannot be
-    // reached by them: ERC reports the endpoint off grid and the pin
-    // unconnected (#662). Everything below, including the bound placement
-    // intent the readback is checked against, uses the snapped point.
-    let (x, y) = konnect_sexp::geometry::snap_point(x, y, 1.27);
+    let before = read_consistent(&path)?;
+    add_power_symbol(&path, &before, &request)
+}
 
-    let mut sch = cse::Schematic::load(&sch_path)?;
-    let context = match crate::tools::sheet_instance_context(&sch_path, &mut sch) {
+pub(crate) struct PowerRequest {
+    power_net: String,
+    x: f64,
+    y: f64,
+    rotation: f64,
+    allow_join: bool,
+}
+
+impl PowerRequest {
+    pub(crate) fn parse(args: &Value) -> Result<Self, CallToolResult> {
+        let power_net = net_name(args, "power_net")?;
+        if power_net.trim() != power_net {
+            return Err(invalid_arg(
+                "power_net",
+                "leading or trailing whitespace is part of a KiCad name; remove it",
+            ));
+        }
+        let x = schematic_coord(args, "x")?;
+        let y = schematic_coord(args, "y")?;
+        let rotation = schematic_rotation_arg(args.get("rotation"), "rotation", Some(0.0))?;
+        // Snap like `place_one_component` does for the other two placers. Wires and
+        // labels are snapped to this grid, so a power symbol left off it cannot be
+        // reached by them: ERC reports the endpoint off grid and the pin
+        // unconnected (#662).
+        let (x, y) = konnect_sexp::geometry::snap_point(x, y, 1.27);
+        Ok(Self {
+            power_net: power_net.to_owned(),
+            x,
+            y,
+            rotation,
+            allow_join: allow_join(args)?,
+        })
+    }
+
+    fn at(&self) -> String {
+        format!("({}, {})", round6(self.x), round6(self.y))
+    }
+}
+
+/// One new power symbol: its identity and where its pin goes.
+struct PowerSymbolPlan {
+    uuid: String,
+    reference: String,
+    lib_id: String,
+    at: (f64, f64),
+    rotation: f64,
+}
+
+/// Plan, guard, write and read back one symbol against `before`, the bytes
+/// the caller read. The write is refused as a conflict when the file no
+/// longer holds exactly those bytes.
+pub(crate) fn add_power_symbol(
+    path: &Path,
+    before: &str,
+    request: &PowerRequest,
+) -> anyhow::Result<CallToolResult> {
+    let mut sch = cse::Schematic::from_source(path, before)?;
+    let context = match crate::tools::sheet_instance_context(path, &mut sch) {
         Ok(context) => context,
         Err(error) => return Ok(error.into_tool_result()),
     };
-    if let Err(error) = crate::tools::validate_sheet_instance_state(&sch_path, &sch, &context) {
+    if let Err(error) = crate::tools::validate_sheet_instance_state(path, &sch, &context) {
         return Ok(error.into_tool_result());
     }
-
-    // Spelled by the rule `annotate_schematic` uses, which is eeschema's:
-    // `#PWR01`, `#PWR010`, `#PWR0100`. `{:03}` put a second spelling of the
-    // same number beside every eeschema-numbered symbol (#583).
-    let pwr_ref = super::sch_annotate::format_designator("#PWR", next_pwr_number(&sch));
-
-    // Embed the power symbol definition in lib_symbols
-    let lib_id = format!("power:{}", power_net);
-    let src = match crate::tools::library::KiCadSymbolSource::for_file(&sch_path) {
+    let before_tree = parse_sexp(before)?;
+    if let Some(existing) = existing_symbol_at(&before_tree, request) {
+        return Ok(CallToolResult::json(&existing));
+    }
+    let lib_id = format!("power:{}", request.power_net);
+    let src = match crate::tools::library::KiCadSymbolSource::for_file(path) {
         Ok(source) => source,
         Err(error) => return Ok(error.into_tool_result()),
     };
     if !cse::library::ensure_lib_symbol(&mut sch, &lib_id, &src) {
         return Ok(crate::tools::lib_symbol_not_found_error(&lib_id, &src));
     }
-    let metadata = cse::library::symbol_metadata(&sch, &lib_id);
-    let placement_fields =
-        super::sch_components::PlacementFields::resolve(&lib_id, &metadata, Some(&power_net), None);
+    if !is_power_definition(&sch, &lib_id) {
+        return Ok(invalid_arg(
+            "power_net",
+            &format!(
+                "{lib_id} is not a power symbol: its definition has no (power) marker, so it \
+                 would name no net"
+            ),
+        ));
+    }
+    // Spelled by the rule `annotate_schematic` uses, which is eeschema's:
+    // `#PWR01`, `#PWR010`, `#PWR0100`. `{:03}` put a second spelling of the
+    // same number beside every eeschema-numbered symbol (#583).
+    let plan = PowerSymbolPlan {
+        uuid: uuid::Uuid::new_v4().to_string(),
+        reference: super::sch_annotate::format_designator("#PWR", next_pwr_number(&sch)),
+        lib_id,
+        at: (request.x, request.y),
+        rotation: request.rotation,
+    };
+    let placement = add_power_symbol_to(&mut sch, &context, &request.power_net, &plan);
+    // A power pin landing mid-segment on an existing wire needs a junction
+    // dot, or KiCad ERC reports it as not connected. It goes into the same
+    // candidate, so the guard sees it and one write carries both.
+    let junctions =
+        crate::tools::pin_midwire_junctions(&parse_sexp(&sch.to_source())?, &plan.reference);
+    for &(x, y) in &junctions {
+        sch.add_junction(x, y);
+    }
+    let candidate = sch.to_source();
 
-    // Build the Symbol struct
-    let mut sym = cse::Symbol::new(format!("power:{}", power_net), x, y);
+    let (guard, after) = match join_guard(before, &candidate, &plan, request) {
+        Ok(found) => found,
+        Err(reason) => return Ok(plan_blocked(vec![reason])),
+    };
+    let unlisted = after.unlisted().to_vec();
+    if let Some(refusal) = refusal(&guard, &unlisted, request) {
+        return Ok(refusal);
+    }
+    let warnings = warnings(&before_tree, request, &unlisted);
+
+    write_schematic_if_unchanged(path, before, &candidate)?;
+    match read_back(path, &candidate, &placement, &context) {
+        Ok(observed) => Ok(respond(observed, &junctions, guard.joins, warnings)),
+        Err(reason) => Ok(crate::tools::saved_file_uncertain(path, OPERATION, reason)),
+    }
+}
+
+/// The written symbol's readback with what the call added and found.
+fn respond(
+    mut observed: Value,
+    junctions: &[(f64, f64)],
+    joins: Vec<Value>,
+    warnings: Vec<String>,
+) -> CallToolResult {
+    observed["added_power"] = observed["value"].clone();
+    observed["junctions_added"] = json!(junctions
+        .iter()
+        .map(|&(x, y)| json!({"x": round6(x), "y": round6(y)}))
+        .collect::<Vec<_>>());
+    observed["already_present"] = json!(false);
+    observed["written"] = json!(true);
+    observed["joins"] = json!(joins);
+    observed["warnings"] = json!(warnings);
+    CallToolResult::json(&observed)
+}
+
+/// The refusal for a call that would join nets, or that the guard could not
+/// check, unless the caller allowed joins.
+fn refusal(guard: &Guard, unlisted: &[String], request: &PowerRequest) -> Option<CallToolResult> {
+    if request.allow_join {
+        None
+    } else if !guard.reasons.is_empty() {
+        Some(refuse_joins(guard, request))
+    } else if !unlisted.is_empty() {
+        Some(plan_blocked(vec![unlisted_reason(unlisted)]))
+    } else {
+        None
+    }
+}
+
+/// Add the planned symbol to `sch` with its library fields and one instance
+/// entry per sheet instance, and return the placement the readback checks.
+fn add_power_symbol_to(
+    sch: &mut cse::Schematic,
+    context: &SheetInstanceContext,
+    power_net: &str,
+    plan: &PowerSymbolPlan,
+) -> ComponentTargetUnit {
+    let lib_id = &plan.lib_id;
+    let ((x, y), rotation) = (plan.at, plan.rotation);
+    let metadata = cse::library::symbol_metadata(sch, lib_id);
+    let placement_fields = PlacementFields::resolve(lib_id, &metadata, Some(power_net), None);
+    let mut sym = cse::Symbol::new(lib_id.clone(), x, y);
     sym.at.rotation = Some(rotation);
     sym.unit = 1;
     sym.set_attributes(placement_fields.attributes);
-    sym.uuid = uuid::Uuid::new_v4().to_string();
+    sym.uuid = plan.uuid.clone();
 
     // Property (at …) is absolute sheet coords — same as add_schematic_component.
     // Bare Property::new writes no (at); KiCad then defaults to (0,0) and every
@@ -135,7 +295,7 @@ pub(super) async fn handle_add_power_symbol(
     let centred = cse::library::FieldJustify::default();
     sym.properties.push(positioned(
         "Reference",
-        &pwr_ref,
+        &plan.reference,
         ref_x,
         ref_y,
         ref_rot,
@@ -183,62 +343,252 @@ pub(super) async fn handle_add_power_symbol(
     // without a resolvable "/<root-uuid>" path KiCAD's netlister drops the
     // symbol from net formation.
     for instance_path in &context.instance_paths {
-        sym.set_instance_path(&context.project_name, instance_path, &pwr_ref, 1);
+        sym.set_instance_path(&context.project_name, instance_path, &plan.reference, 1);
     }
 
-    let uuid = sym.uuid.clone();
-    let placement = super::sch_components::ComponentTargetUnit::placement(
-        &uuid,
-        &context,
-        &lib_id,
+    let placement = ComponentTargetUnit::placement(
+        &plan.uuid,
+        context,
+        lib_id,
         x,
         y,
         rotation,
         // add_power_symbol takes no mirror; a power symbol is placed upright
         // and the readback asserts nothing put a reflection on it.
         None,
-        &pwr_ref,
+        &plan.reference,
         &placement_fields,
         1,
     );
     sch.add_symbol(sym);
-    sch.overwrite()?;
+    placement
+}
 
-    // A power pin landing mid-segment on an existing wire needs a junction
-    // dot, or KiCad ERC reports it as not connected.
-    // The symbol is on disk from here on, so a failure is an uncertain
-    // outcome rather than "nothing happened".
-    let uncertain = |reason: String| {
-        Ok(crate::tools::saved_file_uncertain(
-            &sch_path,
-            "add_power_symbol",
-            reason,
-        ))
+/// Whether the embedded definition `lib_id` carries KiCad's `(power)` marker,
+/// without which the symbol names no net.
+fn is_power_definition(sch: &cse::Schematic, lib_id: &str) -> bool {
+    sch.raw_other
+        .iter()
+        .filter(|node| node.tag() == Some("lib_symbols"))
+        .flat_map(|node| node.find_all("symbol"))
+        .filter(|symbol| symbol.value() == Some(lib_id))
+        .any(|symbol| symbol.find("power").is_some())
+}
+
+/// A `(power)` symbol already at the point whose placed Value names the
+/// requested rail, as the no-write response. The Value names the net in
+/// KiCad, not the `lib_id`, and a pin of any type counts, so `PWR_FLAG` is
+/// found too.
+fn existing_symbol_at(tree: &SexpNode, request: &PowerRequest) -> Option<Value> {
+    let rail = analysis_net_name(&request.power_net);
+    let library = tree
+        .find("lib_symbols")
+        .map(|node| node.find_all("symbol"))
+        .unwrap_or_default();
+    extract_symbol_instances(tree)
+        .into_iter()
+        .find_map(|instance| {
+            let definition = find_lib_symbol(&library, &instance)?;
+            let on_point = definition.find("power").is_some()
+                && analysis_net_name(&instance.value) == rail
+                && extract_lib_pins_for_unit(definition, instance.unit)
+                    .iter()
+                    .any(|pin| {
+                        let (x, y) = pin_endpoint(pin, instance.pin_transform());
+                        points_coincident(x, y, request.x, request.y, COINCIDENT_TOLERANCE)
+                    });
+            on_point.then(|| {
+                json!({
+                    "reference": instance.reference,
+                    "uuid": instance.uuid,
+                    "lib_id": instance.lib_id,
+                    "value": instance.value,
+                    "x": round6(request.x),
+                    "y": round6(request.y),
+                    "already_present": true,
+                    "written": false,
+                    "joins": [],
+                    "warnings": [],
+                    "junctions_added": [],
+                })
+            })
+        })
+}
+
+/// What the join guard found on the candidate.
+struct Guard {
+    reasons: Vec<String>,
+    nets: BTreeSet<String>,
+    joins: Vec<Value>,
+}
+
+impl Guard {
+    fn refuse(&mut self, reason: String, nets: impl IntoIterator<Item = String>, join: Value) {
+        self.reasons.push(reason);
+        self.nets.extend(nets);
+        self.joins.push(join);
+    }
+}
+
+/// Joins the new symbol makes on this sheet: a second name on its net (a
+/// label, power symbol or hidden power pin, read on the candidate graph), a
+/// sheet pin of another name, and a merge that reaches more than the net at
+/// the point and groups already named only `power_net`.
+fn join_guard(
+    before: &str,
+    candidate: &str,
+    plan: &PowerSymbolPlan,
+    request: &PowerRequest,
+) -> Result<(Guard, SheetNets), String> {
+    let before_nets = SheetNets::of(before)?;
+    let mut after = SheetNets::of(candidate)?;
+    let rail = analysis_net_name(&request.power_net);
+    let mut guard = Guard {
+        reasons: Vec::new(),
+        nets: BTreeSet::new(),
+        joins: Vec::new(),
     };
-    let junctions_added = match crate::tools::add_pin_midwire_junctions(&sch_path, &pwr_ref) {
-        Ok(junctions) => junctions,
-        Err(error) => return uncertain(format!("post-write junction processing failed: {error}")),
-    };
-    let committed = match crate::tools::load_committed_schematic(&sch_path) {
-        Ok(committed) => committed,
-        Err(error) => return uncertain(format!("saved schematic could not be reloaded: {error}")),
-    };
-    let mut observed = match super::sch_components::placed_component_readback(
-        &sch_path, &committed, &placement, &context,
-    ) {
-        Ok(result) => result,
-        Err(error) => {
-            return uncertain(format!(
+    for merge in merges_from_additions(&before_nets, &after)? {
+        let names = merge.before_names();
+        let foreign = names
+            .iter()
+            .filter(|names| **names != [rail.clone()])
+            .count();
+        if foreign < 2 {
+            continue;
+        }
+        let nets: Vec<String> = names
+            .iter()
+            .flat_map(|names| names.iter().cloned())
+            .collect();
+        let reason = merge
+            .change
+            .reason_for(&format!("a {rail} symbol at {}", request.at()));
+        guard.refuse(reason, nets, merge.change.to_json());
+    }
+    let others: Vec<String> = after
+        .names_on_label_net(&plan.uuid)
+        .into_iter()
+        .filter(|name| *name != rail)
+        .collect();
+    if !others.is_empty() {
+        let reason = format!(
+            "the net at {} would carry '{rail}' and {}: two names on one net",
+            request.at(),
+            quoted(&others)
+        );
+        let nets: Vec<String> = others.into_iter().chain([rail.clone()]).collect();
+        let join = json!({ "kind": "second_name", "nets": nets });
+        guard.refuse(reason, nets, join);
+    }
+    let pins: Vec<String> = after
+        .sheet_pins_on_label_net(&plan.uuid)
+        .into_iter()
+        .filter(|name| analysis_net_name(name) != rail)
+        .collect();
+    if !pins.is_empty() {
+        let reason = format!(
+            "the net at {} leaves this sheet through sheet pin {}, and '{rail}' would rename it \
+             on both sheets",
+            request.at(),
+            quoted(&pins)
+        );
+        let nets: Vec<String> = pins.iter().cloned().chain([rail.clone()]).collect();
+        let join = json!({ "kind": "sheet_pin", "sheet_pins": pins, "nets": nets });
+        guard.refuse(reason, nets, join);
+    }
+    Ok((guard, after))
+}
+
+fn quoted(names: &[String]) -> String {
+    let names: Vec<String> = names.iter().map(|name| format!("'{name}'")).collect();
+    names.join(", ")
+}
+
+fn refuse_joins(guard: &Guard, request: &PowerRequest) -> CallToolResult {
+    let message = format!(
+        "{OPERATION} wrote nothing: {}; set allow_join: true to join the nets explicitly",
+        guard.reasons.join("; ")
+    );
+    CallToolResult::error_kind(
+        ToolErrorKind::WouldJoinNets {
+            nets: guard.nets.iter().cloned().collect(),
+            at: vec![[round6(request.x), round6(request.y)]],
+        },
+        message,
+    )
+}
+
+fn plan_blocked(reasons: Vec<String>) -> CallToolResult {
+    let message = format!("{OPERATION} wrote nothing: {}", reasons.join("; "));
+    CallToolResult::error_kind(
+        ToolErrorKind::PlanBlocked {
+            operation: OPERATION.to_owned(),
+            reasons,
+        },
+        message,
+    )
+}
+
+fn unlisted_reason(unlisted: &[String]) -> String {
+    format!(
+        "the library definition of {} does not resolve, so their pins are on no net here and \
+         the join check cannot see them; fix the symbol, or set allow_join: true to place the \
+         symbol unchecked against them",
+        unlisted.join(", ")
+    )
+}
+
+/// Re-read the written file, confirm it holds the candidate, and read the new
+/// symbol back. `Err` is a reason for an uncertain outcome.
+fn read_back(
+    path: &Path,
+    candidate: &str,
+    placement: &ComponentTargetUnit,
+    context: &SheetInstanceContext,
+) -> Result<Value, String> {
+    crate::tools::committed_read_fault(CommittedRead::Reload)
+        .map_err(|error| format!("saved schematic could not be reloaded: {error}"))?;
+    let committed = read_consistent(path)
+        .map_err(|error| format!("saved schematic could not be reloaded: {error}"))?;
+    if committed != candidate {
+        return Err("the file does not hold the planned bytes".to_owned());
+    }
+    let committed = cse::Schematic::from_source(path, committed)
+        .map_err(|error| format!("saved schematic could not be parsed: {error}"))?;
+    super::sch_components::placed_component_readback(path, &committed, placement, context).map_err(
+        |error| {
+            format!(
                 "saved placement readback failed: {}",
                 super::sch_components::tool_error_summary(&error)
-            ))
-        }
-    };
-    observed["added_power"] = observed["value"].clone();
-    observed["junctions_added"] = json!(junctions_added
-        .iter()
-        .map(|&(x, y)| json!({"x": round6(x), "y": round6(y)}))
-        .collect::<Vec<_>>());
+            )
+        },
+    )
+}
 
-    Ok(CallToolResult::json(&observed))
+/// What KiCad ERC will flag, or the guard could not check, that is not refused.
+fn warnings(tree: &SexpNode, request: &PowerRequest, unlisted: &[String]) -> Vec<String> {
+    let (x, y) = (request.x, request.y);
+    let on_point = |(px, py): (f64, f64)| points_coincident(px, py, x, y, COINCIDENT_TOLERANCE);
+    let touches = extract_wires(tree)
+        .iter()
+        .any(|w| point_on_segment(x, y, w.x1, w.y1, w.x2, w.y2, COINCIDENT_TOLERANCE))
+        || super::all_pin_endpoints(tree).into_iter().any(on_point)
+        || extract_sheet_pins(tree).into_iter().any(on_point)
+        || extract_all_net_labels(tree)
+            .iter()
+            .any(|label| on_point((label.x, label.y)));
+    let mut warnings = Vec::new();
+    if !touches {
+        warnings.push(format!(
+            "the {} symbol at {} touches nothing: no wire, pin, label or sheet pin is there, so \
+             it names no net until something is wired to it",
+            request.power_net,
+            request.at()
+        ));
+    }
+    if !unlisted.is_empty() {
+        warnings.push(unlisted_reason(unlisted));
+    }
+    warnings
 }

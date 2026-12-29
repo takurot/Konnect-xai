@@ -4420,7 +4420,7 @@ mod power_symbol_tests {
             &path,
             // Anchors copied from KiCad 10's power.kicad_sym: GND points down,
             // so both fields anchor below the origin in Y-up library space.
-            "(kicad_sch\n  (version 20250610)\n  (generator \"konnect\")\n  (uuid \"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\")\n  (paper \"A4\")\n  (lib_symbols\n    (symbol \"power:GND\"\n      (property \"Reference\" \"#PWR\" (at 0 -6.35 0))\n      (property \"Value\" \"GND\" (at 0 -3.81 0))\n    )\n  )\n)\n",
+            "(kicad_sch\n  (version 20250610)\n  (generator \"konnect\")\n  (uuid \"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\")\n  (paper \"A4\")\n  (lib_symbols\n    (symbol \"power:GND\"\n      (power)\n      (symbol \"GND_0_1\" (pin power_in line (at 0 0 270) (length 0) hide (name \"GND\") (number \"1\")))\n      (property \"Reference\" \"#PWR\" (at 0 -6.35 0))\n      (property \"Value\" \"GND\" (at 0 -3.81 0))\n    )\n  )\n)\n",
         )
         .unwrap();
 
@@ -4487,7 +4487,7 @@ mod power_symbol_tests {
         let path = dir.path().join("power-metadata.kicad_sch");
         std::fs::write(
             &path,
-            "(kicad_sch\n  (version 20250610)\n  (generator \"konnect\")\n  (uuid \"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\")\n  (paper \"A4\")\n  (lib_symbols\n    (symbol \"power:GND\"\n      (in_bom no) (on_board no) (dnp yes) (exclude_from_sim yes) (in_pos_files no)\n      (property \"Reference\" \"#PWR\" (at 0 -6.35 0))\n      (property \"Value\" \"GND\" (at 0 -3.81 0))\n      (property \"Footprint\" \"Test:Power_Point\" (at 0 0 0))\n      (property \"Datasheet\" \"https://example.com/gnd.pdf\" (at 0 0 0))\n      (property \"Description\" \"Ground power symbol\" (at 0 0 0))\n    )\n  )\n)\n",
+            "(kicad_sch\n  (version 20250610)\n  (generator \"konnect\")\n  (uuid \"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\")\n  (paper \"A4\")\n  (lib_symbols\n    (symbol \"power:GND\"\n      (power)\n      (symbol \"GND_0_1\" (pin power_in line (at 0 0 270) (length 0) hide (name \"GND\") (number \"1\")))\n      (in_bom no) (on_board no) (dnp yes) (exclude_from_sim yes) (in_pos_files no)\n      (property \"Reference\" \"#PWR\" (at 0 -6.35 0))\n      (property \"Value\" \"GND\" (at 0 -3.81 0))\n      (property \"Footprint\" \"Test:Power_Point\" (at 0 0 0))\n      (property \"Datasheet\" \"https://example.com/gnd.pdf\" (at 0 0 0))\n      (property \"Description\" \"Ground power symbol\" (at 0 0 0))\n    )\n  )\n)\n",
         )
         .unwrap();
 
@@ -4545,7 +4545,7 @@ mod power_symbol_tests {
         let path = dir.path().join("vcc.kicad_sch");
         std::fs::write(
             &path,
-            "(kicad_sch\n  (version 20250610)\n  (generator \"konnect\")\n  (uuid \"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\")\n  (paper \"A4\")\n  (lib_symbols\n    (symbol \"power:VCC\"\n      (property \"Reference\" \"#PWR\" (at 0 -3.81 0))\n      (property \"Value\" \"VCC\" (at 0 3.556 0))\n    )\n  )\n)\n",
+            "(kicad_sch\n  (version 20250610)\n  (generator \"konnect\")\n  (uuid \"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\")\n  (paper \"A4\")\n  (lib_symbols\n    (symbol \"power:VCC\"\n      (power)\n      (symbol \"VCC_0_1\" (pin power_in line (at 0 0 90) (length 0) hide (name \"VCC\") (number \"1\")))\n      (property \"Reference\" \"#PWR\" (at 0 -3.81 0))\n      (property \"Value\" \"VCC\" (at 0 3.556 0))\n    )\n  )\n)\n",
         )
         .unwrap();
 
@@ -4586,7 +4586,7 @@ mod power_symbol_tests {
         let path = dir.path().join("gnd.kicad_sch");
         std::fs::write(
             &path,
-            "(kicad_sch\n  (version 20250610)\n  (generator \"konnect\")\n  (uuid \"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\")\n  (paper \"A4\")\n  (lib_symbols\n    (symbol \"power:GND\"\n      (property \"Reference\" \"#PWR\" (at 0 -6.35 0))\n      (property \"Value\" \"GND\" (at 0 -3.81 0))\n    )\n  )\n)\n",
+            "(kicad_sch\n  (version 20250610)\n  (generator \"konnect\")\n  (uuid \"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\")\n  (paper \"A4\")\n  (lib_symbols\n    (symbol \"power:GND\"\n      (power)\n      (symbol \"GND_0_1\" (pin power_in line (at 0 0 270) (length 0) hide (name \"GND\") (number \"1\")))\n      (property \"Reference\" \"#PWR\" (at 0 -6.35 0))\n      (property \"Value\" \"GND\" (at 0 -3.81 0))\n    )\n  )\n)\n",
         )
         .unwrap();
 
@@ -4769,7 +4769,7 @@ mod power_symbol_tests {
     /// preflight holds to the name of the file it is written to.
     fn sheet_with_power_symbols(project: &str, designators: &[String]) -> String {
         let mut sheet = String::from(
-            "(kicad_sch\n  (version 20250610)\n  (generator \"konnect\")\n  (uuid \"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\")\n  (paper \"A4\")\n  (lib_symbols\n    (symbol \"power:GND\"\n      (property \"Reference\" \"#PWR\" (at 0 -6.35 0))\n      (property \"Value\" \"GND\" (at 0 -3.81 0))\n    )\n  )\n",
+            "(kicad_sch\n  (version 20250610)\n  (generator \"konnect\")\n  (uuid \"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\")\n  (paper \"A4\")\n  (lib_symbols\n    (symbol \"power:GND\"\n      (power)\n      (symbol \"GND_0_1\" (pin power_in line (at 0 0 270) (length 0) hide (name \"GND\") (number \"1\")))\n      (property \"Reference\" \"#PWR\" (at 0 -6.35 0))\n      (property \"Value\" \"GND\" (at 0 -3.81 0))\n    )\n  )\n",
         );
         for (index, designator) in designators.iter().enumerate() {
             sheet.push_str(&format!(
@@ -5476,7 +5476,7 @@ mod committed_power_symbol_readback_tests {
     use crate::tools::sch_power::handle_add_power_symbol;
     use crate::tools::{fail_next_committed_read, CommittedRead};
 
-    const GND_SHEET: &str = "(kicad_sch\n  (version 20250610)\n  (generator \"konnect\")\n  (uuid \"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\")\n  (paper \"A4\")\n  (lib_symbols\n    (symbol \"power:GND\"\n      (property \"Reference\" \"#PWR\" (at 0 -6.35 0))\n      (property \"Value\" \"GND\" (at 0 -3.81 0))\n    )\n  )\n)\n";
+    const GND_SHEET: &str = "(kicad_sch\n  (version 20250610)\n  (generator \"konnect\")\n  (uuid \"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\")\n  (paper \"A4\")\n  (lib_symbols\n    (symbol \"power:GND\"\n      (power)\n      (symbol \"GND_0_1\" (pin power_in line (at 0 0 270) (length 0) hide (name \"GND\") (number \"1\")))\n      (property \"Reference\" \"#PWR\" (at 0 -6.35 0))\n      (property \"Value\" \"GND\" (at 0 -3.81 0))\n    )\n  )\n)\n";
 
     async fn add_gnd_after_fault(
         read: CommittedRead,
@@ -5532,12 +5532,6 @@ mod committed_power_symbol_readback_tests {
                 .any(|symbol| symbol.reference() == Some("#PWR01")),
             "the power symbol was written before the failure"
         );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_failed_junction_pass_after_adding_power_is_uncertain() {
-        let (_directory, path, result) = add_gnd_after_fault(CommittedRead::Junctions).await;
-        assert_uncertain_and_written(&result, &path);
     }
 
     #[tokio::test(flavor = "current_thread")]
