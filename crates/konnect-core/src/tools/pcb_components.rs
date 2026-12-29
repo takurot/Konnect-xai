@@ -3729,12 +3729,15 @@ pub(crate) fn pad_info_from_sexp(
         .filter_map(konnect_sexp::SexpNode::as_str)
         .map(str::to_string)
         .collect();
-    let offset = pad.find("offset").and_then(|offset| {
-        Some(konnect_ipc::IpcVector2 {
-            x: offset.get_f64(1)?,
-            y: offset.get_f64(2)?,
-        })
-    });
+    let offset = pad
+        .find("drill")
+        .and_then(|drill| drill.find("offset"))
+        .and_then(|offset| {
+            Some(konnect_ipc::IpcVector2 {
+                x: offset.get_f64(1)?,
+                y: offset.get_f64(2)?,
+            })
+        });
     let corner_rounding_ratio = pad
         .find("roundrect_rratio")
         .and_then(|node| node.get_f64(1));

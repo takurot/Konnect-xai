@@ -71,7 +71,7 @@ async fn resizing_one_dimension_keeps_the_other() {
 async fn drill_is_replaced_when_present_and_added_when_absent() {
     let after = edited(json!({"pad_number": "1", "drill": 0.6})).await;
     assert!(
-        after.contains("(layers \"F.Cu\" \"F.Paste\" \"F.Mask\") (drill 0.6))"),
+        after.contains("(size 1 1.5) (drill 0.6) (layers \"F.Cu\" \"F.Paste\" \"F.Mask\"))"),
         "{after}"
     );
     let after = edited(json!({"pad_number": "2", "drill": 1.1})).await;
@@ -191,5 +191,198 @@ async fn a_file_that_is_not_a_footprint_is_refused_untouched() {
             text(&result)
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
+    }
+}
+
+const DRILLS: &str = include_str!("../../tests/fixtures/pad_drill_shapes_kicad10.kicad_mod");
+const CRLF_TABS: &str = include_str!("../../tests/fixtures/pad_zone_connect_kicad10.kicad_mod");
+
+fn refused_field(result: &CallToolResult) -> serde_json::Value {
+    assert!(result.is_error, "{}", text(result));
+    let body: serde_json::Value = serde_json::from_str(&text(result)).unwrap();
+    assert_eq!(body["error"]["kind"], "invalid_argument", "{body}");
+    body["error"]["field"].clone()
+}
+
+async fn edit_source(source: &str, args: serde_json::Value) -> (CallToolResult, String) {
+    let (_d, path) = footprint_file(source);
+    let result = edit(&path, args).await;
+    (result, std::fs::read_to_string(&path).unwrap())
+}
+
+fn replaced_after(source: &str, anchor: &str, from: &str, to: &str) -> String {
+    let start = source.find(anchor).expect("anchor");
+    let tail = &source[start..];
+    assert!(tail.contains(from), "{from} after {anchor}");
+    format!("{}{}", &source[..start], tail.replacen(from, to, 1))
+}
+
+#[tokio::test]
+async fn a_numeric_drill_on_an_oval_hole_is_refused_on_drill_without_writing() {
+    for pad in ["2", "3"] {
+        let (result, after) = edit_source(DRILLS, json!({"pad_number": pad, "drill": 1.2})).await;
+        assert_eq!(refused_field(&result), "drill", "pad {pad}: {after}");
+        assert!(text(&result).contains("oval"), "{}", text(&result));
+        assert_eq!(after, DRILLS, "pad {pad}");
+    }
+}
+
+#[tokio::test]
+async fn a_numeric_drill_keeps_the_offset_kicad_nests_inside_it() {
+    let (result, after) = edit_source(DRILLS, json!({"pad_number": "1", "drill": 1.2})).await;
+    assert!(!result.is_error, "{}", text(&result));
+    assert_eq!(after, DRILLS.replacen("(drill 1\n", "(drill 1.2\n", 1));
+}
+
+#[tokio::test]
+async fn a_pad_number_that_looks_like_a_clause_is_neither_edited_nor_mistaken_for_one() {
+    let source = DRILLS.replacen("(pad \"4\"", "(pad \"(at 9)\"", 1);
+    let (result, after) = edit_source(&source, json!({"pad_number": "(at 9)", "x": 5})).await;
+    assert!(!result.is_error, "{}", text(&result));
+    assert_eq!(
+        after,
+        replaced_after(&source, "(pad \"(at 9)\"", "(at 12 0)", "(at 5 0)")
+    );
+
+    let source = DRILLS.replacen("(pad \"4\"", "(pad \"(size 1)\"", 1);
+    let (result, after) = edit_source(&source, json!({"pad_number": "(size 1)", "width": 3})).await;
+    assert!(!result.is_error, "{}", text(&result));
+    assert_eq!(
+        after,
+        replaced_after(&source, "(pad \"(size 1)\"", "(size 2 2)", "(size 3 2)")
+    );
+
+    let source = DRILLS.replacen("(pad \"4\"", "(pad \"a\\\"b\"", 1);
+    let (result, after) =
+        edit_source(&source, json!({"pad_number": "a\"b", "new_number": "7"})).await;
+    assert!(!result.is_error, "{}", text(&result));
+    assert_eq!(after, source.replacen("(pad \"a\\\"b\"", "(pad \"7\"", 1));
+}
+
+#[tokio::test]
+async fn a_non_number_coordinate_is_refused_on_its_field() {
+    for field in ["x", "y"] {
+        let (result, after) = edit_source(FOOTPRINT, json!({"pad_number": "1", field: "5"})).await;
+        assert_eq!(refused_field(&result), field);
+        assert_eq!(after, FOOTPRINT, "{field}");
+    }
+}
+
+#[tokio::test]
+async fn editing_a_kicad_saved_crlf_tab_pad_changes_only_the_edited_bytes() {
+    let pad = "\t(pad \"1\" thru_hole circle";
+    let cases = [
+        (json!({"x": 1.5}), "(at 0 0)", "(at 1.5 0)"),
+        (json!({"y": -2}), "(at 0 0)", "(at 0 -2)"),
+        (json!({"width": 4}), "(size 3.6 3.6)", "(size 4 3.6)"),
+        (json!({"height": 4}), "(size 3.6 3.6)", "(size 3.6 4)"),
+        (json!({"drill": 3}), "(drill 3.2)", "(drill 3)"),
+        (json!({"new_number": "9"}), "(pad \"1\"", "(pad \"9\""),
+        (
+            json!({"shape": "oval"}),
+            "thru_hole circle",
+            "thru_hole oval",
+        ),
+        (json!({"shape": "roundrect"}), "circle\r\n", "roundrect\r\n"),
+    ];
+    for (mut args, from, to) in cases {
+        args["pad_number"] = json!("1");
+        let (result, after) = edit_source(CRLF_TABS, args.clone()).await;
+        assert!(!result.is_error, "{args}: {}", text(&result));
+        let mut expected = replaced_after(CRLF_TABS, pad, from, to);
+        if args["shape"] == "roundrect" {
+            expected = replaced_after(
+                &expected,
+                "\t(pad \"1\" thru_hole roundrect",
+                "(remove_unused_layers no)\r\n",
+                "(remove_unused_layers no)\r\n\t\t(roundrect_rratio 0.25)\r\n",
+            );
+        }
+        assert_eq!(after, expected, "{args}");
+    }
+
+    for args in [
+        json!({"pad_number": "1"}),
+        json!({"pad_number": "1", "x": 0, "y": 0, "width": 3.6, "drill": 3.2}),
+    ] {
+        let (result, after) = edit_source(CRLF_TABS, args.clone()).await;
+        assert!(!result.is_error, "{args}: {}", text(&result));
+        assert_eq!(
+            after, CRLF_TABS,
+            "{args} must leave the file byte-identical"
+        );
+    }
+}
+
+#[tokio::test]
+async fn saved_pads_report_the_offset_kicad_nests_inside_the_drill() {
+    let (_d, path) = footprint_file(DRILLS);
+    let result = handle_get_footprint_info(
+        &json!({"footprint_path": path.display().to_string(), "include_pads": true}),
+        &ctx(),
+    )
+    .await
+    .unwrap();
+    assert!(!result.is_error, "{}", text(&result));
+    let body: serde_json::Value = serde_json::from_str(&text(&result)).unwrap();
+    let offset = |index: usize| body["pads"][index]["copper_layers"][0]["offset"].clone();
+    assert_eq!(offset(0), json!({"x": 0.5, "y": 0.0}), "{body}");
+    assert_eq!(offset(2), json!({"x": 0.0, "y": 1.0}), "{body}");
+    for index in [1, 3] {
+        assert!(offset(index).is_null(), "pad {index}: {body}");
+    }
+}
+
+#[test]
+fn a_child_goes_where_kicad_writes_it_and_duplicates_are_folded() {
+    use super::pad_edit::set_pad_child;
+    assert_eq!(
+        set_pad_child("(pad \"1\" smd rect)", "drill", Some("(drill 1)")),
+        "(pad \"1\" smd rect (drill 1))"
+    );
+    assert_eq!(
+        set_pad_child(
+            "(pad \"1\" smd rect (at 1 2) (layers \"F.Cu\") (at 3 4))",
+            "at",
+            Some("(at 5 6)")
+        ),
+        "(pad \"1\" smd rect (at 5 6) (layers \"F.Cu\"))"
+    );
+    assert_eq!(
+        set_pad_child("(pad \"1\" smd rect (at 1 2) (uuid \"u\"))", "at", None),
+        "(pad \"1\" smd rect (uuid \"u\"))"
+    );
+}
+
+#[tokio::test]
+async fn an_edit_with_nothing_to_change_in_the_pad_is_refused_on_its_field() {
+    let cases = [
+        (
+            "(pad \"1\" smd rect (size 1 1) (layers \"F.Cu\"))",
+            json!({"x": 1}),
+            "x",
+        ),
+        (
+            "(pad \"1\" smd rect (at 0) (size 1 1) (layers \"F.Cu\"))",
+            json!({"y": 1}),
+            "y",
+        ),
+        (
+            "(pad \"1\" smd rect (at 0 0) (layers \"F.Cu\"))",
+            json!({"height": 1}),
+            "height",
+        ),
+        (
+            "(pad \"1\" thru_hole rect (at 0 0) (size 1 1) (drill (offset 0 1)) (layers \"*.Cu\"))",
+            json!({"drill": 0.5}),
+            "drill",
+        ),
+    ];
+    for (pad, mut args, field) in cases {
+        let source = format!("(footprint \"X\"\n  {pad}\n)\n");
+        args["pad_number"] = json!("1");
+        let (result, after) = edit_source(&source, args.clone()).await;
+        assert_eq!(refused_field(&result), field, "{args}");
+        assert_eq!(after, source, "{args}");
     }
 }
