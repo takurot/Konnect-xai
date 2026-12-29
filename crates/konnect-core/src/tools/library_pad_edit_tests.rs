@@ -68,12 +68,7 @@ async fn resizing_one_dimension_keeps_the_other() {
 }
 
 #[tokio::test]
-async fn drill_is_replaced_when_present_and_added_when_absent() {
-    let after = edited(json!({"pad_number": "1", "drill": 0.6})).await;
-    assert!(
-        after.contains("(size 1 1.5) (drill 0.6) (layers \"F.Cu\" \"F.Paste\" \"F.Mask\"))"),
-        "{after}"
-    );
+async fn drill_is_replaced_when_present() {
     let after = edited(json!({"pad_number": "2", "drill": 1.1})).await;
     assert!(
         after.contains("(drill 1.1)") && !after.contains("(drill 0.8)"),
@@ -384,24 +379,24 @@ async fn saved_pads_report_the_offset_kicad_nests_inside_the_drill() {
 }
 
 #[test]
-fn a_child_goes_where_kicad_writes_it_and_duplicates_are_folded() {
+fn a_child_goes_where_kicad_writes_it_and_a_repeated_one_is_refused() {
     use super::pad_edit::set_pad_child;
+    let set = |pad, head, clause| set_pad_child(pad, head, clause, "x");
     assert_eq!(
-        set_pad_child("(pad \"1\" smd rect)", "drill", Some("(drill 1)")),
+        set("(pad \"1\" smd rect)", "drill", Some("(drill 1)")).unwrap(),
         "(pad \"1\" smd rect (drill 1))"
     );
     assert_eq!(
-        set_pad_child(
-            "(pad \"1\" smd rect (at 1 2) (layers \"F.Cu\") (at 3 4))",
-            "at",
-            Some("(at 5 6)")
-        ),
-        "(pad \"1\" smd rect (at 5 6) (layers \"F.Cu\"))"
-    );
-    assert_eq!(
-        set_pad_child("(pad \"1\" smd rect (at 1 2) (uuid \"u\"))", "at", None),
+        set("(pad \"1\" smd rect (at 1 2) (uuid \"u\"))", "at", None).unwrap(),
         "(pad \"1\" smd rect (uuid \"u\"))"
     );
+    let repeated = "(pad \"1\" smd rect (at 1 2) (layers \"F.Cu\") (at 3 4))";
+    for clause in [Some("(at 5 6)"), None] {
+        assert_eq!(
+            refused_field(&set(repeated, "at", clause).unwrap_err()),
+            "x"
+        );
+    }
 }
 
 #[tokio::test]
@@ -497,8 +492,139 @@ fn an_added_drill_goes_before_a_fab_property() {
         set_pad_child(
             "(pad \"1\" smd rect\n\t(at 0 0)\n\t(size 1 1)\n\t(property pad_prop_bga)\n\t(layers \"F.Cu\")\n)",
             "drill",
-            Some("(drill 0.3)")
-        ),
+            Some("(drill 0.3)"),
+            "drill"
+        )
+        .unwrap(),
         "(pad \"1\" smd rect\n\t(at 0 0)\n\t(size 1 1)\n\t(drill 0.3)\n\t(property pad_prop_bga)\n\t(layers \"F.Cu\")\n)"
     );
+}
+
+fn one_pad(pad: &str) -> String {
+    format!("(footprint \"X\"\n  {pad}\n)\n")
+}
+
+async fn assert_refused_untouched(source: &str, args: serde_json::Value, field: &str) {
+    let (result, after) = edit_source(source, args.clone()).await;
+    assert_eq!(refused_field(&result), field, "{args}: {after}");
+    assert_eq!(after, source, "{args}");
+}
+
+#[tokio::test]
+async fn a_pad_with_a_repeated_edited_child_is_refused_on_the_edited_field() {
+    let th = "(pad \"1\" thru_hole circle (at 0 0) (size 2 2)";
+    let cases = [
+        (
+            format!("{th} (drill 0.8) (drill oval 1 2 (offset 0 1)) (layers \"*.Cu\"))"),
+            json!({"drill": 1.2}),
+            "drill",
+        ),
+        (
+            format!("{th} (at 3 4) (layers \"*.Cu\"))"),
+            json!({"x": 1}),
+            "x",
+        ),
+        (
+            format!("{th} (layers \"*.Cu\") (zone_connect 1) (zone_connect 2))"),
+            json!({"zone_connect": "none"}),
+            "zone_connect",
+        ),
+        (
+            "(pad \"1\" smd rect (at 0 0) (size 2 2) (layers \"F.Cu\") (chamfer_ratio 0.1) (chamfer_ratio 0.2))".to_string(),
+            json!({"shape": "oval"}),
+            "shape",
+        ),
+    ];
+    for (pad, mut args, field) in cases {
+        args["pad_number"] = json!("1");
+        assert_refused_untouched(&one_pad(&pad), args.clone(), field).await;
+        args["match_all"] = json!(true);
+        let clean =
+            "(pad \"1\" thru_hole circle (at 9 9) (size 2 2) (drill 0.8) (layers \"*.Cu\"))";
+        assert_refused_untouched(
+            &format!("(footprint \"X\"\n  {clean}\n  {pad}\n)\n"),
+            args,
+            field,
+        )
+        .await;
+    }
+    // Negative control: the same edit on a pad with one drill succeeds.
+    let source = one_pad(&format!("{th} (drill 0.8) (layers \"*.Cu\"))"));
+    let (result, after) = edit_source(&source, json!({"pad_number": "1", "drill": 1.2})).await;
+    assert!(!result.is_error, "{}", text(&result));
+    assert_eq!(after, source.replacen("(drill 0.8)", "(drill 1.2)", 1));
+}
+
+#[tokio::test]
+async fn a_pad_with_a_quoted_child_head_is_refused_before_writing() {
+    let th = "(pad \"1\" thru_hole circle (at 0 0) (size 2 2)";
+    assert_refused_untouched(
+        &one_pad(&format!("{th} (\"drill\" oval 1 2) (layers \"*.Cu\"))")),
+        json!({"pad_number": "1", "drill": 1.2}),
+        "drill",
+    )
+    .await;
+    assert_refused_untouched(
+        &one_pad(&format!(
+            "{th} (drill 0.8) (layers \"*.Cu\") (\"zone_connect\" 2))"
+        )),
+        json!({"pad_number": "1", "zone_connect": "none"}),
+        "zone_connect",
+    )
+    .await;
+    // Negative control: the bare head is edited.
+    let source = one_pad(&format!(
+        "{th} (drill 0.8) (layers \"*.Cu\") (zone_connect 2))"
+    ));
+    let (result, after) =
+        edit_source(&source, json!({"pad_number": "1", "zone_connect": "none"})).await;
+    assert!(!result.is_error, "{}", text(&result));
+    assert_eq!(
+        after,
+        source.replacen("(zone_connect 2)", "(zone_connect 0)", 1)
+    );
+}
+
+#[tokio::test]
+async fn a_bare_number_replacing_a_quoted_token_stays_a_separate_token() {
+    for (at, expected) in [
+        ("(at \"1\"2 90)", "(at 3 2 90)"),
+        ("(at \"1\"2)", "(at 3 2)"),
+    ] {
+        let source = one_pad(&format!(
+            "(pad \"1\" smd rect {at} (size 2 2) (layers \"F.Cu\"))"
+        ));
+        let (result, after) = edit_source(&source, json!({"pad_number": "1", "x": 3})).await;
+        assert!(!result.is_error, "{at}: {}", text(&result));
+        assert_eq!(after, source.replacen(at, expected, 1));
+    }
+}
+
+#[tokio::test]
+async fn a_numeric_drill_on_a_pad_without_a_hole_is_refused_on_drill() {
+    for kind in ["smd", "connect"] {
+        let source = one_pad(&format!(
+            "(pad \"1\" {kind} rect (at 0 0) (size 1 1.5) (layers \"F.Cu\" \"F.Mask\"))"
+        ));
+        let (result, after) = edit_source(&source, json!({"pad_number": "1", "drill": 0.6})).await;
+        assert_eq!(refused_field(&result), "drill", "{kind}: {after}");
+        assert!(text(&result).contains(kind), "{}", text(&result));
+        assert_eq!(after, source, "{kind}");
+    }
+    // Negative control: a thru-hole pad without a drill gets one.
+    let source = one_pad("(pad \"1\" thru_hole circle (at 0 0) (size 2 2) (layers \"*.Cu\"))");
+    let (result, after) = edit_source(&source, json!({"pad_number": "1", "drill": 0.6})).await;
+    assert!(!result.is_error, "{}", text(&result));
+    assert_eq!(
+        after,
+        source.replacen("(size 2 2)", "(size 2 2) (drill 0.6)", 1)
+    );
+}
+
+#[tokio::test]
+async fn a_drill_that_is_not_a_finite_number_is_refused_on_drill() {
+    assert_drill_refused_untouched(&["(drill nan)", "(drill inf)", "(drill inf inf)"]).await;
+    let (result, after) = edit_source(FOOTPRINT, json!({"pad_number": "2", "drill": "0.6"})).await;
+    assert_eq!(refused_field(&result), "drill");
+    assert_eq!(after, FOOTPRINT);
 }

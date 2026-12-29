@@ -178,7 +178,7 @@ pub fn tools() -> Vec<ToolDef> {
                         "enum": PAD_SHAPES,
                         "description": "New standard pad shape (optional). roundrect gets a valid default corner ratio when needed."
                     },
-                    "drill": { "type": "number", "exclusiveMinimum": 0, "description": "New round drill diameter in mm (optional). An existing drill offset is kept; a pad with an oval hole is refused. A pad without a drill gets one before its layers, where KiCad writes it." },
+                    "drill": { "type": "number", "exclusiveMinimum": 0, "description": "New round drill diameter in mm (optional). An existing drill offset is kept; a pad with an oval hole, and an smd or connect pad (which has no hole), is refused. A thru-hole pad without a drill gets one before its layers, where KiCad writes it." },
                     "zone_connect": {
                         "type": "string",
                         "enum": ["inherited", "solid", "thermal", "none"],
@@ -1137,7 +1137,10 @@ async fn handle_edit_footprint_pad(
             Err(error) => return Ok(error),
         };
         if let Some(zone_connect) = zone_connect {
-            edited = set_pad_zone_connect(edited, zone_connect);
+            edited = match set_pad_zone_connect(&edited, zone_connect) {
+                Ok(edited) => edited,
+                Err(error) => return Ok(error),
+            };
             observed_zone_connects.push(
                 PadZoneConnect::of_pad(&edited).map_or("unrecognized", PadZoneConnect::as_str),
             );
@@ -7076,12 +7079,15 @@ mod tests {
     #[test]
     fn zone_connect_follows_the_indentation_of_a_single_line_pad() {
         let pad = r#"(pad "1" smd rect (at 0 0) (size 2 1) (layers "F.Cu"))"#;
-        let solid = set_pad_zone_connect(pad.to_string(), PadZoneConnect::Solid);
+        let solid = set_pad_zone_connect(pad, PadZoneConnect::Solid).unwrap();
         assert_eq!(
             solid,
             r#"(pad "1" smd rect (at 0 0) (size 2 1) (layers "F.Cu") (zone_connect 2))"#
         );
-        assert_eq!(set_pad_zone_connect(solid, PadZoneConnect::Inherited), pad);
+        assert_eq!(
+            set_pad_zone_connect(&solid, PadZoneConnect::Inherited).unwrap(),
+            pad
+        );
     }
 
     #[test]

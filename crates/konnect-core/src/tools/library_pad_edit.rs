@@ -7,9 +7,11 @@ use crate::mcp::protocol::CallToolResult;
 use konnect_schematic_editor::types::fmt_f64;
 use konnect_sexp::writer::{apply_edits, find_balanced_block, SexpEdit};
 
-/// Direct pad children in the order KiCad 10 writes them. The fixtures show
-/// `at size drill property layers remove_unused_layers roundrect_rratio net
-/// zone_connect options primitives uuid`; the rest follow KiCad's pad writer.
+/// Direct pad children in the order KiCad 10.0.8 writes them. A headless
+/// `kicad-cli fp upgrade` of scrambled pads wrote every child here in this
+/// order except `net`, `pinfunction`, `pintype` (a footprint library drops
+/// them; KiCad-saved boards show them after `roundrect_rratio`),
+/// `zone_layer_connections` and `padstack`, whose places are unverified.
 /// A sibling missing from this table never decides where a new child goes.
 const PAD_CHILD_ORDER: &[&str] = &[
     "at",
@@ -40,6 +42,7 @@ const PAD_CHILD_ORDER: &[&str] = &[
     "zone_layer_connections",
     "padstack",
     "teardrops",
+    "tenting",
     "uuid",
 ];
 
@@ -112,11 +115,14 @@ impl PadZoneConnect {
     }
 }
 
-pub(super) fn set_pad_zone_connect(pad_block: String, zone_connect: PadZoneConnect) -> String {
+pub(super) fn set_pad_zone_connect(
+    pad_block: &str,
+    zone_connect: PadZoneConnect,
+) -> Result<String, CallToolResult> {
     let clause = zone_connect
         .token()
         .map(|token| format!("(zone_connect {token})"));
-    set_pad_child(&pad_block, "zone_connect", clause.as_deref())
+    set_pad_child(pad_block, "zone_connect", clause.as_deref(), "zone_connect")
 }
 
 /// Byte ranges of the direct items (atoms, strings and lists) of the list
@@ -166,23 +172,78 @@ fn item(block: &str, index: usize) -> Option<&str> {
     (!block[start..].starts_with('(')).then_some(&block[start..end])
 }
 
-/// `block` with its `index`-th direct atom replaced by `value`.
+/// `block` with its `index`-th direct atom replaced by `value`. A bare value
+/// that would touch a neighbouring token (`"1"2` becoming `32`) is kept
+/// apart from it with a space.
 fn replace_item(block: &str, index: usize, value: &str) -> Option<String> {
     let (start, end) = *item_ranges(block)?.get(index)?;
     if block[start..].starts_with('(') {
         return None;
     }
-    Some(format!("{}{value}{}", &block[..start], &block[end..]))
+    let bare = !value.starts_with('"');
+    let gap = |byte: u8| match bare && !byte.is_ascii_whitespace() && !b"()".contains(&byte) {
+        true => " ",
+        false => "",
+    };
+    let (before, after) = (gap(block.as_bytes()[start - 1]), gap(block.as_bytes()[end]));
+    Some(format!(
+        "{}{before}{value}{after}{}",
+        &block[..start],
+        &block[end..]
+    ))
 }
 
+/// A direct child list's byte range in its pad, and its head.
+type PadChild<'a> = ((usize, usize), &'a str);
+
 /// The pad's direct child lists with their heads, in file order.
-fn pad_children(pad_block: &str) -> Vec<((usize, usize), &str)> {
+fn pad_children(pad_block: &str) -> Vec<PadChild<'_>> {
     item_ranges(pad_block)
         .unwrap_or_default()
         .into_iter()
         .filter(|&(start, _)| pad_block[start..].starts_with('('))
         .filter_map(|(start, end)| Some(((start, end), item(&pad_block[start..end], 0)?)))
         .collect()
+}
+
+/// The pad's children when an edit of `head` can address them as KiCad reads
+/// them, else a refusal on `field`: a quoted head (`("drill" …)`, which KiCad
+/// reads as `drill`) would be missed, and of two `head` children an edit
+/// would keep one and lose the other.
+fn editable_children<'a>(
+    pad_block: &'a str,
+    head: &str,
+    field: &str,
+) -> Result<Vec<PadChild<'a>>, CallToolResult> {
+    let children = pad_children(pad_block);
+    let refuse = |reason: String| {
+        Err(invalid_library_argument(
+            field,
+            format!("{reason}. Fix the pad in KiCad's footprint editor"),
+        ))
+    };
+    if let Some((_, quoted)) = children.iter().find(|(_, child)| child.starts_with('"')) {
+        return refuse(format!(
+            "the pad has a quoted child head ({quoted} …), which KiCad never writes"
+        ));
+    }
+    if children.iter().filter(|(_, child)| *child == head).count() > 1 {
+        return refuse(format!(
+            "the pad has more than one ({head} …), and an edit would keep only one"
+        ));
+    }
+    Ok(children)
+}
+
+fn editable_child<'a>(
+    pad_block: &'a str,
+    head: &str,
+    field: &str,
+) -> Result<Option<&'a str>, CallToolResult> {
+    Ok(editable_children(pad_block, head, field)?
+        .into_iter()
+        .find(|(_, child)| *child == head)
+        .map(|((start, end), _)| &pad_block[start..end]))
 }
 
 fn pad_child<'a>(pad_block: &'a str, head: &str) -> Option<&'a str> {
@@ -201,36 +262,32 @@ fn leading_whitespace_start(source: &str, index: usize) -> usize {
 }
 
 /// Replace the pad's `head` child with `clause`, delete it for `None`, or
-/// insert `clause` where KiCad writes it: before the first sibling that KiCad
-/// writes after `head`, else after the last child. Duplicates of `head` are
-/// removed.
-pub(super) fn set_pad_child(pad_block: &str, head: &str, clause: Option<&str>) -> String {
-    let children = pad_children(pad_block);
-    let mut existing = children
-        .iter()
-        .filter(|(_, child_head)| *child_head == head)
-        .map(|&(range, _)| range);
-    let delete = |(start, end): (usize, usize)| {
-        SexpEdit::delete(leading_whitespace_start(pad_block, start), end)
-    };
-    let mut edits = Vec::new();
-    match (clause, existing.next()) {
-        (Some(clause), Some((start, end))) => {
-            edits.push(SexpEdit::replace(start, end, clause.to_string()));
-            edits.extend(existing.map(delete));
-        }
-        (Some(clause), None) => edits.push(insertion(pad_block, head, clause, &children)),
-        (None, first) => edits.extend(first.into_iter().chain(existing).map(delete)),
-    }
-    apply_edits(pad_block.to_string(), edits)
-}
-
-fn insertion(
+/// insert `clause` in `PAD_CHILD_ORDER`: before the first sibling listed
+/// after `head`, else after the last child. A pad `editable_children`
+/// refuses is refused on `field`.
+pub(super) fn set_pad_child(
     pad_block: &str,
     head: &str,
-    clause: &str,
-    children: &[((usize, usize), &str)],
-) -> SexpEdit {
+    clause: Option<&str>,
+    field: &str,
+) -> Result<String, CallToolResult> {
+    let children = editable_children(pad_block, head, field)?;
+    let existing = children
+        .iter()
+        .find(|(_, child_head)| *child_head == head)
+        .map(|&(range, _)| range);
+    let edit = match (clause, existing) {
+        (Some(clause), Some((start, end))) => SexpEdit::replace(start, end, clause.to_string()),
+        (Some(clause), None) => insertion(pad_block, head, clause, &children),
+        (None, Some((start, end))) => {
+            SexpEdit::delete(leading_whitespace_start(pad_block, start), end)
+        }
+        (None, None) => return Ok(pad_block.to_string()),
+    };
+    Ok(apply_edits(pad_block.to_string(), vec![edit]))
+}
+
+fn insertion(pad_block: &str, head: &str, clause: &str, children: &[PadChild<'_>]) -> SexpEdit {
     let later = PAD_CHILD_ORDER
         .iter()
         .position(|known| *known == head)
@@ -280,14 +337,20 @@ pub(super) fn edit_footprint_pad_block(
 fn set_pad_shape(pad_block: &str, shape: &str) -> Result<String, CallToolResult> {
     let mut pad = replace_item(pad_block, 3, shape)
         .ok_or_else(|| invalid_library_argument("shape", "could not locate the pad shape token"))?;
-    let keep_ratio = shape == "roundrect" && pad_child(&pad, "roundrect_rratio").is_some();
+    let keep_ratio =
+        shape == "roundrect" && editable_child(&pad, "roundrect_rratio", "shape")?.is_some();
     for head in SHAPE_SPECIFIC_CHILDREN {
         if !(keep_ratio && *head == "roundrect_rratio") {
-            pad = set_pad_child(&pad, head, None);
+            pad = set_pad_child(&pad, head, None, "shape")?;
         }
     }
     if shape == "roundrect" && !keep_ratio {
-        pad = set_pad_child(&pad, "roundrect_rratio", Some(DEFAULT_ROUNDRECT_RATIO));
+        pad = set_pad_child(
+            &pad,
+            "roundrect_rratio",
+            Some(DEFAULT_ROUNDRECT_RATIO),
+            "shape",
+        )?;
     }
     Ok(pad)
 }
@@ -307,7 +370,7 @@ fn set_child_values(
     let Some(&(_, first_field, _)) = present.first() else {
         return Ok(pad_block.to_string());
     };
-    let mut child = pad_child(pad_block, head)
+    let mut child = editable_child(pad_block, head, first_field)?
         .ok_or_else(|| invalid_library_argument(first_field, format!("the pad has no ({head} …)")))?
         .to_string();
     for (index, field, value) in present {
@@ -318,19 +381,31 @@ fn set_child_values(
             )
         })?;
     }
-    Ok(set_pad_child(pad_block, head, Some(&child)))
+    set_pad_child(pad_block, head, Some(&child), first_field)
 }
 
 /// Set a round hole's diameter, keeping a nested `(offset …)`, or add a
 /// round drill where KiCad writes it.
 fn set_round_drill(pad_block: &str, diameter: f64) -> Result<String, CallToolResult> {
     let value = fmt_f64(diameter);
-    let Some(drill) = pad_child(pad_block, "drill") else {
-        return Ok(set_pad_child(
+    // KiCad 10.0.8 drops `(drill …)` from an smd or connect pad on load.
+    let kind = item(pad_block, 2).unwrap_or("?");
+    if !matches!(kind, "thru_hole" | "np_thru_hole") {
+        return Err(invalid_library_argument(
+            "drill",
+            format!(
+                "a {kind} pad has no hole, and KiCad drops a drill from it. Make it a \
+                 thru_hole pad in KiCad's footprint editor first"
+            ),
+        ));
+    }
+    let Some(drill) = editable_child(pad_block, "drill", "drill")? else {
+        return set_pad_child(
             pad_block,
             "drill",
             Some(&format!("(drill {value})")),
-        ));
+            "drill",
+        );
     };
     // Decide on the atoms as the pad readers decode them (`"oval"` is `oval`).
     let parsed = konnect_sexp::parse_sexp(drill).ok();
@@ -345,7 +420,12 @@ fn set_round_drill(pad_block: &str, diameter: f64) -> Result<String, CallToolRes
             ),
         ));
     }
-    let number = |index| atom(index)?.parse::<f64>().ok();
+    let number = |index| {
+        atom(index)?
+            .parse::<f64>()
+            .ok()
+            .filter(|value| value.is_finite())
+    };
     let Some(diameter_now) = number(1) else {
         return Err(invalid_library_argument(
             "drill",
@@ -374,5 +454,5 @@ fn set_round_drill(pad_block: &str, diameter: f64) -> Result<String, CallToolRes
             invalid_library_argument("drill", "the pad's (drill …) has no diameter to replace")
         })?;
     }
-    Ok(set_pad_child(pad_block, "drill", Some(&drill)))
+    set_pad_child(pad_block, "drill", Some(&drill), "drill")
 }
