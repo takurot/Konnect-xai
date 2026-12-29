@@ -33,14 +33,21 @@ These results change:
   the same electrical type exactly where the new pin would land (KiCad's
   internal units, active unit and body style), makes the call a no-op:
   `already_present: true`,
-  `written: false`, that symbol's `reference` and `uuid`, and the file
-  untouched. Before, a duplicate was stacked on top.
+  `written: false`, that symbol's `reference`, `uuid` and position (`x`,
+  `y`), and the file untouched. Before, a duplicate was stacked on top.
+- The check reads a power symbol's pin as KiCad connects it: on a wire end,
+  or mid-wire only through a junction dot, and a `PWR_FLAG` pin is a
+  terminal of its net. So a junction that joins a mid-span GND symbol to the
+  wire it sits on, or a flag's wire to another net, is a join.
 - `power_net` that is blank, holds a control character, or has leading or
   trailing whitespace is `invalid_argument` on `power_net`. Before, it was a
   `lib_symbol_not_found` error.
 - A `power:<name>` definition without KiCad's `(power)` marker is
   `invalid_argument` on `power_net`, because the symbol would name no net.
-- A `schematic` path that is not a `.kicad_sch` file is `invalid_argument`.
+  So is a `(power)` definition with no pin in the unit and body style it is
+  placed with, because the symbol would connect to nothing.
+- A `schematic` path that is not a `.kicad_sch` file (in any letter case)
+  is `invalid_argument`.
 - `x` and `y` beyond KiCad's schematic coordinate range are
   `invalid_argument`.
 - The symbol and the junction for a power pin that lands mid-wire are
@@ -48,12 +55,20 @@ These results change:
   not exactly on a wire end in KiCad's internal units; within 0.01 mm of an
   end, or of an existing dot, no longer counts as there. This also applies
   to `add_schematic_component`, which shares the junction finder, and both
-  ignore pins of an inactive body style. Before, a second write added the
+  ignore pins of an inactive body style. A pin in the middle of a diagonal
+  wire now gets its dot too. Before, a second write added the
   junction, so a failure between the two could leave the symbol without it.
   A concurrent edit of the file is a `conflict`, and nothing is written.
 - Successful responses add `already_present: false`, `written: true`,
   `joins` and `warnings` (a symbol that touches nothing; unresolved
   placements written past with `allow_join`).
+- Every tool that reads the electrical net graph or index (netlist export,
+  the schematic analysis tools, `find_orphan_items`,
+  `rename_schematic_net_label`, `batch_add_hierarchical_labels`, mirroring)
+  now puts a label or a junction dot in the middle of a diagonal wire on
+  that wire's net, as kicad-cli 10.0.8 does. `get_net_connectivity` lists a
+  wire end on the middle of a diagonal wire in `t_junctions`. Before, only
+  horizontal and vertical wires held a point between their ends.
 
 ## Unreleased: `edit_footprint_pad` span edits, `create_footprint` pad errors (#30)
 

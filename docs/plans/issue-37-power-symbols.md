@@ -165,6 +165,15 @@ is filed.
 - D3. `power_net` is not validated (`sch_wiring.rs:2318`). A blank name or a
   name with a control character becomes `lib_symbol_not_found` instead of
   `invalid_argument`.
+- D5 (fix round 2). The analysis graph (`analysis_net_graph`) reads a power
+  symbol's `power_in` pin and a hidden power pin as a label, attached to a
+  wire anywhere along it. KiCad 10.0.8 connects them only at a wire end or
+  through a junction. The power guard reads them as pins
+  (`PowerPinReach::EndsAndJunctions`). The other readers (netlist export,
+  the analysis tools, the label rename guard, `batch_add_hierarchical_labels`)
+  keep the label reading, so they put a mid-span power symbol with no dot on
+  the wire's net. Changing that for every reader is its own change with its
+  own tests.
 - D4. `connect_to_net` reads `direction` with `opt_str` (`sch_wiring.rs:2933`)
   and `stub_direction` falls back to `right` for an unknown value
   (`tools/mod.rs:1557-1560`). Only direct calls reach it, because the served
@@ -324,10 +333,31 @@ the guard sees exactly what KiCad will load. The check is skipped when
   names nothing, so a group whose label reads `PWR_FLAG` shares no name with
   it, and every merge it makes of two or more before groups is foreign (fix
   round 1).
+- **Power pins read as pins (fix round 2).** The guard reads
+  `SheetNets::with_power_pins`, not `SheetNets::of`. In it a power symbol's
+  `power_in` pin, which the graph carries as a label, meets a wire interior
+  only through a junction, and a power symbol pin that names no net (a
+  `PWR_FLAG`'s `power_out`) is an `Item::Pin` terminal. kicad-cli 10.0.8
+  keeps a GND symbol that sits mid-span on a `SIG` wire with no junction off
+  `SIG` (`SIG` = `R1:1`, `GND` = `R2:2`), and a flag's dot at that point
+  joins them (`GND` = `R1:1`, `R2:2`). Read as a label, the GND was already
+  on `SIG` before the call, so the guard saw no merge. Without the flag as a
+  terminal, a wire whose only terminal is a `PWR_FLAG` was in no group, and
+  a GND dot on its crossing with R1's wire joined the two unseen.
+  `SheetNets::of` keeps the label reading for the label tools, and so does
+  the analysis graph every other reader uses (see Defects found while
+  reading).
+- **Diagonal wires (fix round 2).** The electrical graph and the junction
+  finder test a point against a wire of any angle in KiCad's internal
+  units. Before, a 45 degree wire covered no point, not even its own ends,
+  so the finder wrote no dot for a pin in its middle and the guard saw no
+  label, junction or pin on it. kicad-cli 10.0.8 connects both a label and a
+  dotted pin in the middle of a 45 degree wire.
 
 What the guard does not see:
 
-- **Bare wires.** `SheetNets.roots` holds labels, sheet pins and pins only.
+- **Bare wires.** `SheetNets.roots` holds labels, sheet pins and pins only
+  (with `with_power_pins`, `PWR_FLAG` pins count as pins).
   A wire with none of those on its net is in no group, so a new junction or
   bar that reaches it adds no origin, and `merges_from_additions` reports
   nothing (`origins.len() < 2`, `sch_label_rename_guard.rs:597`). Such a
@@ -503,7 +533,16 @@ covered.
   symbol of that Value is already there. The contact warning reads the same
   planned pin points at the same precision. A second GND symbol elsewhere on a
   GND net is still placed, because a caller can want two arrows on one rail
-  for readability (Q2).
+  for readability (Q2). The no-op response reports the existing symbol's own
+  position, which differs from the requested point when that symbol is
+  turned or its pin sits off its origin (fix round 2). The contact warning
+  counts only active pins and the active power labels
+  (`analysis_pin_endpoints`, `analysis_net_labels`), so an inactive body
+  style pin at the point is nothing there (fix round 2).
+- **No active pin.** A `(power)` definition with no pin in the unit and body
+  style it is placed with would connect to nothing, would never be a no-op
+  and would give the guard nothing to read. It is `invalid_argument` on
+  `power_net` before anything is written (fix round 2).
 
 ### Response
 
@@ -531,7 +570,11 @@ The no-write responses carry `written: false`. This slice does not move
 - `power_net` values that were `lib_symbol_not_found` because they were blank
   or held a control character are now `invalid_argument`.
 - A `power_net` whose definition has no `(power)` marker is now
-  `invalid_argument` (Q5).
+  `invalid_argument` (Q5). So is one with no pin in the placed unit and body
+  style (fix round 2).
+- The `schematic` extension check is the shared, case-insensitive
+  `has_schematic_extension`, so `board.KICAD_SCH` is still accepted (fix
+  round 2).
 
 Existing callers, checked against the join refusal, the duplicate no-op, the
 `(power)` check, the single write and the optional `x`/`y` schema:
