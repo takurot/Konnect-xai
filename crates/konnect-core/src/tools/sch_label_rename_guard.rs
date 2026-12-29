@@ -175,8 +175,9 @@ impl SheetNets {
     }
 
     /// The sheet with power pins read as the pins they are: one meets a wire
-    /// interior only through a junction, and a pin that names no net (a
-    /// `PWR_FLAG`'s `power_out`) is still a terminal of the net it is on.
+    /// interior only through a junction, and every power symbol pin is a
+    /// terminal of the net it is on, including one that names no net (a
+    /// `PWR_FLAG`'s `power_out`, a symbol with an empty Value).
     pub(crate) fn with_power_pins(source: &str) -> Result<Self, String> {
         Self::read(source, PowerPinReach::EndsAndJunctions)
     }
@@ -261,8 +262,8 @@ impl SheetNets {
         }
     }
 
-    /// Every pin of an ordinary symbol, and with `power_terminals` the pins of
-    /// power symbols that name no net.
+    /// Every pin of an ordinary symbol, and with `power_terminals` every pin
+    /// of a power symbol.
     fn add_pins(&mut self, tree: &SexpNode, power_terminals: bool) {
         let grouped = super::analysis_placed_pins_by_reference(tree);
         // Decided per placement by the same library lookup the pin listing
@@ -290,11 +291,11 @@ impl SheetNets {
                 .uuid
                 .clone()
                 .unwrap_or_else(|| instance.reference.clone());
-            // A power symbol's power_in pin is already its label.
-            let pins = pins
-                .into_iter()
-                .filter(|(pin, _)| !power || pin.electrical_type != "power_in");
             for (pin, transform) in pins {
+                // A power symbol's pin is a terminal even when it names
+                // nothing (an empty Value). Its power_in pin is listed by the
+                // label it carries, so it stays out of the pin lists.
+                let listed = !power || pin.electrical_type != "power_in";
                 let ordinal = seen
                     .entry((placement.clone(), pin.number.clone()))
                     .or_default();
@@ -308,7 +309,7 @@ impl SheetNets {
                 let view = ItemView {
                     text: format!("{} pin {}", instance.reference, pin.number),
                     off_sheet: false,
-                    pin: true,
+                    pin: listed,
                 };
                 self.insert(item, view, x, y);
             }

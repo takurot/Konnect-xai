@@ -52,9 +52,13 @@ fn bucket(value: f64, tolerance: f64) -> i64 {
     (value / tolerance).floor() as i64
 }
 
-// KiCad 10's schematic internal unit is 0.0001 mm (base_units.h).
+// KiCad 10's schematic internal unit is 0.0001 mm (base_units.h), and KiCad
+// clamps every loaded point to its coordinate range: kicad-cli 10.0.8 saves a
+// wire written from -1e15 to 1e15 mm as -151848.5687 to 151848.5687. Reading
+// the clamped point keeps the electrical arithmetic far from i64 overflow.
 fn schematic_unit(value: f64) -> i64 {
-    (value * 10_000.0).round() as i64
+    let limit = (super::sch_values::SCHEMATIC_COORD_LIMIT_MM * 10_000.0).round();
+    (value * 10_000.0).round().clamp(-limit, limit) as i64
 }
 
 pub(crate) fn schematic_point(x: f64, y: f64) -> (i64, i64) {

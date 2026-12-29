@@ -122,7 +122,7 @@ pub(super) fn read(path: &Path) -> String {
     std::fs::read_to_string(path).unwrap()
 }
 
-fn ctx() -> ToolContext {
+pub(super) fn ctx() -> ToolContext {
     ToolContext::new(ServerConfig::default(), Arc::new(ToolRouter::new()))
 }
 
