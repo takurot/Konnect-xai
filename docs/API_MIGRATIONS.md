@@ -3,6 +3,45 @@
 Konnect's tool schemas are public API. This file records intentional argument
 removals and the supported replacement workflow.
 
+## Unreleased: `edit_footprint_pad` span edits, `create_footprint` pad errors (#30)
+
+`edit_footprint_pad` now edits a pad's own tokens and direct children instead
+of the first matching text in the pad, so a pad number such as `"(at 9)"` is
+no longer rewritten in place of the pad's position. Calls that worked before
+write the same values. These results change:
+
+- `drill` on a pad whose hole is oval (`(drill oval W H)`) is refused with
+  `invalid_argument` on `drill`, naming the hole, and nothing is written.
+  Before, the hole was silently made round, or, with a drill offset, the call
+  was refused as a malformed `footprint_path`. Edit oval holes in KiCad's
+  footprint editor for now.
+- `drill` on a round hole with an offset, `(drill 1 (offset 0.5 0))`, now
+  changes only the diameter and keeps the offset. Before, it was refused as a
+  malformed `footprint_path`.
+- A `drill` added to a pad that had none is written after `size` and before
+  `property` and `layers`, where KiCad writes it, not at the end of the pad.
+- The `(roundrect_rratio 0.25)` added by `shape: "roundrect"` is written after
+  `layers` and before `net`, `zone_connect` and `uuid`, with the pad's own
+  indentation and line endings, not after the pad's last child.
+- Children removed by a shape change take their leading whitespace with them,
+  so no blank line is left behind.
+- A present `x` or `y` that is not a number, sent directly to the handler, is
+  refused on that field instead of ignored; the served schema already refused
+  it. An `x`, `y`, `width` or `height` edit of a pad with no `(at …)` or
+  `(size …)` is refused instead of reporting success without a change.
+
+`get_footprint_info include_pads` and the saved-file `get_component_pads`
+report a pad's drill offset in `copper_layers[].offset`. KiCad stores it
+inside the drill clause, `(drill 1 (offset 0.5 0))`, and the reader used to
+look for it as a direct pad child, so it reported none.
+
+`create_footprint` refuses an invalid pad `layers` entry or `roundrect_rratio`
+with a structured `invalid_argument` naming the field
+(`pads[0].layers[1]`, `pads[0].roundrect_rratio`) instead of an untyped tool
+error, and nothing is written, as before. A present `layers` that is not an
+array, or a present `roundrect_rratio` that is not a number, is refused
+instead of ignored.
+
 ## Unreleased: `batch_add_hierarchical_labels` (#37)
 
 New tool in `sch_batch`, which grows from 13 to 14 tools. It writes a sheet

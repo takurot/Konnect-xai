@@ -359,6 +359,9 @@ set_footprint_metadata(
   renumber one or every matching direct-child pad atomically.
 - Use `edit_footprint_pad` with `zone_connect` (`solid`, `thermal`, `none`) to
   override how zones connect to one pad, or `inherited` to remove the override.
+- `edit_footprint_pad` with `drill` sets a round hole's diameter and keeps an
+  existing drill offset. A pad with an oval hole is refused on `drill`; edit
+  oval holes in KiCad's footprint editor.
 
 ### Existing Footprint 3D Models
 
