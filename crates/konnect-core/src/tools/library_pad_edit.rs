@@ -332,10 +332,11 @@ fn set_round_drill(pad_block: &str, diameter: f64) -> Result<String, CallToolRes
             Some(&format!("(drill {value})")),
         ));
     };
-    if item(drill, 1) == Some("oval") {
-        let hole = [2, 3]
-            .map(|index| item(drill, index).unwrap_or("?"))
-            .join(" ");
+    // Decide on the atoms as the pad readers decode them (`"oval"` is `oval`).
+    let parsed = konnect_sexp::parse_sexp(drill).ok();
+    let atom = |index| parsed.as_ref()?.get(index)?.as_str();
+    if atom(1) == Some("oval") {
+        let hole = [2, 3].map(|index| atom(index).unwrap_or("?")).join(" ");
         return Err(invalid_library_argument(
             "drill",
             format!(
@@ -344,8 +345,34 @@ fn set_round_drill(pad_block: &str, diameter: f64) -> Result<String, CallToolRes
             ),
         ));
     }
-    let drill = replace_item(drill, 1, &value).ok_or_else(|| {
-        invalid_library_argument("drill", "the pad's (drill …) has no diameter to replace")
-    })?;
+    let number = |index| atom(index)?.parse::<f64>().ok();
+    let Some(diameter_now) = number(1) else {
+        return Err(invalid_library_argument(
+            "drill",
+            "the pad's (drill …) has no numeric diameter to replace",
+        ));
+    };
+    // The readers take a second number as the hole's height, so a round hole
+    // written as `(drill D D)` must keep both numbers equal.
+    let indices: &[usize] = match atom(2) {
+        None => &[1],
+        Some(_) if number(2) == Some(diameter_now) => &[1, 2],
+        Some(second) => {
+            return Err(invalid_library_argument(
+                "drill",
+                format!(
+                    "the pad's hole is (drill {} {second}), not one diameter; a numeric \
+                     drill cannot keep both. Edit it in KiCad's footprint editor",
+                    atom(1).unwrap_or("?")
+                ),
+            ))
+        }
+    };
+    let mut drill = drill.to_string();
+    for &index in indices {
+        drill = replace_item(&drill, index, &value).ok_or_else(|| {
+            invalid_library_argument("drill", "the pad's (drill …) has no diameter to replace")
+        })?;
+    }
     Ok(set_pad_child(pad_block, "drill", Some(&drill)))
 }

@@ -18,6 +18,11 @@ write the same values. These results change:
 - `drill` on a round hole with an offset, `(drill 1 (offset 0.5 0))`, now
   changes only the diameter and keeps the offset. Before, it was refused as a
   malformed `footprint_path`.
+- `drill` on a round hole written with two equal numbers, `(drill 0.8 0.8)`,
+  replaces both. Before, only the first changed, so the pad read back with a
+  hole of 1.2 by 0.8. Two unequal numbers, `(drill 0.8 1)`, a quoted
+  `(drill "oval" 1 2)` and a first atom that is not a number are refused on
+  `drill` and nothing is written.
 - A `drill` added to a pad that had none is written after `size` and before
   `property` and `layers`, where KiCad writes it, not at the end of the pad.
 - The `(roundrect_rratio 0.25)` added by `shape: "roundrect"` is written after

@@ -247,7 +247,9 @@ their own worktree. Sizes count production and test lines together.
   whose hole is oval is refused with `invalid_argument` on `drill` naming the
   current hole shape. It used to write a round hole, or, with an offset, be
   refused as a malformed `footprint_path`. A numeric `drill` keeps an existing
-  offset. A newly added `drill` goes where KiCad writes it, before `property`
+  offset. A round hole written `(drill D D)` has both numbers replaced; two
+  unequal numbers, a quoted `"oval"` (decoded as the readers decode it) and a
+  non-numeric first atom are refused on `drill`, file unchanged. A newly added `drill` goes where KiCad writes it, before `property`
   and `layers`, not at the end of the pad. The `(roundrect_rratio 0.25)` that a
   change to `roundrect` adds also goes where KiCad writes it, after `layers`
   and before `net`, `zone_connect` and `uuid`, instead of after the pad's last

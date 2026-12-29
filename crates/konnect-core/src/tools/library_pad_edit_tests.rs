@@ -227,6 +227,56 @@ async fn a_numeric_drill_on_an_oval_hole_is_refused_on_drill_without_writing() {
     }
 }
 
+fn drill_pad(drill: &str) -> String {
+    format!("(footprint \"X\"\n  (pad \"1\" thru_hole circle (at 0 0) (size 2 2) {drill} (layers \"*.Cu\"))\n)\n")
+}
+
+#[tokio::test]
+async fn a_round_drill_written_with_two_equal_numbers_is_resized_on_both() {
+    for (before, expected) in [
+        ("(drill 0.8 0.8)", "(drill 1.2 1.2)"),
+        (
+            "(drill 0.8 0.80 (offset 0 1))",
+            "(drill 1.2 1.2 (offset 0 1))",
+        ),
+    ] {
+        let source = drill_pad(before);
+        let (result, after) = edit_source(&source, json!({"pad_number": "1", "drill": 1.2})).await;
+        assert!(!result.is_error, "{before}: {}", text(&result));
+        assert_eq!(after, drill_pad(expected), "{before}");
+    }
+}
+
+async fn assert_drill_refused_untouched(drills: &[&str]) {
+    for drill in drills {
+        let source = drill_pad(drill);
+        let (result, after) = edit_source(&source, json!({"pad_number": "1", "drill": 1.2})).await;
+        assert_eq!(refused_field(&result), "drill", "{drill}: {after}");
+        assert_eq!(after, source, "{drill}");
+    }
+}
+
+#[tokio::test]
+async fn a_drill_with_two_unequal_numbers_is_refused_on_drill_without_writing() {
+    assert_drill_refused_untouched(&["(drill 0.8 1)", "(drill 0.8 1 (offset 0 1))"]).await;
+}
+
+#[tokio::test]
+async fn a_quoted_oval_or_a_non_numeric_drill_is_refused_on_drill_without_writing() {
+    assert_drill_refused_untouched(&[
+        "(drill \"oval\" 1 2)",
+        "(drill \"oval\" 1 2 (offset 0 1))",
+        "(drill wide)",
+    ])
+    .await;
+    let (result, _) = edit_source(
+        &drill_pad("(drill \"oval\" 1 2)"),
+        json!({"pad_number": "1", "drill": 1.2}),
+    )
+    .await;
+    assert!(text(&result).contains("oval hole"), "{}", text(&result));
+}
+
 #[tokio::test]
 async fn a_numeric_drill_keeps_the_offset_kicad_nests_inside_it() {
     let (result, after) = edit_source(DRILLS, json!({"pad_number": "1", "drill": 1.2})).await;
