@@ -17,12 +17,19 @@ impl<'a> Clauses<'a> {
     pub(super) fn insert(
         &mut self,
         head: &'static str,
+        arity: Option<usize>,
         clause: &'a SexpNode,
     ) -> Result<(), PadRefusal> {
         if self.get(head).is_some() {
             return Err(PadRefusal::new(
                 head,
                 format!("pad has more than one '{head}' clause"),
+            ));
+        }
+        if let Some(arity) = arity.filter(|arity| clause.get(arity + 1).is_some()) {
+            return Err(PadRefusal::new(
+                head,
+                format!("pad {head} takes at most {arity} arguments"),
             ));
         }
         self.0.push((head, clause));
@@ -148,7 +155,15 @@ pub(super) fn read_corners(clause: &SexpNode) -> Result<IpcChamferCorners, PadRe
             &mut corners.bottom_left,
             &mut corners.bottom_right,
         ];
-        *flags[position] = true;
+        if std::mem::replace(flags[position], true) {
+            return Err(PadRefusal::new(
+                "chamfer",
+                format!(
+                    "pad chamfer names '{}' more than once",
+                    CHAMFER_CORNERS[position]
+                ),
+            ));
+        }
     }
     Ok(corners)
 }
@@ -185,14 +200,22 @@ pub(super) fn read_size(clause: Option<&SexpNode>) -> Result<(i64, i64), PadRefu
 pub(super) fn read_layers(clause: Option<&SexpNode>) -> Result<Vec<String>, PadRefusal> {
     let layers = clause
         .ok_or_else(|| PadRefusal::new("layers", "footprint pad is missing its layer set"))?;
-    Ok(layers
+    let names = layers
         .children()
         .unwrap_or_default()
         .iter()
         .skip(1)
-        .filter_map(SexpNode::as_str)
-        .map(str::to_string)
-        .collect())
+        .map(|layer| {
+            layer
+                .as_str()
+                .map(str::to_string)
+                .ok_or_else(|| PadRefusal::new("layers", "pad layer set contains a non-name entry"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if names.is_empty() {
+        return Err(PadRefusal::new("layers", "pad layer set is empty"));
+    }
+    Ok(names)
 }
 
 pub(super) fn read_drill(clause: &SexpNode) -> Result<Drill, PadRefusal> {
@@ -202,6 +225,12 @@ pub(super) fn read_drill(clause: &SexpNode) -> Result<Drill, PadRefusal> {
     let mut oval = false;
     for (index, item) in items.iter().enumerate().skip(1) {
         match (item.head(), item.as_str()) {
+            (Some("offset"), _) if item.get(3).is_some() => {
+                return Err(PadRefusal::new(
+                    "drill",
+                    "pad drill offset takes at most 2 arguments",
+                ))
+            }
             (Some("offset"), _) if offset_nm.is_none() => {
                 offset_nm = Some((
                     length_nm(item, 1, "drill", "pad drill offset is invalid")?,
@@ -250,13 +279,12 @@ pub(super) fn read_drill(clause: &SexpNode) -> Result<Drill, PadRefusal> {
 
 pub(super) fn read_fab_property(clause: &SexpNode) -> Result<PadFabProperty, PadRefusal> {
     let token = clause.get(1).and_then(SexpNode::as_str).unwrap_or_default();
-    match (by_token(PAD_FAB_PROPERTIES, token), clause.get(2)) {
-        (Some(property), None) => Ok(property),
-        _ => Err(PadRefusal::new(
+    by_token(PAD_FAB_PROPERTIES, token).ok_or_else(|| {
+        PadRefusal::new(
             "property",
             format!("pad property '{token}' is not a KiCad fabrication property"),
-        )),
-    }
+        )
+    })
 }
 
 pub(super) fn read_remove_unused_layers(clause: &SexpNode) -> Result<bool, PadRefusal> {

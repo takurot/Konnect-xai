@@ -504,6 +504,83 @@ fn malformed_or_repeated_modelled_clauses_are_refused_by_name() {
 }
 
 #[test]
+fn a_layer_list_with_a_nested_entry_or_no_entries_is_refused() {
+    for layers in ["(layers \"F.Cu\" (\"B.Cu\"))", "(layers)"] {
+        assert_eq!(
+            refused_clause(&pad(&format!("smd rect (at 0 0) (size 1 1) {layers}"))),
+            "layers",
+            "{layers}"
+        );
+    }
+    assert_eq!(
+        read(&pad(
+            "smd rect (at 0 0) (size 1 1) (layers \"F.Cu\" F.Mask)"
+        ))
+        .layers,
+        ["F.Cu", "F.Mask"]
+    );
+}
+
+#[test]
+fn a_modelled_clause_with_a_trailing_argument_is_refused() {
+    let base = "thru_hole roundrect (at 0 0 90) (size 1 1) (layers \"*.Cu\")";
+    for (extra, clause) in [
+        ("(drill 1)", None),
+        ("(drill oval 1 2 (offset 0 1))", None),
+        ("(drill 1) (remove_unused_layers)", None),
+        ("(drill 1 (offset 0 1 2))", Some("drill")),
+        (
+            "(drill 1) (roundrect_rratio 0.25 0.1)",
+            Some("roundrect_rratio"),
+        ),
+        ("(drill 1) (chamfer_ratio 0.25 0.1)", Some("chamfer_ratio")),
+        (
+            "(drill 1) (solder_mask_margin 0.1 0.2)",
+            Some("solder_mask_margin"),
+        ),
+        (
+            "(drill 1) (solder_paste_margin 0.1 0.2)",
+            Some("solder_paste_margin"),
+        ),
+        (
+            "(drill 1) (solder_paste_margin_ratio 0.1 0.2)",
+            Some("solder_paste_margin_ratio"),
+        ),
+        (
+            "(drill 1) (remove_unused_layers no yes)",
+            Some("remove_unused_layers"),
+        ),
+        ("(drill 1) (zone_connect 2 1)", Some("zone_connect")),
+    ] {
+        let text = pad(&format!("{base} {extra}"));
+        let outcome = PadSpec::from_sexp(&parse_sexp(&text).unwrap()).map(|_| ());
+        assert_eq!(
+            outcome
+                .map_err(|refusal| refusal.clause().to_string())
+                .err(),
+            clause.map(str::to_string),
+            "{extra}"
+        );
+    }
+    for (clause, malformed) in [
+        ("size", "smd rect (at 0 0) (size 1 2 3) (layers \"F.Cu\")"),
+        ("at", "smd rect (at 0 0 90 1) (size 1 1) (layers \"F.Cu\")"),
+    ] {
+        assert_eq!(refused_clause(&pad(malformed)), clause, "{malformed}");
+    }
+}
+
+#[test]
+fn a_repeated_chamfer_corner_is_refused() {
+    assert_eq!(
+        refused_clause(&pad(&format!(
+            "smd roundrect {FULL} (chamfer top_left top_left)"
+        ))),
+        "chamfer"
+    );
+}
+
+#[test]
 fn identity_clauses_place_and_every_other_unmodelled_clause_is_refused_live() {
     let text = pad(&format!("smd rect {FULL} (uuid \"a\") (tstamp \"b\")"));
     assert!(matches!(modelled(&text), Outcome::Placed(_)));

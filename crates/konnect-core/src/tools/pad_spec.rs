@@ -328,20 +328,22 @@ impl std::fmt::Display for PadRefusal {
 
 impl std::error::Error for PadRefusal {}
 
-const MODELLED_CLAUSES: &[&str] = &[
-    "at",
-    "size",
-    "drill",
-    "property",
-    "layers",
-    "remove_unused_layers",
-    "roundrect_rratio",
-    "chamfer_ratio",
-    "chamfer",
-    "solder_mask_margin",
-    "solder_paste_margin",
-    "solder_paste_margin_ratio",
-    "zone_connect",
+/// Each modelled clause with the most arguments it takes, or `None` when its
+/// reader bounds a list itself.
+const MODELLED_CLAUSES: &[(&str, Option<usize>)] = &[
+    ("at", Some(3)),
+    ("size", Some(2)),
+    ("drill", None),
+    ("property", Some(1)),
+    ("layers", None),
+    ("remove_unused_layers", Some(1)),
+    ("roundrect_rratio", Some(1)),
+    ("chamfer_ratio", Some(1)),
+    ("chamfer", None),
+    ("solder_mask_margin", Some(1)),
+    ("solder_paste_margin", Some(1)),
+    ("solder_paste_margin_ratio", Some(1)),
+    ("zone_connect", Some(1)),
 ];
 
 impl PadSpec {
@@ -376,8 +378,11 @@ impl PadSpec {
             let Some(head) = child.head() else {
                 continue;
             };
-            match MODELLED_CLAUSES.iter().find(|modelled| **modelled == head) {
-                Some(modelled) => clauses.insert(modelled, child)?,
+            match MODELLED_CLAUSES
+                .iter()
+                .find(|(modelled, _)| *modelled == head)
+            {
+                Some((modelled, arity)) => clauses.insert(modelled, *arity, child)?,
                 None => unmodelled.push(Unmodelled(child)),
             }
         }
