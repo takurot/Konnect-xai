@@ -1,0 +1,534 @@
+//! One model of a footprint pad, read from a saved `.kicad_mod` pad and turned
+//! into the typed IPC placement payload. Plan:
+//! `docs/plans/issue-30-library-authoring.md` (Data shapes, P1b).
+
+use konnect_ipc::builders::nm_to_mm;
+use konnect_ipc::{IpcChamferCorners, IpcPadDefinition};
+use konnect_sexp::SexpNode;
+
+/// Direct pad children in the order KiCad 10.0.8 writes them. A headless
+/// `kicad-cli fp upgrade` of scrambled pads wrote every child here in this
+/// order except `net`, `pinfunction`, `pintype` (a footprint library drops
+/// them; KiCad-saved boards show them after `roundrect_rratio`),
+/// `zone_layer_connections` and `padstack`, whose places are unverified.
+/// A sibling missing from this table never decides where a new child goes.
+pub(crate) const PAD_CHILD_ORDER: &[&str] = &[
+    "at",
+    "size",
+    "rect_delta",
+    "drill",
+    "property",
+    "layers",
+    "remove_unused_layers",
+    "keep_end_layers",
+    "roundrect_rratio",
+    "chamfer_ratio",
+    "chamfer",
+    "net",
+    "pinfunction",
+    "pintype",
+    "die_length",
+    "solder_mask_margin",
+    "solder_paste_margin",
+    "solder_paste_margin_ratio",
+    "clearance",
+    "zone_connect",
+    "thermal_bridge_width",
+    "thermal_bridge_angle",
+    "thermal_gap",
+    "options",
+    "primitives",
+    "zone_layer_connections",
+    "padstack",
+    "teardrops",
+    "tenting",
+    "uuid",
+];
+
+/// Unmodelled clauses the typed IPC rebuild carries: they identify the pad
+/// and change nothing KiCad draws.
+const LIVE_IDENTITY_CLAUSES: &[&str] = &["uuid", "tstamp"];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum PadKind {
+    Smd,
+    ThruHole,
+    NpThruHole,
+    Connect,
+}
+
+/// `(kind, json_name, kicad_token)`.
+pub(crate) const PAD_KINDS: &[(PadKind, &str, &str)] = &[
+    (PadKind::Smd, "smd", "smd"),
+    (PadKind::ThruHole, "thru_hole", "thru_hole"),
+    (PadKind::NpThruHole, "np_thru_hole", "np_thru_hole"),
+    (PadKind::Connect, "connect", "connect"),
+];
+
+/// Every shape token `from_sexp` reads; the JSON name is the token.
+/// `chamfered_rect` is accepted for Konnect-authored text only: KiCad writes a
+/// chamfered pad as `roundrect` and refuses this token.
+pub(crate) const PAD_SHAPES: &[&str] = &[
+    "circle",
+    "rect",
+    "oval",
+    "trapezoid",
+    "roundrect",
+    "chamfered_rect",
+    "custom",
+];
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum PadShape {
+    Circle,
+    Rect,
+    Oval,
+    Trapezoid,
+    Custom,
+    RoundRect {
+        round_ratio: f64,
+        chamfer: Option<Chamfer>,
+    },
+    ChamferedRect {
+        round_ratio: f64,
+        chamfer: Chamfer,
+    },
+}
+
+impl PadShape {
+    pub(crate) fn token(&self) -> &'static str {
+        match self {
+            Self::Circle => "circle",
+            Self::Rect => "rect",
+            Self::Oval => "oval",
+            Self::Trapezoid => "trapezoid",
+            Self::Custom => "custom",
+            Self::RoundRect { .. } => "roundrect",
+            Self::ChamferedRect { .. } => "chamfered_rect",
+        }
+    }
+}
+
+/// `ratio` is in `0..=0.5`. `corners` is `None` when the pad has no
+/// `(chamfer …)` clause, which the live path keeps distinct from an empty one.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Chamfer {
+    pub(crate) ratio: f64,
+    pub(crate) corners: Option<IpcChamferCorners>,
+}
+
+/// The corner tokens of `(chamfer …)`, in `IpcChamferCorners` field order;
+/// the JSON name is the token.
+pub(crate) const CHAMFER_CORNERS: &[&str] =
+    &["top_left", "top_right", "bottom_left", "bottom_right"];
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct PadAt {
+    pub(crate) x_nm: i64,
+    pub(crate) y_nm: i64,
+    pub(crate) rotation_deg: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Hole {
+    Round { diameter_nm: i64 },
+    Oval { width_nm: i64, height_nm: i64 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Drill {
+    pub(crate) hole: Hole,
+    pub(crate) offset_nm: Option<(i64, i64)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum PadFabProperty {
+    Bga,
+    FiducialGlobal,
+    FiducialLocal,
+    Testpoint,
+    Heatsink,
+    Castellated,
+    Mechanical,
+}
+
+/// `(property, json_name, kicad_token)`. Only `pad_prop_heatsink` is observed
+/// in a KiCad-written file; the rest are read, never written, until P3
+/// measures them.
+pub(crate) const PAD_FAB_PROPERTIES: &[(PadFabProperty, &str, &str)] = &[
+    (PadFabProperty::Bga, "bga", "pad_prop_bga"),
+    (
+        PadFabProperty::FiducialGlobal,
+        "fiducial_global",
+        "pad_prop_fiducial_glob",
+    ),
+    (
+        PadFabProperty::FiducialLocal,
+        "fiducial_local",
+        "pad_prop_fiducial_loc",
+    ),
+    (PadFabProperty::Testpoint, "testpoint", "pad_prop_testpoint"),
+    (PadFabProperty::Heatsink, "heatsink", "pad_prop_heatsink"),
+    (
+        PadFabProperty::Castellated,
+        "castellated",
+        "pad_prop_castellated",
+    ),
+    (
+        PadFabProperty::Mechanical,
+        "mechanical",
+        "pad_prop_mechanical",
+    ),
+];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct PadMargins {
+    pub(crate) solder_mask_nm: Option<i64>,
+    pub(crate) solder_paste_nm: Option<i64>,
+    pub(crate) solder_paste_ratio: Option<f64>,
+}
+
+/// A pad's `(zone_connect N)` override. The numbers are KiCad's
+/// `ZONE_CONNECTION` values; `Inherited` is written by omitting the token.
+/// KiCad's pad dialog offers these four and not `THT_THERMAL` (3), which is a
+/// zone setting.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum PadZoneConnect {
+    Inherited,
+    None,
+    Thermal,
+    Solid,
+}
+
+/// `(connection, json_name, kicad_token)`; `Inherited` has no token.
+pub(crate) const PAD_ZONE_CONNECTS: &[(PadZoneConnect, &str, Option<&str>)] = &[
+    (PadZoneConnect::Inherited, "inherited", None),
+    (PadZoneConnect::None, "none", Some("0")),
+    (PadZoneConnect::Thermal, "thermal", Some("1")),
+    (PadZoneConnect::Solid, "solid", Some("2")),
+];
+
+impl PadZoneConnect {
+    pub(crate) fn parse(name: &str) -> Option<Self> {
+        PAD_ZONE_CONNECTS
+            .iter()
+            .find(|(_, json, _)| *json == name)
+            .map(|(value, _, _)| *value)
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Inherited => "inherited",
+            Self::None => "none",
+            Self::Thermal => "thermal",
+            Self::Solid => "solid",
+        }
+    }
+
+    pub(crate) fn token(self) -> Option<&'static str> {
+        match self {
+            Self::Inherited => None,
+            Self::None => Some("0"),
+            Self::Thermal => Some("1"),
+            Self::Solid => Some("2"),
+        }
+    }
+
+    pub(crate) fn from_token(token: &str) -> Option<Self> {
+        PAD_ZONE_CONNECTS
+            .iter()
+            .find(|(_, _, written)| *written == Some(token))
+            .map(|(value, _, _)| *value)
+    }
+}
+
+impl PadKind {
+    pub(crate) fn token(self) -> &'static str {
+        match self {
+            Self::Smd => "smd",
+            Self::ThruHole => "thru_hole",
+            Self::NpThruHole => "np_thru_hole",
+            Self::Connect => "connect",
+        }
+    }
+}
+
+impl PadFabProperty {
+    pub(crate) fn token(self) -> &'static str {
+        match self {
+            Self::Bga => "pad_prop_bga",
+            Self::FiducialGlobal => "pad_prop_fiducial_glob",
+            Self::FiducialLocal => "pad_prop_fiducial_loc",
+            Self::Testpoint => "pad_prop_testpoint",
+            Self::Heatsink => "pad_prop_heatsink",
+            Self::Castellated => "pad_prop_castellated",
+            Self::Mechanical => "pad_prop_mechanical",
+        }
+    }
+}
+
+fn by_token<T: Copy>(table: &[(T, &str, &str)], token: &str) -> Option<T> {
+    table
+        .iter()
+        .find(|(_, _, written)| *written == token)
+        .map(|(value, _, _)| *value)
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PadSpec {
+    pub(crate) number: String,
+    pub(crate) kind: PadKind,
+    pub(crate) shape: PadShape,
+    pub(crate) at: PadAt,
+    pub(crate) size_nm: (i64, i64),
+    pub(crate) layers: Vec<String>,
+    pub(crate) drill: Option<Drill>,
+    pub(crate) fab_property: Option<PadFabProperty>,
+    pub(crate) remove_unused_layers: bool,
+    pub(crate) margins: PadMargins,
+    pub(crate) zone_connect: PadZoneConnect,
+}
+
+/// A direct pad child that `PadSpec` does not model. Edits keep its bytes.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Unmodelled<'a>(&'a SexpNode);
+
+impl Unmodelled<'_> {
+    pub(crate) fn head(&self) -> &str {
+        self.0.head().unwrap_or_default()
+    }
+}
+
+/// Why a pad cannot be read or placed, naming the pad clause (or header item:
+/// `number`, `type`, `shape`) responsible.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PadRefusal {
+    clause: String,
+    message: String,
+}
+
+impl PadRefusal {
+    fn new(clause: &str, message: impl Into<String>) -> Self {
+        Self {
+            clause: clause.to_string(),
+            message: message.into(),
+        }
+    }
+
+    pub(crate) fn clause(&self) -> &str {
+        &self.clause
+    }
+}
+
+impl std::fmt::Display for PadRefusal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for PadRefusal {}
+
+const MODELLED_CLAUSES: &[&str] = &[
+    "at",
+    "size",
+    "drill",
+    "property",
+    "layers",
+    "remove_unused_layers",
+    "roundrect_rratio",
+    "chamfer_ratio",
+    "chamfer",
+    "solder_mask_margin",
+    "solder_paste_margin",
+    "solder_paste_margin_ratio",
+    "zone_connect",
+];
+
+impl PadSpec {
+    pub(crate) fn from_sexp(pad: &SexpNode) -> Result<(Self, Vec<Unmodelled<'_>>), PadRefusal> {
+        let header = |index: usize, label: &str| {
+            pad.get(index)
+                .and_then(SexpNode::as_str)
+                .ok_or_else(|| PadRefusal::new(label, format!("footprint pad is missing {label}")))
+        };
+        let shape_token = pad
+            .get(3)
+            .and_then(SexpNode::as_str)
+            .ok_or_else(|| PadRefusal::new("shape", "footprint pad is missing its shape"))?;
+        if !PAD_SHAPES.contains(&shape_token) {
+            return Err(PadRefusal::new(
+                "shape",
+                format!("pad shape '{shape_token}' is not a KiCad pad shape"),
+            ));
+        }
+        let number = header(1, "number")?.to_string();
+        let kind_token = header(2, "type")?;
+        let kind = by_token(PAD_KINDS, kind_token).ok_or_else(|| {
+            PadRefusal::new(
+                "type",
+                format!("pad type '{kind_token}' is not a KiCad pad type"),
+            )
+        })?;
+
+        let mut clauses = Clauses::default();
+        let mut unmodelled = Vec::new();
+        for child in pad.children().unwrap_or_default().iter().skip(4) {
+            let Some(head) = child.head() else {
+                continue;
+            };
+            match MODELLED_CLAUSES.iter().find(|modelled| **modelled == head) {
+                Some(modelled) => clauses.insert(modelled, child)?,
+                None => unmodelled.push(Unmodelled(child)),
+            }
+        }
+
+        let spec = Self {
+            number,
+            kind,
+            shape: read_shape(shape_token, &clauses)?,
+            at: read_at(clauses.get("at"))?,
+            size_nm: read_size(clauses.get("size"))?,
+            layers: read_layers(clauses.get("layers"))?,
+            drill: clauses.get("drill").map(read_drill).transpose()?,
+            fab_property: clauses.get("property").map(read_fab_property).transpose()?,
+            remove_unused_layers: clauses
+                .get("remove_unused_layers")
+                .map(read_remove_unused_layers)
+                .transpose()?
+                .unwrap_or(false),
+            margins: PadMargins {
+                solder_mask_nm: optional_length(&clauses, "solder_mask_margin")?,
+                solder_paste_nm: optional_length(&clauses, "solder_paste_margin")?,
+                solder_paste_ratio: clauses
+                    .get("solder_paste_margin_ratio")
+                    .map(|clause| finite_number(clause, 1, "solder_paste_margin_ratio"))
+                    .transpose()?,
+            },
+            zone_connect: clauses
+                .get("zone_connect")
+                .map(read_zone_connect)
+                .transpose()?
+                .unwrap_or(PadZoneConnect::Inherited),
+        };
+        Ok((spec, unmodelled))
+    }
+
+    /// The typed IPC payload for this pad. `unmodelled` is what `from_sexp`
+    /// returned with it; every such clause but `uuid` and `tstamp` is refused.
+    pub(crate) fn to_ipc(&self, unmodelled: &[Unmodelled]) -> Result<IpcPadDefinition, PadRefusal> {
+        let (round_ratio, chamfer) = match &self.shape {
+            PadShape::Trapezoid | PadShape::Custom => {
+                return Err(PadRefusal::new(
+                    "shape",
+                    format!(
+                        "pad shape '{}' is not supported by typed IPC footprint rebuild",
+                        self.shape.token()
+                    ),
+                ))
+            }
+            PadShape::Circle | PadShape::Rect | PadShape::Oval => (0.0, None),
+            PadShape::RoundRect {
+                round_ratio,
+                chamfer,
+            } => (*round_ratio, chamfer.as_ref()),
+            PadShape::ChamferedRect {
+                round_ratio,
+                chamfer,
+            } => (*round_ratio, Some(chamfer)),
+        };
+        if let Some(head) = self.first_live_unsupported(unmodelled) {
+            return Err(live_refusal(head));
+        }
+        let (drill_x, drill_y, drill_oval) = match self.drill.map(|drill| drill.hole) {
+            None => (None, None, false),
+            Some(Hole::Round { diameter_nm }) => (
+                Some(nm_to_mm(diameter_nm)),
+                Some(nm_to_mm(diameter_nm)),
+                false,
+            ),
+            Some(Hole::Oval {
+                width_nm,
+                height_nm,
+            }) => (Some(nm_to_mm(width_nm)), Some(nm_to_mm(height_nm)), true),
+        };
+        Ok(IpcPadDefinition {
+            number: self.number.clone(),
+            pad_type: self.kind.token().to_string(),
+            shape: self.shape.token().to_string(),
+            x: nm_to_mm(self.at.x_nm),
+            y: nm_to_mm(self.at.y_nm),
+            rotation: self.at.rotation_deg,
+            size_x: nm_to_mm(self.size_nm.0),
+            size_y: nm_to_mm(self.size_nm.1),
+            drill_x,
+            drill_y,
+            drill_oval,
+            layers: self.layers.clone(),
+            roundrect_ratio: round_ratio,
+            chamfer_ratio: chamfer.map_or(0.0, |chamfer| chamfer.ratio),
+            chamfered_corners: chamfer.and_then(|chamfer| chamfer.corners.clone()),
+        })
+    }
+
+    /// The clause the typed rebuild cannot carry that KiCad writes first.
+    fn first_live_unsupported<'a>(&self, unmodelled: &'a [Unmodelled]) -> Option<&'a str> {
+        let modelled = [
+            (
+                self.drill.is_some_and(|drill| drill.offset_nm.is_some()),
+                "drill",
+            ),
+            (self.fab_property.is_some(), "property"),
+            (self.remove_unused_layers, "remove_unused_layers"),
+            (self.margins.solder_mask_nm.is_some(), "solder_mask_margin"),
+            (
+                self.margins.solder_paste_nm.is_some(),
+                "solder_paste_margin",
+            ),
+            (
+                self.margins.solder_paste_ratio.is_some(),
+                "solder_paste_margin_ratio",
+            ),
+            (
+                self.zone_connect != PadZoneConnect::Inherited,
+                "zone_connect",
+            ),
+        ];
+        let rank = |head: &str| {
+            PAD_CHILD_ORDER
+                .iter()
+                .position(|known| *known == head)
+                .unwrap_or(0)
+        };
+        modelled
+            .into_iter()
+            .filter_map(|(present, head)| present.then_some(head))
+            .chain(
+                unmodelled
+                    .iter()
+                    .map(Unmodelled::head)
+                    .filter(|head| !LIVE_IDENTITY_CLAUSES.contains(head)),
+            )
+            .min_by_key(|head| rank(head))
+    }
+}
+
+fn live_refusal(head: &str) -> PadRefusal {
+    let message = match head {
+        "drill" => {
+            "nested drill clauses are not supported by typed IPC footprint rebuild".to_string()
+        }
+        "remove_unused_layers" => {
+            "pad 'remove_unused_layers yes' is not supported by typed IPC footprint rebuild"
+                .to_string()
+        }
+        other => format!("pad clause '{other}' is not supported by typed IPC footprint rebuild"),
+    };
+    PadRefusal::new(head, message)
+}
+
+#[path = "pad_spec_clauses.rs"]
+mod clauses;
+use clauses::{
+    finite_number, optional_length, read_at, read_drill, read_fab_property, read_layers,
+    read_remove_unused_layers, read_shape, read_size, read_zone_connect, Clauses,
+};

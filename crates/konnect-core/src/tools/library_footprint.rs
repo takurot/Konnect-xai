@@ -416,7 +416,7 @@ fn validate_graphic(graphic: &konnect_sexp::SexpNode, kind: &str) -> Result<()> 
     Ok(())
 }
 
-fn validate_pad(pad: &konnect_sexp::SexpNode) -> Result<()> {
+pub(super) fn validate_pad(pad: &konnect_sexp::SexpNode) -> Result<()> {
     let shape = pad
         .get(3)
         .and_then(konnect_sexp::SexpNode::as_str)
