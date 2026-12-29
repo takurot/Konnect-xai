@@ -222,8 +222,9 @@ their own worktree. Sizes count production and test lines together.
   `konnect-sexp` has no node span API; `SexpNode` carries no byte ranges. It
   does have `find_direct_child_blocks` and `find_direct_child_blocks_at`
   (`konnect-sexp/src/writer.rs:917`, `927`), which return each direct child's
-  byte range, and that is enough because every edit replaces or inserts a whole
-  direct child of the pad. P1a adds one helper,
+  byte range. P1a's module instead tokenizes the pad's direct items
+  (`item_ranges`, using `find_balanced_block` for nested lists) so that it can
+  address the header tokens as well as the children. P1a adds one helper,
   `set_pad_child(pad_block: &str, head: &str, clause: Option<&str>) -> String`,
   generalised from `set_pad_zone_connect` and `leading_whitespace_start`
   (`library.rs:1222-1260`). It replaces the child whose head matches, deletes
@@ -294,6 +295,10 @@ their own worktree. Sizes count production and test lines together.
     child's bytes; a no-op edit leaves the file byte-identical.
   - Negative control: point `set_pad_child` at the first `)` again and confirm
     the offset test fails.
+- **Deferred to P2.** `edit_footprint_pad` still re-parses only for balance:
+  comparing the parsed pad with the plan, reporting read-back values instead
+  of the requested `shape`, and `changed: false` for a repeated call come with
+  `PadPatch` in P2.
 - **Acceptance.** The ignored e2e test
   `native_library_loading_survives_rejected_symbol_and_footprint_edits`
   (`crates/konnect/tests/e2e_kicad.rs:281-366`) still upgrades cleanly, plus
@@ -608,10 +613,10 @@ These apply to every slice and follow `konnect-tool-write-safety`.
   `quoted`. Control characters in names, field values, text items and pin
   names are refused. Symbol and field names also pass `valid_library_identifier`.
 - **Span edits only.** Edits replace, insert or delete whole direct children
-  located with `find_direct_child_blocks_at`, through `set_pad_child` (P1a) or
-  its symbol counterpart. New clauses go where KiCad writes them, before the
-  first sibling in the matching `*_CHILDREN_AFTER_*` table, copying that
-  sibling's leading whitespace. Unmodelled children, other pads and other
+  through `set_pad_child` (P1a) or its symbol counterpart. New clauses go
+  where KiCad writes them, before the first later sibling in the child-order
+  table (`PAD_CHILD_ORDER` for pads), copying that sibling's leading
+  whitespace. Unmodelled children, other pads and other
   symbols stay byte-identical, including tabs and CRLF.
 - **Revision-checked writes.** Edits read with `read_consistent`, build the
   candidate in memory, re-parse it, compare the parsed model with the plan,

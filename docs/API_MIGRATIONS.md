@@ -28,7 +28,10 @@ write the same values. These results change:
 - A present `x` or `y` that is not a number, sent directly to the handler, is
   refused on that field instead of ignored; the served schema already refused
   it. An `x`, `y`, `width` or `height` edit of a pad with no `(at …)` or
-  `(size …)` is refused instead of reporting success without a change.
+  `(size …)`, or one missing the edited value (such as `y` on `(at 0)`), is
+  refused on that field instead of reporting success or appending the value.
+  `drill` on a drill clause with no diameter is refused on `drill` instead of
+  on `footprint_path`.
 
 `get_footprint_info include_pads` and the saved-file `get_component_pads`
 report a pad's drill offset in `copper_layers[].offset`. KiCad stores it
