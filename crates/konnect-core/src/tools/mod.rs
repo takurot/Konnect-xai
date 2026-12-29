@@ -73,6 +73,7 @@ mod sch_mirror;
 #[cfg(test)]
 mod sch_mirror_tests;
 mod sch_overlap;
+mod sch_power;
 mod sch_project_netlist;
 mod sch_references;
 pub(crate) mod sch_route_safety;
