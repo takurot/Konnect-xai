@@ -208,8 +208,11 @@ pub(super) fn read_layers(clause: Option<&SexpNode>) -> Result<Vec<String>, PadR
         .map(|layer| {
             layer
                 .as_str()
+                .filter(|name| !name.trim().is_empty())
                 .map(str::to_string)
-                .ok_or_else(|| PadRefusal::new("layers", "pad layer set contains a non-name entry"))
+                .ok_or_else(|| {
+                    PadRefusal::new("layers", "pad layer set contains a non-name or blank entry")
+                })
         })
         .collect::<Result<Vec<_>, _>>()?;
     if names.is_empty() {
@@ -248,9 +251,11 @@ pub(super) fn read_drill(clause: &SexpNode) -> Result<Drill, PadRefusal> {
         }
     }
     let hole = match (oval, numbers.as_slice()) {
-        (false, [diameter]) => Hole::Round {
-            diameter_nm: *diameter,
-        },
+        (false, [diameter]) | (false, [diameter, _]) if numbers.iter().all(|n| n == diameter) => {
+            Hole::Round {
+                diameter_nm: *diameter,
+            }
+        }
         (true, [width]) => Hole::Oval {
             width_nm: *width,
             height_nm: *width,

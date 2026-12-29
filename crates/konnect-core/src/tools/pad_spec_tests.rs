@@ -227,6 +227,12 @@ fn the_live_refusal_matrix_refuses_through_to_ipc_with_the_same_diagnostics() {
         ),
         (
             pad(&format!(
+                "thru_hole circle {FULL} (drill 0.8 0.8 (offset 0.1 0))"
+            )),
+            "nested drill clauses are not supported",
+        ),
+        (
+            pad(&format!(
                 "thru_hole rect {FULL} (drill 1) (property pad_prop_heatsink)"
             )),
             "pad clause 'property' is not supported",
@@ -260,6 +266,7 @@ fn the_live_refusal_matrix_refuses_through_to_ipc_with_the_same_diagnostics() {
     for body in [
         format!("thru_hole circle {FULL} (drill 0.8) (remove_unused_layers no)"),
         format!("thru_hole oval {FULL} (drill oval 0.8 1.2)"),
+        format!("thru_hole circle {FULL} (drill 0.8 0.8)"),
         format!("smd rect stray_atom {FULL} (uuid \"u\")"),
     ] {
         let text = pad(&body);
@@ -454,6 +461,27 @@ fn a_kicad_saved_drill_offset_and_oval_hole_read_in_nanometres() {
 }
 
 #[test]
+fn an_equal_drill_pair_reads_as_a_round_hole() {
+    use super::pad_spec::Hole::Round;
+    for (drill, offset_nm) in [
+        ("(drill 0.8 0.8)", None),
+        ("(drill 0.8 0.8 (offset 0.1 0))", Some((100_000, 0))),
+    ] {
+        let spec = read(&pad(&format!("thru_hole circle {FULL} {drill}"))).drill;
+        assert_eq!(
+            spec.map(|drill| (drill.hole, drill.offset_nm)),
+            Some((
+                Round {
+                    diameter_nm: 800_000
+                },
+                offset_nm
+            )),
+            "{drill}"
+        );
+    }
+}
+
+#[test]
 fn margins_and_kind_read_from_their_clauses() {
     let spec = read(&pad(&format!(
         "np_thru_hole circle {FULL} (drill oval 1.5) (solder_mask_margin -0.05) \
@@ -491,6 +519,7 @@ fn malformed_or_repeated_modelled_clauses_are_refused_by_name() {
         ("smd roundrect (at 0 0) (size 1 1) (layers \"F.Cu\") (roundrect_rratio x)", "roundrect_rratio"),
         ("thru_hole circle (at 0 0) (size 1 1) (drill x) (layers \"*.Cu\")", "drill"),
         ("thru_hole circle (at 0 0) (size 1 1) (drill 1 2) (layers \"*.Cu\")", "drill"),
+        ("thru_hole circle (at 0 0) (size 1 1) (drill 1 2 (offset 0 0)) (layers \"*.Cu\")", "drill"),
         ("thru_hole circle (at 0 0) (size 1 1) (drill 0) (layers \"*.Cu\")", "drill"),
         ("thru_hole circle (at 0 0) (size 1 1) (drill 1 (offset 0 0) (offset 1 1)) (layers \"*.Cu\")", "drill"),
         ("thru_hole circle (at 0 0) (size 1 1) (drill 1 (offset x 0)) (layers \"*.Cu\")", "drill"),
@@ -504,8 +533,14 @@ fn malformed_or_repeated_modelled_clauses_are_refused_by_name() {
 }
 
 #[test]
-fn a_layer_list_with_a_nested_entry_or_no_entries_is_refused() {
-    for layers in ["(layers \"F.Cu\" (\"B.Cu\"))", "(layers)"] {
+fn a_layer_list_with_a_nested_or_blank_entry_or_no_entries_is_refused() {
+    for layers in [
+        "(layers \"F.Cu\" (\"B.Cu\"))",
+        "(layers)",
+        "(layers \"\")",
+        "(layers \"F.Cu\" \"\")",
+        "(layers \"\" \"F.Cu\")",
+    ] {
         assert_eq!(
             refused_clause(&pad(&format!("smd rect (at 0 0) (size 1 1) {layers}"))),
             "layers",
