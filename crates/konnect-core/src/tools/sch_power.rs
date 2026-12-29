@@ -2,7 +2,9 @@
 //! would join nets the caller did not name, written once (#37,
 //! `docs/plans/issue-37-power-symbols.md`).
 
-use super::sch_connectivity::{analysis_net_name, schematic_point, wire_covers_point};
+use super::sch_connectivity::{
+    analysis_net_labels, analysis_net_name, schematic_point, wire_covers_point,
+};
 use super::sch_label_rename_guard::{merges_from_additions, SheetNets};
 use crate::mcp::{error::ToolErrorKind, protocol::CallToolResult};
 use crate::tool;
@@ -16,9 +18,9 @@ use crate::tools::{
 use konnect_schematic_editor as cse;
 use konnect_sexp::geometry::round6;
 use konnect_sexp::schematic::{
-    extract_all_net_labels, extract_lib_pins_for_placement, extract_sheet_pins,
-    extract_symbol_instance, extract_wires, find_lib_symbol, pin_endpoint,
-    write_schematic_if_unchanged, SymbolInstance,
+    extract_lib_pins_for_placement, extract_sheet_pins, extract_symbol_instance, extract_wires,
+    find_lib_symbol, has_schematic_extension, pin_endpoint, write_schematic_if_unchanged,
+    SymbolInstance,
 };
 use konnect_sexp::writer::read_consistent;
 use konnect_sexp::{parse_sexp, SexpNode};
@@ -34,6 +36,10 @@ mod tests;
 #[path = "sch_power_role_tests.rs"]
 mod role_tests;
 
+#[cfg(test)]
+#[path = "sch_power_pin_tests.rs"]
+mod pin_tests;
+
 const OPERATION: &str = "add_power_symbol";
 
 pub(super) fn tool() -> ToolDef {
@@ -42,7 +48,8 @@ pub(super) fn tool() -> ToolDef {
         "Add a power symbol (VCC, GND, etc.) to the schematic. Snaps the position to the \
          1.27mm grid like the other placers, and reports the placed coordinates. Auto-numbers the \
          internal #PWR reference to the lowest number free on the sheet. power_net must name a \
-         power:<name> library symbol marked (power). Refused with would_join_nets unless \
+         power:<name> library symbol marked (power), with a pin in the unit and body style it \
+         is placed with. Refused with would_join_nets unless \
          allow_join is true, then listed in joins: a symbol on a net that already carries \
          another name (a label, another power symbol, a hidden power pin, or a sheet pin of \
          another name), and a junction that joins two nets at the point. A placement whose \
@@ -92,7 +99,7 @@ pub(super) async fn handle_add_power_symbol(
     _ctx: &ToolContext,
 ) -> anyhow::Result<CallToolResult> {
     let path = get_path(args, "schematic")?;
-    if path.extension().and_then(|ext| ext.to_str()) != Some("kicad_sch") {
+    if !has_schematic_extension(&path) {
         return Ok(invalid_arg("schematic", "must be a .kicad_sch file"));
     }
     let request = match PowerRequest::parse(args) {
@@ -204,6 +211,16 @@ pub(crate) fn add_power_symbol(
         .find(|symbol| symbol.instance.uuid.as_deref() == Some(plan.uuid.as_str()))
         .map(|symbol| symbol.pins)
         .unwrap_or_default();
+    if planned.is_empty() {
+        return Ok(invalid_arg(
+            "power_net",
+            &format!(
+                "{} has no pin in the unit and body style it is placed with, so the symbol \
+                 would connect to nothing",
+                plan.lib_id
+            ),
+        ));
+    }
     if let Some(existing) = existing_symbol_at(&before_tree, request, &planned) {
         return Ok(CallToolResult::json(&existing));
     }
@@ -444,9 +461,6 @@ fn existing_symbol_at(
     planned: &[PlacedPin],
 ) -> Option<Value> {
     let rail = analysis_net_name(&request.power_net);
-    if planned.is_empty() {
-        return None;
-    }
     placed_power_symbols(tree)
         .into_iter()
         .find(|symbol| {
@@ -465,8 +479,8 @@ fn existing_symbol_at(
                 "uuid": instance.uuid,
                 "lib_id": instance.lib_id,
                 "value": instance.value,
-                "x": round6(request.x),
-                "y": round6(request.y),
+                "x": round6(instance.x),
+                "y": round6(instance.y),
                 "already_present": true,
                 "written": false,
                 "joins": [],
@@ -508,8 +522,8 @@ fn join_guard(
     request: &PowerRequest,
     names_rail: bool,
 ) -> Result<Guard, String> {
-    let before_nets = SheetNets::of(before)?;
-    let mut after = SheetNets::of(candidate)?;
+    let before_nets = SheetNets::with_power_pins(before)?;
+    let mut after = SheetNets::with_power_pins(candidate)?;
     let rail = analysis_net_name(&request.power_net);
     let unlisted: BTreeSet<String> = before_nets
         .unlisted()
@@ -649,9 +663,9 @@ fn warnings(
     unlisted: &[String],
 ) -> Vec<String> {
     let wires = extract_wires(tree);
-    let pins = super::all_pin_endpoints(tree);
+    let pins = super::analysis_pin_endpoints(tree);
     let sheet_pins = extract_sheet_pins(tree);
-    let labels = extract_all_net_labels(tree);
+    let labels = analysis_net_labels(tree);
     let touches = planned.iter().any(|pin| {
         let (x, y) = pin.at;
         wires.iter().any(|w| wire_covers_point(x, y, w))

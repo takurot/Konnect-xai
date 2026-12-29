@@ -10,14 +10,14 @@ use super::tests::{
 use serde_json::json;
 
 /// `sheet(items)` with `definition` embedded beside the stock ones.
-fn sheet_with(definition: &str, items: &[String]) -> String {
+pub(super) fn sheet_with(definition: &str, items: &[String]) -> String {
     let anchor = "\t\t(symbol \"power:NOPWR\"";
     sheet(items).replacen(anchor, &format!("{definition}{anchor}"), 1)
 }
 
 /// `power:OFF`: a `(power)` rail whose pin sits 2.54 mm above the origin, so
 /// a placement at (x, y) puts the pin at (x, y - 2.54).
-const OFFSET_DEF: &str = "\t\t(symbol \"power:OFF\" (power)\n\
+pub(super) const OFFSET_DEF: &str = "\t\t(symbol \"power:OFF\" (power)\n\
      \t\t\t(property \"Reference\" \"#PWR\" (at 0 0 0))\n\
      \t\t\t(property \"Value\" \"OFF\" (at 0 0 0))\n\
      \t\t\t(symbol \"OFF_0_1\" (pin power_in line (at 0 2.54 270) (length 0) hide (name \"OFF\") (number \"1\")))\n\
@@ -25,7 +25,7 @@ const OFFSET_DEF: &str = "\t\t(symbol \"power:OFF\" (power)\n\
 
 /// `power:BS`: body style 1 has the pin at the origin, body style 2 has it
 /// 5.08 mm below.
-const STYLED_DEF: &str = "\t\t(symbol \"power:BS\" (power)\n\
+pub(super) const STYLED_DEF: &str = "\t\t(symbol \"power:BS\" (power)\n\
      \t\t\t(property \"Reference\" \"#PWR\" (at 0 0 0))\n\
      \t\t\t(property \"Value\" \"BS\" (at 0 0 0))\n\
      \t\t\t(symbol \"BS_1_1\" (pin power_in line (at 0 0 270) (length 0) hide (name \"BS\") (number \"1\")))\n\

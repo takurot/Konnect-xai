@@ -1501,6 +1501,16 @@ pub(crate) fn all_pin_endpoints(tree: &konnect_sexp::SexpNode) -> Vec<(f64, f64)
         .collect()
 }
 
+/// [`all_pin_endpoints`] for each placement's active unit and body style, as
+/// KiCad connects them.
+pub(crate) fn analysis_pin_endpoints(tree: &konnect_sexp::SexpNode) -> Vec<(f64, f64)> {
+    analysis_placed_pins_by_reference(tree)
+        .into_iter()
+        .flat_map(|(_, pins)| pins)
+        .map(|(p, t)| konnect_sexp::schematic::pin_endpoint(&p, t))
+        .collect()
+}
+
 /// The direction leading away from the symbol body at `(x, y)`. `None` when
 /// no pin sits there, or when stacked pins disagree about which way is out.
 pub(crate) fn pin_outward_at(tree: &konnect_sexp::SexpNode, x: f64, y: f64) -> Option<f64> {

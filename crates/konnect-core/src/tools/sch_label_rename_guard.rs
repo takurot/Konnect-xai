@@ -8,7 +8,8 @@
 //! decides whether nets were joined or split. Pins are grouped as well, but
 //! only to name what moved.
 
-use super::sch_connectivity::{analysis_net_graph, analysis_net_labels, analysis_net_name};
+use super::sch_connectivity::PowerPinReach;
+use super::sch_connectivity::{analysis_net_graph_with, analysis_net_labels, analysis_net_name};
 use super::sch_connectivity::{NetGraph, NetRoot as NetGraphRoot};
 use konnect_sexp::geometry::round6;
 use konnect_sexp::schematic::{
@@ -170,11 +171,22 @@ pub(crate) struct SheetNets {
 
 impl SheetNets {
     pub(crate) fn of(source: &str) -> Result<Self, String> {
+        Self::read(source, PowerPinReach::AnywhereOnWire)
+    }
+
+    /// The sheet with power pins read as the pins they are: one meets a wire
+    /// interior only through a junction, and a pin that names no net (a
+    /// `PWR_FLAG`'s `power_out`) is still a terminal of the net it is on.
+    pub(crate) fn with_power_pins(source: &str) -> Result<Self, String> {
+        Self::read(source, PowerPinReach::EndsAndJunctions)
+    }
+
+    fn read(source: &str, power_pins: PowerPinReach) -> Result<Self, String> {
         let tree =
             parse_sexp(source).map_err(|error| format!("the sheet cannot be parsed: {error}"))?;
         let wires = extract_wires(&tree);
         let labels = analysis_net_labels(&tree);
-        let graph = analysis_net_graph(&tree, &wires, &labels);
+        let graph = analysis_net_graph_with(&tree, &wires, &labels, power_pins);
         let mut nets = Self {
             graph,
             labels,
@@ -184,7 +196,7 @@ impl SheetNets {
         };
         nets.add_labels();
         nets.add_sheet_pins(&tree);
-        nets.add_pins(&tree);
+        nets.add_pins(&tree, power_pins == PowerPinReach::EndsAndJunctions);
         Ok(nets)
     }
 
@@ -249,7 +261,9 @@ impl SheetNets {
         }
     }
 
-    fn add_pins(&mut self, tree: &SexpNode) {
+    /// Every pin of an ordinary symbol, and with `power_terminals` the pins of
+    /// power symbols that name no net.
+    fn add_pins(&mut self, tree: &SexpNode, power_terminals: bool) {
         let grouped = super::analysis_placed_pins_by_reference(tree);
         // Decided per placement by the same library lookup the pin listing
         // uses, never by uuid, which can be missing or shared.
@@ -268,13 +282,18 @@ impl SheetNets {
         // a reference (or share a uuid) must not overwrite each other's pins.
         let mut seen: HashMap<(String, String), usize> = HashMap::new();
         for (instance, pins) in grouped {
-            if super::is_power_symbol_reference(&instance.reference) {
+            let power = super::is_power_symbol_reference(&instance.reference);
+            if power && !power_terminals {
                 continue;
             }
             let placement = instance
                 .uuid
                 .clone()
                 .unwrap_or_else(|| instance.reference.clone());
+            // A power symbol's power_in pin is already its label.
+            let pins = pins
+                .into_iter()
+                .filter(|(pin, _)| !power || pin.electrical_type != "power_in");
             for (pin, transform) in pins {
                 let ordinal = seen
                     .entry((placement.clone(), pin.number.clone()))
