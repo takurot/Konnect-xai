@@ -3,6 +3,49 @@
 Konnect's tool schemas are public API. This file records intentional argument
 removals and the supported replacement workflow.
 
+## Unreleased: `add_power_symbol` refuses joins and writes once (#37)
+
+`add_power_symbol` takes a new optional `allow_join` (boolean, default
+`false`). Calls that place a symbol on a free point, or on a net that is
+unnamed or already carries the same rail, write the same file as before.
+These results change:
+
+- A symbol that would give its net a second name is refused with
+  `would_join_nets` (`nets`, `at`), and nothing is written: a local, global or
+  hierarchical label of another name, another power symbol's name, a hidden
+  power pin of another name, or a sheet pin of another name on the net.
+  Before, the symbol was written and the net silently carried two names.
+- A symbol whose junction would join two nets, as on a crossing of two
+  unconnected wires or on a pin endpoint that lies mid-wire with no junction,
+  is refused the same way. A merge with groups already named only
+  `power_net`, such as a GND symbol placed while another GND sits elsewhere
+  on the sheet, is the point of the call and is allowed.
+- With `allow_join: true` those calls write, and the response lists each join
+  in `joins` (`kind` `second_name`, `sheet_pin` or `merge`).
+- A sheet holding a placement whose library definition does not resolve is
+  refused with `plan_blocked` naming its reference, because its pins are
+  invisible to the check. With `allow_join: true` the call writes and
+  `warnings` names it.
+- A `(power)` symbol whose placed Value names the same rail, with a pin at
+  the snapped point, makes the call a no-op: `already_present: true`,
+  `written: false`, that symbol's `reference` and `uuid`, and the file
+  untouched. Before, a duplicate was stacked on top.
+- `power_net` that is blank, holds a control character, or has leading or
+  trailing whitespace is `invalid_argument` on `power_net`. Before, it was a
+  `lib_symbol_not_found` error.
+- A `power:<name>` definition without KiCad's `(power)` marker is
+  `invalid_argument` on `power_net`, because the symbol would name no net.
+- A `schematic` path that is not a `.kicad_sch` file is `invalid_argument`.
+- `x` and `y` beyond KiCad's schematic coordinate range are
+  `invalid_argument`.
+- The symbol and the junction for a power pin that lands mid-wire are
+  written in one revision-checked write. Before, a second write added the
+  junction, so a failure between the two could leave the symbol without it.
+  A concurrent edit of the file is a `conflict`, and nothing is written.
+- Successful responses add `already_present: false`, `written: true`,
+  `joins` and `warnings` (a symbol that touches nothing; unresolved
+  placements written past with `allow_join`).
+
 ## Unreleased: `edit_footprint_pad` span edits, `create_footprint` pad errors (#30)
 
 `edit_footprint_pad` now edits a pad's own tokens and direct children instead

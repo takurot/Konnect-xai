@@ -193,6 +193,11 @@ add_power_symbol(schematic, power_net, x, y, rotation?)
 - A power pin landing mid-segment on a wire gets its junction dot
   automatically, in either order: symbol onto an existing wire, or a wire
   routed across an already-placed symbol.
+- A symbol on a net that already carries another name (a label, another
+  rail, a sheet pin) or on a crossing of two nets is refused as a net join.
+  Move it, or pass `allow_join: true` only when joining those nets is
+  intended. Repeating the same call at the same point writes nothing and
+  reports the symbol already present.
 - Power symbols are global: every `+5V` symbol on every sheet, and in every
   instance of a sheet, joins one `+5V` net. A rail that must stay separate per
   instance of a repeated sheet (each node's own 5V, say) takes a local net
