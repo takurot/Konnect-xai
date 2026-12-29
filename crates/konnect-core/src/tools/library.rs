@@ -21,6 +21,9 @@ use std::path::{Path, PathBuf};
 
 const PAD_TYPES: &[&str] = &["smd", "thru_hole", "np_thru_hole"];
 const PAD_SHAPES: &[&str] = &["circle", "rect", "oval", "roundrect"];
+const PAD_LAYERS: &[&str] = &[
+    "F.Cu", "B.Cu", "F.Paste", "B.Paste", "F.Mask", "B.Mask", "*.Cu", "*.Mask",
+];
 
 // ─── Tool definitions ─────────────────────────────────────────────────────────
 
@@ -175,7 +178,7 @@ pub fn tools() -> Vec<ToolDef> {
                         "enum": PAD_SHAPES,
                         "description": "New standard pad shape (optional). roundrect gets a valid default corner ratio when needed."
                     },
-                    "drill": { "type": "number", "exclusiveMinimum": 0, "description": "New drill diameter in mm (optional)" },
+                    "drill": { "type": "number", "exclusiveMinimum": 0, "description": "New round drill diameter in mm (optional). An existing drill offset is kept; a pad with an oval hole, and an smd or connect pad (which has no hole), is refused. A thru-hole pad without a drill gets one before its layers, where KiCad writes it." },
                     "zone_connect": {
                         "type": "string",
                         "enum": ["inherited", "solid", "thermal", "none"],
@@ -785,30 +788,10 @@ async fn handle_create_footprint(
         let h = pad["height"].as_f64().expect("validated");
 
         let layer_names = if let Some(layers) = pad["layers"].as_array() {
-            let mut names = Vec::with_capacity(layers.len());
-            for layer in layers {
-                let layer = layer
-                    .as_str()
-                    .ok_or_else(|| anyhow::anyhow!("pad layers must contain strings"))?;
-                if !matches!(
-                    layer,
-                    "F.Cu"
-                        | "B.Cu"
-                        | "F.Paste"
-                        | "B.Paste"
-                        | "F.Mask"
-                        | "B.Mask"
-                        | "*.Cu"
-                        | "*.Mask"
-                ) {
-                    anyhow::bail!("invalid pad layer: {layer}");
-                }
-                names.push(layer);
-            }
-            if names.is_empty() {
-                anyhow::bail!("pad layers must not be empty");
-            }
-            names
+            layers
+                .iter()
+                .map(|layer| layer.as_str().expect("validated"))
+                .collect()
         } else if pad_type == "smd" {
             vec!["F.Cu", "F.Paste", "F.Mask"]
         } else {
@@ -831,9 +814,6 @@ async fn handle_create_footprint(
         };
 
         let roundrect_ratio = if let Some(ratio) = pad["roundrect_rratio"].as_f64() {
-            if !(0.0..=0.5).contains(&ratio) {
-                anyhow::bail!("roundrect_rratio must be between 0 and 0.5");
-            }
             format!("(roundrect_rratio {ratio})")
         } else {
             String::new()
@@ -973,12 +953,54 @@ fn validate_footprint_pad_items(pads: &[serde_json::Value]) -> Result<(), CallTo
                 checked_pad_dimension(value, &key)?;
             }
         }
+        validate_pad_layers(pad, index)?;
+        if let Some(ratio) = pad.get("roundrect_rratio").filter(|ratio| !ratio.is_null()) {
+            let field = format!("pads[{index}].roundrect_rratio");
+            let ratio = ratio
+                .as_f64()
+                .ok_or_else(|| invalid_library_argument(&field, "must be a number"))?;
+            if !(0.0..=0.5).contains(&ratio) {
+                return Err(invalid_library_argument(
+                    &field,
+                    "roundrect_rratio must be between 0 and 0.5",
+                ));
+            }
+        }
         if let Some(drill) = pad.get("drill") {
             let field = format!("pads[{index}].drill");
             let value = drill
                 .as_f64()
                 .ok_or_else(|| invalid_library_argument(&field, "must be a number"))?;
             checked_pad_dimension(value, &field)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_pad_layers(pad: &serde_json::Value, index: usize) -> Result<(), CallToolResult> {
+    let Some(layers) = pad.get("layers").filter(|layers| !layers.is_null()) else {
+        return Ok(());
+    };
+    let field = format!("pads[{index}].layers");
+    let layers = layers
+        .as_array()
+        .ok_or_else(|| invalid_library_argument(&field, "must be an array of layer names"))?;
+    if layers.is_empty() {
+        return Err(invalid_library_argument(
+            &field,
+            "pad layers must not be empty",
+        ));
+    }
+    for (position, layer) in layers.iter().enumerate() {
+        let field = format!("{field}[{position}]");
+        let layer = layer
+            .as_str()
+            .ok_or_else(|| invalid_library_argument(&field, "pad layers must contain strings"))?;
+        if !PAD_LAYERS.contains(&layer) {
+            return Err(invalid_library_argument(
+                &field,
+                format!("invalid pad layer: {layer}"),
+            ));
         }
     }
     Ok(())
@@ -1001,6 +1023,17 @@ async fn handle_edit_footprint_pad(
             if let Err(error) = checked_pad_dimension(dimension, field) {
                 return Ok(error);
             }
+        }
+    }
+    for field in ["x", "y"] {
+        if args
+            .get(field)
+            .is_some_and(|value| !value.is_null() && !value.is_number())
+        {
+            return Ok(invalid_library_argument(
+                field,
+                "must be a number when supplied",
+            ));
         }
     }
     let pad_number = match require_str(args, "pad_number") {
@@ -1101,10 +1134,13 @@ async fn handle_edit_footprint_pad(
         matched_count += 1;
         let mut edited = match edit_footprint_pad_block(block, args, new_number, shape) {
             Ok(edited) => edited,
-            Err(reason) => return Ok(invalid_library_argument("shape", reason)),
+            Err(error) => return Ok(error),
         };
         if let Some(zone_connect) = zone_connect {
-            edited = set_pad_zone_connect(edited, zone_connect);
+            edited = match set_pad_zone_connect(&edited, zone_connect) {
+                Ok(edited) => edited,
+                Err(error) => return Ok(error),
+            };
             observed_zone_connects.push(
                 PadZoneConnect::of_pad(&edited).map_or("unrecognized", PadZoneConnect::as_str),
             );
@@ -1146,151 +1182,6 @@ async fn handle_edit_footprint_pad(
     Ok(CallToolResult::text(
         serde_json::to_string(&response).unwrap(),
     ))
-}
-
-/// A pad's `(zone_connect N)` override. The numbers are KiCad's
-/// `ZONE_CONNECTION` values; `Inherited` is written by omitting the token.
-/// KiCad's pad dialog offers these four and not `THT_THERMAL` (3), which is a
-/// zone setting.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum PadZoneConnect {
-    Inherited,
-    None,
-    Thermal,
-    Solid,
-}
-
-impl PadZoneConnect {
-    fn parse(name: &str) -> Option<Self> {
-        match name {
-            "inherited" => Some(Self::Inherited),
-            "none" => Some(Self::None),
-            "thermal" => Some(Self::Thermal),
-            "solid" => Some(Self::Solid),
-            _ => None,
-        }
-    }
-
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Inherited => "inherited",
-            Self::None => "none",
-            Self::Thermal => "thermal",
-            Self::Solid => "solid",
-        }
-    }
-
-    fn token(self) -> Option<u8> {
-        match self {
-            Self::Inherited => None,
-            Self::None => Some(0),
-            Self::Thermal => Some(1),
-            Self::Solid => Some(2),
-        }
-    }
-
-    /// The connection a pad block carries, or `None` for a value this enum
-    /// cannot name (such as KiCad's `3`).
-    fn of_pad(pad_block: &str) -> Option<Self> {
-        let children = pad_zone_connect_children(pad_block);
-        let Some(&(start, end)) = children.first() else {
-            return Some(Self::Inherited);
-        };
-        let node = parse_sexp(&pad_block[start..end]).ok()?;
-        match node.get(1).and_then(SexpNode::as_str)? {
-            "0" => Some(Self::None),
-            "1" => Some(Self::Thermal),
-            "2" => Some(Self::Solid),
-            _ => None,
-        }
-    }
-}
-
-/// Direct `(zone_connect …)` children of a pad block.
-fn pad_zone_connect_children(pad_block: &str) -> Vec<(usize, usize)> {
-    find_direct_child_blocks(pad_block, "pad")
-        .into_iter()
-        .filter(|&(start, end)| {
-            parse_sexp(&pad_block[start..end])
-                .is_ok_and(|child| child.head() == Some("zone_connect"))
-        })
-        .collect()
-}
-
-/// Whitespace immediately before `index`, so a child can be added or removed
-/// with the indentation and line endings its siblings already use.
-fn leading_whitespace_start(source: &str, index: usize) -> usize {
-    source[..index]
-        .trim_end_matches(|c: char| c.is_ascii_whitespace())
-        .len()
-}
-
-/// Children KiCad writes after `zone_connect` inside a pad. A new token goes
-/// before the first of these, which is where KiCad itself would write it.
-const PAD_CHILDREN_AFTER_ZONE_CONNECT: &[&str] = &[
-    "thermal_bridge_width",
-    "thermal_bridge_angle",
-    "thermal_gap",
-    "options",
-    "primitives",
-    "zone_layer_connections",
-    "padstack",
-    "teardrops",
-    "uuid",
-];
-
-fn set_pad_zone_connect(pad_block: String, zone_connect: PadZoneConnect) -> String {
-    let existing = pad_zone_connect_children(&pad_block);
-    let mut edits = Vec::new();
-    match (zone_connect.token(), existing.split_first()) {
-        (Some(token), Some((&(start, end), duplicates))) => {
-            edits.push(SexpEdit::replace(
-                start,
-                end,
-                format!("(zone_connect {token})"),
-            ));
-            for &(start, end) in duplicates {
-                edits.push(SexpEdit::delete(
-                    leading_whitespace_start(&pad_block, start),
-                    end,
-                ));
-            }
-        }
-        (Some(token), None) => {
-            let children = find_direct_child_blocks(&pad_block, "pad");
-            let before = children.iter().find(|&&(start, end)| {
-                parse_sexp(&pad_block[start..end]).is_ok_and(|child| {
-                    child
-                        .head()
-                        .is_some_and(|head| PAD_CHILDREN_AFTER_ZONE_CONNECT.contains(&head))
-                })
-            });
-            if let Some(&(start, _)) = before {
-                let separator = &pad_block[leading_whitespace_start(&pad_block, start)..start];
-                edits.push(SexpEdit::insert(
-                    start,
-                    format!("(zone_connect {token}){separator}"),
-                ));
-            } else if let Some(&(start, end)) = children.last() {
-                let separator = &pad_block[leading_whitespace_start(&pad_block, start)..start];
-                edits.push(SexpEdit::insert(
-                    end,
-                    format!("{separator}(zone_connect {token})"),
-                ));
-            } else if let Some(close) = pad_block.rfind(')') {
-                edits.push(SexpEdit::insert(close, format!(" (zone_connect {token})")));
-            }
-        }
-        (None, _) => {
-            for &(start, end) in &existing {
-                edits.push(SexpEdit::delete(
-                    leading_whitespace_start(&pad_block, start),
-                    end,
-                ));
-            }
-        }
-    }
-    apply_edits(pad_block, edits)
 }
 
 fn require_library_extension(
@@ -1375,200 +1266,6 @@ fn invalid_library_argument(field: &str, reason: impl Into<String>) -> CallToolR
         },
         format!("Argument '{field}' is invalid: {reason}"),
     )
-}
-
-fn skip_pad_header_token(source: &str, mut index: usize) -> Option<(usize, usize)> {
-    let bytes = source.as_bytes();
-    while bytes.get(index).is_some_and(u8::is_ascii_whitespace) {
-        index += 1;
-    }
-    let start = index;
-    if bytes.get(index) == Some(&b'"') {
-        index += 1;
-        while index < bytes.len() {
-            if bytes[index] == b'\\' {
-                index += 2;
-            } else if bytes[index] == b'"' {
-                return Some((start, index + 1));
-            } else {
-                index += 1;
-            }
-        }
-        return None;
-    }
-    while bytes
-        .get(index)
-        .is_some_and(|byte| !byte.is_ascii_whitespace() && *byte != b')')
-    {
-        index += 1;
-    }
-    (index > start).then_some((start, index))
-}
-
-fn pad_shape_range(pad_block: &str) -> Option<(usize, usize)> {
-    let open = pad_block.find('(')? + 1;
-    let (_, pad_end) = skip_pad_header_token(pad_block, open)?;
-    if &pad_block[open..pad_end] != "pad" {
-        return None;
-    }
-    let (_, number_end) = skip_pad_header_token(pad_block, pad_end)?;
-    let (_, type_end) = skip_pad_header_token(pad_block, number_end)?;
-    skip_pad_header_token(pad_block, type_end)
-}
-
-fn remove_pad_shape_children(pad_block: String, keep_roundrect_ratio: bool) -> String {
-    let mut edits = Vec::new();
-    for (start, end) in find_direct_child_blocks(&pad_block, "pad") {
-        let Ok(child) = parse_sexp(&pad_block[start..end]) else {
-            continue;
-        };
-        let remove = match child.head() {
-            Some("roundrect_rratio") => !keep_roundrect_ratio,
-            Some("chamfer_ratio" | "chamfer" | "rect_delta" | "options" | "primitives") => true,
-            _ => false,
-        };
-        if remove {
-            edits.push(SexpEdit::delete(start, end));
-        }
-    }
-    apply_edits(pad_block, edits)
-}
-
-fn has_direct_pad_child(pad_block: &str, head: &str) -> bool {
-    find_direct_child_blocks(pad_block, "pad")
-        .into_iter()
-        .filter_map(|(start, end)| parse_sexp(&pad_block[start..end]).ok())
-        .any(|child| child.head() == Some(head))
-}
-
-fn edit_footprint_pad_block(
-    pad_block: &str,
-    args: &serde_json::Value,
-    new_number: Option<&str>,
-    shape: Option<&str>,
-) -> Result<String, String> {
-    let mut new_pad = pad_block.to_string();
-
-    if let Some(number) = new_number {
-        if let Some(number_start) = new_pad.find('"') {
-            if let Some(number_end) = new_pad[number_start + 1..].find('"') {
-                let number_end = number_start + 1 + number_end;
-                new_pad.replace_range(number_start + 1..number_end, &escape_library_string(number));
-            }
-        }
-    }
-
-    if let Some(shape) = shape {
-        let (shape_start, shape_end) = pad_shape_range(&new_pad)
-            .ok_or_else(|| "could not locate the pad shape token".to_string())?;
-        new_pad.replace_range(shape_start..shape_end, shape);
-        let is_roundrect = shape == "roundrect";
-        new_pad = remove_pad_shape_children(new_pad, is_roundrect);
-        if is_roundrect && !has_direct_pad_child(&new_pad, "roundrect_rratio") {
-            let insert_at = new_pad
-                .rfind(')')
-                .ok_or_else(|| "pad block has no closing parenthesis".to_string())?;
-            let ratio = if new_pad.contains('\n') {
-                "\n    (roundrect_rratio 0.25)"
-            } else {
-                " (roundrect_rratio 0.25)"
-            };
-            new_pad.insert_str(insert_at, ratio);
-        }
-    }
-
-    if let Some(x) = args["x"].as_f64() {
-        if let Some(at_pos) = new_pad.find("(at ") {
-            let at_end = new_pad[at_pos..]
-                .find(')')
-                .map(|i| at_pos + i + 1)
-                .unwrap_or(new_pad.len());
-            let at_block = &new_pad[at_pos..at_end];
-            let parts: Vec<&str> = at_block
-                .trim_start_matches("(at ")
-                .trim_end_matches(')')
-                .split_whitespace()
-                .collect();
-            let old_y = parts
-                .get(1)
-                .and_then(|s| s.parse::<f64>().ok())
-                .unwrap_or(0.0);
-            let rot = parts.get(2).map(|s| format!(" {}", s)).unwrap_or_default();
-            new_pad.replace_range(
-                at_pos..at_end,
-                &format!("(at {} {}{})", fmt_f64(x), fmt_f64(old_y), rot),
-            );
-        }
-    }
-    if let Some(y) = args["y"].as_f64() {
-        if let Some(at_pos) = new_pad.find("(at ") {
-            let at_end = new_pad[at_pos..]
-                .find(')')
-                .map(|i| at_pos + i + 1)
-                .unwrap_or(new_pad.len());
-            let at_block = &new_pad[at_pos..at_end];
-            let parts: Vec<&str> = at_block
-                .trim_start_matches("(at ")
-                .trim_end_matches(')')
-                .split_whitespace()
-                .collect();
-            let old_x = parts
-                .first()
-                .and_then(|s| s.parse::<f64>().ok())
-                .unwrap_or(0.0);
-            let rot = parts.get(2).map(|s| format!(" {}", s)).unwrap_or_default();
-            new_pad.replace_range(
-                at_pos..at_end,
-                &format!("(at {} {}{})", fmt_f64(old_x), fmt_f64(y), rot),
-            );
-        }
-    }
-    if args["width"].as_f64().is_some() || args["height"].as_f64().is_some() {
-        if let Some(size_pos) = new_pad.find("(size ") {
-            let size_end = new_pad[size_pos..]
-                .find(')')
-                .map(|i| size_pos + i + 1)
-                .unwrap_or(new_pad.len());
-            let size_block = &new_pad[size_pos..size_end];
-            let parts: Vec<&str> = size_block
-                .trim_start_matches("(size ")
-                .trim_end_matches(')')
-                .split_whitespace()
-                .collect();
-            let old_width = parts
-                .first()
-                .and_then(|value| value.parse::<f64>().ok())
-                .unwrap_or(0.0);
-            let old_height = parts
-                .get(1)
-                .and_then(|value| value.parse::<f64>().ok())
-                .unwrap_or(0.0);
-            let width = args["width"].as_f64().unwrap_or(old_width);
-            let height = args["height"].as_f64().unwrap_or(old_height);
-            new_pad.replace_range(
-                size_pos..size_end,
-                &format!("(size {} {})", fmt_f64(width), fmt_f64(height)),
-            );
-        }
-    }
-    if let Some(drill) = args["drill"].as_f64() {
-        if let Some(drill_pos) = new_pad.find("(drill ") {
-            let drill_end = new_pad[drill_pos..]
-                .find(')')
-                .map(|i| drill_pos + i + 1)
-                .unwrap_or(new_pad.len());
-            new_pad.replace_range(drill_pos..drill_end, &format!("(drill {})", fmt_f64(drill)));
-        } else {
-            let insert_at = new_pad.rfind(')').unwrap_or(new_pad.len());
-            new_pad.insert_str(insert_at, &format!(" (drill {})", fmt_f64(drill)));
-        }
-    }
-
-    Ok(new_pad)
-}
-
-fn escape_library_string(value: &str) -> String {
-    konnect_sexp::escaped_string(value)
 }
 
 // ─── Library table helpers ────────────────────────────────────────────────────
@@ -4360,6 +4057,10 @@ type SymbolRect = Option<(f64, f64, f64, f64)>;
 #[path = "library_path_tests.rs"]
 mod library_path_tests;
 
+#[path = "library_pad_edit.rs"]
+mod pad_edit;
+use pad_edit::{edit_footprint_pad_block, set_pad_zone_connect, PadZoneConnect};
+
 #[cfg(test)]
 #[path = "library_pad_edit_tests.rs"]
 mod library_pad_edit_tests;
@@ -5665,9 +5366,9 @@ mod tests {
             .iter()
             .map(|(nick, ty, uri)| {
                 let (nick, ty, uri) = (
-                    escape_library_string(nick),
-                    escape_library_string(ty),
-                    escape_library_string(uri),
+                    konnect_sexp::escaped_string(nick),
+                    konnect_sexp::escaped_string(ty),
+                    konnect_sexp::escaped_string(uri),
                 );
                 format!(
                     "\t(lib (name \"{nick}\") (type \"{ty}\") (uri \"{uri}\") (options \"\") (descr \"\"))\r\n"
@@ -7378,12 +7079,15 @@ mod tests {
     #[test]
     fn zone_connect_follows_the_indentation_of_a_single_line_pad() {
         let pad = r#"(pad "1" smd rect (at 0 0) (size 2 1) (layers "F.Cu"))"#;
-        let solid = set_pad_zone_connect(pad.to_string(), PadZoneConnect::Solid);
+        let solid = set_pad_zone_connect(pad, PadZoneConnect::Solid).unwrap();
         assert_eq!(
             solid,
             r#"(pad "1" smd rect (at 0 0) (size 2 1) (layers "F.Cu") (zone_connect 2))"#
         );
-        assert_eq!(set_pad_zone_connect(solid, PadZoneConnect::Inherited), pad);
+        assert_eq!(
+            set_pad_zone_connect(&solid, PadZoneConnect::Inherited).unwrap(),
+            pad
+        );
     }
 
     #[test]
@@ -7825,10 +7529,12 @@ mod tests {
             }]
         });
 
-        let error = handle_create_footprint(&args, &test_ctx())
-            .await
-            .expect_err("invalid layer must be rejected");
-        assert!(error.to_string().contains("invalid pad layer"));
+        let result = handle_create_footprint(&args, &test_ctx()).await.unwrap();
+        assert!(result.is_error, "invalid layer must be rejected");
+        let output: serde_json::Value = serde_json::from_str(&result_text(&result)).unwrap();
+        assert_eq!(output["error"]["kind"], "invalid_argument");
+        assert_eq!(output["error"]["field"], "pads[0].layers[0]");
+        assert!(result_text(&result).contains("invalid pad layer"));
         assert!(!out.exists());
     }
 
@@ -7851,10 +7557,11 @@ mod tests {
             }]
         });
 
-        let error = handle_create_footprint(&args, &test_ctx())
-            .await
-            .expect_err("invalid roundrect ratio must be rejected");
-        assert!(error.to_string().contains("roundrect_rratio"));
+        let result = handle_create_footprint(&args, &test_ctx()).await.unwrap();
+        assert!(result.is_error, "invalid roundrect ratio must be rejected");
+        let output: serde_json::Value = serde_json::from_str(&result_text(&result)).unwrap();
+        assert_eq!(output["error"]["kind"], "invalid_argument");
+        assert_eq!(output["error"]["field"], "pads[0].roundrect_rratio");
         assert!(!out.exists());
     }
 
