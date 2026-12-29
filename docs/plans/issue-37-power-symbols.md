@@ -353,6 +353,28 @@ the guard sees exactly what KiCad will load. The check is skipped when
   so the finder wrote no dot for a pin in its middle and the guard saw no
   label, junction or pin on it. kicad-cli 10.0.8 connects both a label and a
   dotted pin in the middle of a 45 degree wire.
+- **Every power pin is a terminal (fix round 3).** With `with_power_pins`
+  every pin of a power symbol is an `Item::Pin`, not only one that names
+  nothing. A `power_in` pin of a symbol with an empty Value carries no
+  label (`power_symbol_labels` skips it), so before, a wire whose only
+  terminal was such a symbol was in no group, and a dot on its crossing
+  with R1's wire joined the two unseen. A `power_in` pin that does carry a
+  label sits in its label's group, and its view stays out of the pin lists
+  a refusal prints.
+- **Saved points past KiCad's range (fix round 3).**
+  `sch_connectivity::schematic_point` clamps each coordinate to
+  +-151848.5687 mm, as KiCad does on load: kicad-cli 10.0.8 `sch upgrade`
+  saves a wire written from -1e15 to 1e15 mm as -151848.5687 to
+  151848.5687. Before, a point past about 9.2e14 mm saturated to the i64
+  limits and the diagonal wire test overflowed (a panic under overflow
+  checks). Every reader of the electrical graph now places such a point
+  where KiCad loads it. A document holding a point that far out is then
+  refused by the shared writer (`not finite or representable`) with nothing
+  written.
+- **Where the refusal points (fix round 3).** `at` in `would_join_nets`,
+  and the point the message names, is where the new symbol's pin lands,
+  not the requested origin. Every join the call can make is at that pin: a
+  second name on its net, or a junction the finder places on it.
 
 What the guard does not see:
 
@@ -375,6 +397,16 @@ What the guard does not see:
   `warnings` names them. Refusing follows the semantics rule that wiring must
   never join a net the caller did not name. It costs only sheets that KiCad
   itself shows with a broken symbol (Q11).
+- **Power scope.** The graph compares names, not scopes. KiCad 10.0.8 joins
+  a `(power local)` GND and a global GND on the root sheet into one `GND`
+  net, but on a child sheet the local one is its own net (`/child/GND`,
+  measured with a two-sheet project: R1 pin 2 on a local GND in the child
+  and R2 pin 2 on a global GND in the root give `/child/GND` = `R1:2` and
+  `GND` = `R2:2`; with a global GND in the child both are on `GND`). So a
+  global GND placed on a child-sheet net that a local GND names joins
+  `/child/GND` to `GND` without a refusal. Seeing it needs a scope on every
+  power label in the shared graph, which is its own change (known limit,
+  fix round 3).
 - **Other sheets.** The guard reads one sheet. On the sheet it reads, it
   sees a sheet pin (refused above) and a hierarchical label (a second name).
   It does not see what the net carries inside a sub-sheet or a parent, and
@@ -429,6 +461,12 @@ trailing whitespace. That rule is the one `batch_add_hierarchical_labels`
 uses, and it fixes D3. Coordinates go through the model writer's `fmt_f64`,
 which calls `konnect_sexp::geometry::fmt_mm`. Responses use `round6` of the
 written value.
+
+Snapping can move a point out of KiCad's range: `x = 151848.56` is inside
+it and snaps to 151848.82. The snapped point is checked again with
+`check_schematic_coord`, and so is every active pin the placed definition
+puts on the sheet, before the no-op and the guard, because KiCad clamps a
+pin as it clamps an origin (fix round 3).
 
 ## Slice A: `add_power_symbol` on a named pin
 
@@ -543,6 +581,13 @@ covered.
   style it is placed with would connect to nothing, would never be a no-op
   and would give the guard nothing to read. It is `invalid_argument` on
   `power_net` before anything is written (fix round 2).
+- **Scope (fix round 3).** The existing symbol must have the scope of the
+  new one: `(power local)` against `(power global)`, with a legacy `(power)`
+  read as global, as KiCad reads it. A local GND on a child sheet is the
+  net `/child/GND`, so it does not put the point on the stock global GND
+  (measured, see Power scope under Join guard). On the root sheet KiCad
+  joins the two, so the second symbol written there is redundant but joins
+  nothing.
 
 ### Response
 

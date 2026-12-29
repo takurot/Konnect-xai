@@ -35,10 +35,21 @@ These results change:
   `already_present: true`,
   `written: false`, that symbol's `reference`, `uuid` and position (`x`,
   `y`), and the file untouched. Before, a duplicate was stacked on top.
+  The existing symbol must have the same power scope: a `(power local)`
+  symbol does not satisfy a request for a global one such as stock
+  `power:GND`, and a legacy `(power)` counts as global.
 - The check reads a power symbol's pin as KiCad connects it: on a wire end,
   or mid-wire only through a junction dot, and a `PWR_FLAG` pin is a
   terminal of its net. So a junction that joins a mid-span GND symbol to the
-  wire it sits on, or a flag's wire to another net, is a join.
+  wire it sits on, or a flag's wire to another net, is a join. A power
+  symbol with an empty Value names nothing, but its pin is still a terminal.
+- `would_join_nets` reports in `at`, and in its message, where the new
+  symbol's pin lands, which differs from the requested point when the
+  definition's pin sits off its origin.
+- The electrical graph the analysis tools and this guard share reads a saved
+  point beyond KiCad's coordinate range where KiCad loads it, clamped to
+  +-151848.5687 mm. Before, a point past about 9.2e14 mm could overflow the
+  wire test.
 - `power_net` that is blank, holds a control character, or has leading or
   trailing whitespace is `invalid_argument` on `power_net`. Before, it was a
   `lib_symbol_not_found` error.
@@ -49,7 +60,8 @@ These results change:
 - A `schematic` path that is not a `.kicad_sch` file (in any letter case)
   is `invalid_argument`.
 - `x` and `y` beyond KiCad's schematic coordinate range are
-  `invalid_argument`.
+  `invalid_argument`, checked after snapping to the grid, and so is a call
+  whose pin would land beyond it.
 - The symbol and the junction for a power pin that lands mid-wire are
   written in one revision-checked write. A pin counts as mid-wire when it is
   not exactly on a wire end in KiCad's internal units; within 0.01 mm of an
