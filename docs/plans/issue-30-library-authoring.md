@@ -100,8 +100,9 @@ that only appear in Konnect-authored test text do not count.
 |---|---|---|
 | `(property pad_prop_heatsink)` after `drill`, before `layers` | Observed: stock `placement_fidelity/ESP32-WROOM-32.kicad_mod:577` and `custom_pads_*_kicad10.kicad_mod` | none needed |
 | `(zone_connect 2)`, pad child order `at size drill property layers remove_unused_layers zone_connect uuid` | Observed: same ESP32 fixture, `pad_zone_connect_*_kicad10.kicad_mod` | none needed |
-| `(drill oval W H)` | Konnect test text only (`library.rs:7011`, `8050`); no committed fixture | P1a |
-| `(drill oval W H (offset X Y))`, `(drill D (offset X Y))` | Unverified | P1a |
+| `(drill oval W H)` | Observed: kept by headless KiCad 10.0.8 `fp upgrade --force`, `pad_drill_shapes_kicad10.kicad_mod` | P1a (measured) |
+| `(drill oval W H (offset X Y))`, `(drill D (offset X Y))` | Observed: kept, with the offset nested inside `drill` on its own line, same fixture | P1a (measured) |
+| `(offset X Y)` as a direct pad child, outside `drill` | Rejected: the same command refuses the footprint, exit 2 ("cannot load library") | P1a (measured) |
 | `pad_prop_castellated`, `pad_prop_bga`, `pad_prop_testpoint`, `pad_prop_mechanical` | Unverified (`pad_prop_mechanical` only in `library.rs:8051` test text) | P3 |
 | `pad_prop_fiducial_glob`, `pad_prop_fiducial_loc` | Unverified | P3 |
 | `chamfered_rect` with `(chamfer_ratio r) (chamfer top_left …)` | Konnect test text only (`pcb_components.rs:5103-5111`, `pcb_footprint_update.rs:5305`) | P3 |
@@ -223,15 +224,21 @@ their own worktree. Sizes count production and test lines together.
   (`konnect-sexp/src/writer.rs:917`, `927`), which return each direct child's
   byte range, and that is enough because every edit replaces or inserts a whole
   direct child of the pad. P1a adds one helper,
-  `set_pad_child(pad_block: &str, head: &str, clause: Option<&str>, insert_before: &[&str]) -> String`,
+  `set_pad_child(pad_block: &str, head: &str, clause: Option<&str>) -> String`,
   generalised from `set_pad_zone_connect` and `leading_whitespace_start`
   (`library.rs:1222-1260`). It replaces the child whose head matches, deletes
-  it for `None`, or inserts before the first sibling named in `insert_before`,
-  copying that sibling's leading whitespace so tabs and CRLF survive. Each
-  child keeps a `PAD_CHILDREN_AFTER_<HEAD>` table taken from the observed child
-  order above, extending the existing `PAD_CHILDREN_AFTER_ZONE_CONNECT`
-  (`library.rs:1228-1240`). The pad number is edited as the pad's second
-  token, located through the parsed pad, not the first `"`.
+  it for `None`, or inserts before the first sibling that KiCad writes after
+  `head`, copying that sibling's leading whitespace so tabs and CRLF survive.
+  The siblings that follow each head come from one ordered `PAD_CHILD_ORDER`
+  table, taken from the observed child order above, that replaces
+  `PAD_CHILDREN_AFTER_ZONE_CONNECT` (`library.rs:1228-1240`); separate
+  per-head tables would each be a suffix of it. A value inside a child (one
+  `at` coordinate, one `size` dimension, the drill diameter) is replaced as
+  that child's direct token, keeping every other token's bytes. The pad number
+  and shape are edited as the pad's second and fourth tokens, located through
+  the parsed pad, not the first `"`. The new code lives in a sibling module,
+  `tools/library_pad_edit.rs`, because `library.rs` is far past the 800-line
+  limit.
   The alternative, regenerating the pad and rewriting the tests that pin
   layout, was rejected: it breaks byte preservation of unmodelled children,
   which `konnect-tool-write-safety` requires, and churns every layout test.
@@ -240,17 +247,34 @@ their own worktree. Sizes count production and test lines together.
   current hole shape. It used to write a round hole, or, with an offset, be
   refused as a malformed `footprint_path`. A numeric `drill` keeps an existing
   offset. A newly added `drill` goes where KiCad writes it, before `property`
-  and `layers`, not at the end of the pad. All three go in
+  and `layers`, not at the end of the pad. The `(roundrect_rratio 0.25)` that a
+  change to `roundrect` adds also goes where KiCad writes it, after `layers`
+  and before `net`, `zone_connect` and `uuid`, instead of after the pad's last
+  child; and the shape children a shape change removes take their leading
+  whitespace with them instead of leaving a blank line. A present
+  non-number `x` or `y` is refused instead of ignored, and an `x`, `y`,
+  `width` or `height` edit of a pad with no `at` or `size` is refused instead
+  of reporting success without a change. All of these go in
   `docs/API_MIGRATIONS.md`.
-- **Tests that change.** One existing assertion pins the old append position:
-  `library_pad_edit_tests.rs:72-76` expects `(layers "F.Cu" "F.Paste" "F.Mask") (drill 0.6))`.
-  It becomes `(size 1 1.5) (drill 0.6) (layers …)`. Every other existing
-  `library_pad_edit_tests.rs`, `library_validation_tests.rs` and zone-connect
-  assertion (`library.rs:7284-7390`, which compare against KiCad-written pads)
-  holds unchanged, because replace-in-place keeps the surrounding bytes. The
-  CRLF and tab test near `library.rs:8037`
-  (`get_footprint_info_reads_kicad_style_layout_structurally`) is a read test
-  and is unaffected.
+- **Tests that change.** One existing `edit_footprint_pad` assertion pins the
+  old append position: `library_pad_edit_tests.rs:72-76` expects
+  `(layers "F.Cu" "F.Paste" "F.Mask") (drill 0.6))`. It becomes
+  `(size 1 1.5) (drill 0.6) (layers …)`. Two `create_footprint` tests in
+  `library.rs`
+  (`create_footprint_rejects_invalid_pad_layer_without_writing`,
+  `create_footprint_rejects_invalid_roundrect_ratio_without_writing`) call
+  `expect_err`, which pins the untyped `anyhow` error; they become checks of
+  the structured `invalid_argument` and its field. Every other existing
+  `library_pad_edit_tests.rs`, `library_validation_tests.rs` (which accepts
+  either error form) and zone-connect assertion (`library.rs:7284-7390`, which
+  compare against KiCad-written pads) holds unchanged, because
+  replace-in-place keeps the surrounding bytes. The CRLF and tab test near
+  `library.rs:8037` (`get_footprint_info_reads_kicad_style_layout_structurally`)
+  is a read test and is unaffected.
+- **Same defect elsewhere, out of scope.** The Specctra DSN exporter also reads
+  the pad offset as a direct pad child (`specctra.rs:1430`), and its test
+  builds that non-KiCad layout (`specctra.rs:2694`), so a real drill offset is
+  exported as no offset. It is a separate tool and goes to its own issue.
 - **Red first.**
   - `drill: 1.2` on a KiCad-saved `(drill oval 1 2)` pad is refused on `drill`
     and the file is byte-identical (fails today: the file holds `(drill 1.2)`).
@@ -260,7 +284,10 @@ their own worktree. Sizes count production and test lines together.
   - `drill: 1.2` on `(drill 1 (offset 0.5 0))` writes `(drill 1.2 (offset 0.5 0))`.
   - Realistic substring case: `x: 5` on `(pad "(at 9)" smd rect (at 1 2) …)`
     moves the pad to `(at 5 2)` and keeps the number `"(at 9)"` (fails today);
-    the same for `width` on a pad numbered `"(size 1)"`.
+    the same for `width` on a pad numbered `"(size 1)"`, and `new_number` on a
+    pad numbered `"a\"b"`, whose escaped quote ends today's number search
+    early.
+  - `x: "5"` sent directly to the handler is refused on `x` (today ignored).
   - `get_footprint_info include_pads` on a fixture with `(drill 1 (offset 0.5 0))`
     reports the offset (fails today: `null`).
   - Every edit of a KiCad-saved CRLF and tab pad changes only the edited
@@ -620,6 +647,9 @@ in its slice:
 - P1a: a `drill` added to a pad that had none is written before `property` and
   `layers`, where KiCad writes it, instead of at the end of the pad.
 - P1a: invalid pad layer and ratio errors become structured `invalid_argument`.
+- P1a: an added `roundrect_rratio` goes before `net`, `zone_connect` and
+  `uuid`; removed shape children take their leading whitespace; non-number
+  `x`/`y` and edits of a pad with no `at` or `size` are refused.
 - P2: live placement of a footprint with a drill offset succeeds instead of
   being refused.
 - S1: non-string `value` or `datasheet` and non-boolean pin-visibility flags
