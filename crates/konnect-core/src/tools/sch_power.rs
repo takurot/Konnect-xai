@@ -279,7 +279,7 @@ fn add_power_symbol_to(
     // The library anchors matter most here: GND anchors Value below the
     // graphic but VCC/+5V/+3V3 anchor it above, so one fixed offset cannot
     // suit both (#101).
-    let anchors = cse::library::field_anchors(&sch, &lib_id);
+    let anchors = cse::library::field_anchors(sch, lib_id);
     let t = konnect_sexp::geometry::PinTransform {
         comp_x: x,
         comp_y: y,
