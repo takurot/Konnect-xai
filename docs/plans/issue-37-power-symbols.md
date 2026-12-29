@@ -299,10 +299,11 @@ the guard sees exactly what KiCad will load. The check is skipped when
 - **Foreign merge.** `merges_from_additions(before, after)`. A merge is
   allowed only when every before group in it is either a requested anchor's
   group or a group whose only name is `power_net`. Anything else means a new
-  junction, stub or bar reached a net that the caller did not name. This
-  needs two small additions in `sch_label_rename_guard.rs`:
-  `SheetNets::root_at(x, y)` and the before roots on `AddedMerge`
-  (about 30 lines). An existing group named `power_net` is merged on
+  junction, stub or bar reached a net that the caller did not name. The
+  names of each before group come from `AddedMerge::before_names` in
+  `sch_label_rename_guard.rs` (slice A1). The pin anchor also needs
+  `SheetNets::root_at(x, y)` and the before roots on `AddedMerge`, which
+  land with it in slice A2. An existing group named `power_net` is merged on
   purpose. That merge is the point of the call.
 - **Requested anchor group.** For a pin anchor it is the before root of the
   target's `Item::Pin` (placement uuid, pin number, ordinal), looked up by
@@ -310,9 +311,13 @@ the guard sees exactly what KiCad will load. The check is skipped when
   is not on that wire in KiCad, so its before root is its own. The power
   symbol's in-memory junction then joins the wire's group, which is foreign,
   and the call is refused unless `allow_join` is true. For a point anchor
-  there is no requested group, so a merge of two or more before groups is
-  foreign unless every one of them already carries only the name
-  `power_net`.
+  the requested group is the one net the symbol's pin lands on, which has no
+  key. So a merge is foreign when two or more of its before groups carry
+  anything other than exactly the name `power_net` (an unnamed group counts).
+  One such group is the net the caller pointed at. The first version of this
+  rule allowed none, which refused a GND placed on an unnamed pin net
+  whenever another GND sat elsewhere on the sheet, because the name joins the
+  two groups.
 
 What the guard does not see:
 
@@ -572,7 +577,8 @@ sheets for join cases.
 9. A write raced by an external edit is refused by the revision check, and
    the external edit survives.
 10. The orientation rule's 16 pairs, as a unit test.
-11. A `power_net` with `"` and `\` that resolves through a project library
+11. A `power_net` with `"` and `\` whose definition is already embedded in
+    the sheet (`ensure_lib_symbol` keeps it, so no library table is needed)
     is written escaped and read back exactly.
 12. The advertised `direction` enum equals the parser's table.
 13. Negative controls after Green, each recorded in the PR: disable the
@@ -968,8 +974,8 @@ on `main` without it.
 
 | Slice | Content | Code | Tests | Size |
 |---|---|---|---|---|
-| A1 | Move `handle_add_power_symbol` and `next_pwr_number` to `sch_power.rs` (first commit, no behaviour change); `power_net` validation (D3); the `(power)` definition check; the join guard with `allow_join` (D1), sheet pins and `unlisted`; `root_at` and before roots in `sch_label_rename_guard.rs`; the pure `pin_midwire_junctions` and one write (D2); point-anchor `already_present`; the test fixture edits in the Compatibility table | about 120 moved, 200 to 250 new in `sch_power.rs`, 40 in `sch_label_rename_guard.rs`, 20 in `tools/mod.rs` | 350 to 450 | medium |
-| A2 | Pin anchor (`reference`, `pin_number`, `direction`), `BodyDirection`, the orientation rule, pin-anchor `already_connected` by Value, `x`/`y` out of `required`; the `power_on_pin_kicad10` fixture and README; skill recipes | 150 to 200 in `sch_power.rs` | 350 to 450, plus the fixture | medium |
+| A1 | Move `handle_add_power_symbol` and `next_pwr_number` to `sch_power.rs` (first commit, no behaviour change); `power_net` validation (D3); the `(power)` definition check; the join guard with `allow_join` (D1), sheet pins and `unlisted`; `AddedMerge::before_names` and `SheetNets::sheet_pins_on_label_net` in `sch_label_rename_guard.rs`; the pure `pin_midwire_junctions` and one write (D2); point-anchor `already_present`; the test fixture edits in the Compatibility table | about 230 moved, 200 to 250 new in `sch_power.rs`, 40 in `sch_label_rename_guard.rs`, 20 in `tools/mod.rs` | 350 to 450 | medium |
+| A2 | Pin anchor (`reference`, `pin_number`, `direction`), `root_at` and before roots on `AddedMerge`, `BodyDirection`, the orientation rule, pin-anchor `already_connected` by Value, `x`/`y` out of `required`; the `power_on_pin_kicad10` fixture and README; skill recipes | 150 to 200 in `sch_power.rs` | 350 to 450, plus the fixture | medium |
 | B1 | `batch_add_power_symbol` in `sch_power_rail.rs`: parsing, resolution, folding (steps 2 and 3a), already-on-rail, every group laid out as Singles, all-or-nothing, the guard, write and readback; registration, counts and outcome inventory; the `power_rows_kicad10` fixture | 300 to 350 | 400 to 500, plus the fixture | medium |
 | B2 | Grouping by row and `max_gap`, the bar layout (n = 2, 3, 4 table), the obstacle set and the collision fallback; `max_gap` and `stub_length` arguments; skill recipes | 200 to 250 | 350 to 450 | medium |
 
