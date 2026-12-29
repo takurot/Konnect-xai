@@ -3,6 +3,34 @@
 Konnect's tool schemas are public API. This file records intentional argument
 removals and the supported replacement workflow.
 
+## Unreleased: `batch_add_hierarchical_labels` (#37)
+
+New tool in `sch_batch`, which grows from 13 to 14 tools. It writes a sheet
+interface, many hierarchical labels with their own names and shapes, in one
+write, where `add_schematic_net_label` takes one call per label.
+
+- Each item of `labels` has a `name`, an optional `shape` (default `input`),
+  and one anchor: `x` and `y` with an optional `rotation`, or `reference` and
+  `pin_number` with an optional `direction`. A pin anchor puts the label on
+  the pin endpoint with the rotation `batch_connect_to_net` gives that pin.
+- The batch contract differs from the other batch tools: it is
+  all-or-nothing. One refused item refuses the call and nothing is written;
+  `outcome.failures` lists every refused item with its own kind.
+- A name with leading or trailing whitespace is refused, not trimmed: KiCad
+  keeps the space as part of the name.
+- The same call twice writes nothing and reports `already_present`. An
+  existing hierarchical label of the same name elsewhere on the sheet, or at
+  the point with another shape, refuses the item, including after the label
+  was moved by hand.
+- A label that joins nets is refused with `would_join_nets` unless
+  `allow_join: true`: a name another net on the sheet already carries (a
+  local or global label or a power symbol), or a net that would carry two
+  names. With `allow_join` the response lists each join in `joins`.
+- Only the sheet file changes. Run `import_sheet_pins` on the parent sheet
+  block to create the matching sheet pins.
+- A failed read after the write is `mutation_outcome_uncertain`; inspect the
+  file before retrying.
+
 ## Unreleased: `place_component` takes the schematic Value (#134)
 
 When `value` is omitted, `place_component` now gives the footprint the Value

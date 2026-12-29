@@ -83,7 +83,7 @@
 |------|-------|-------------|
 | Net label (`net_label`) | Single sheet | Local signals within one schematic sheet |
 | Global label (`global_label`) | All sheets | Signals shared across hierarchical sheets |
-| Hierarchical label (`hierarchical_label`) | Sheet boundary | Interface pins on hierarchical sheet symbols |
+| Hierarchical label (`hierarchical_label`) | Sheet boundary | Interface pins on hierarchical sheet symbols; add a whole interface with `batch_add_hierarchical_labels` |
 | Power symbol | Global | Power rails (+3V3, GND, VCC) |
 
 In a sheet placed more than once, a net label is a separate net in each

@@ -17,6 +17,7 @@ use serde_json::{json, Value};
 pub const ADOPTED_OUTCOME_TOOLS: &[&str] = &[
     "add_schematic_component",
     "annotate_schematic",
+    "batch_add_hierarchical_labels",
     "batch_add_wire",
     "batch_connect_pins",
     "batch_connect_to_net",

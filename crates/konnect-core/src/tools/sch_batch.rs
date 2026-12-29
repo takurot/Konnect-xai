@@ -433,6 +433,7 @@ pub fn tools() -> Vec<ToolDef> {
             |args, ctx| async move { handle_validate_component_connections(args, ctx).await }
         ),
         super::sch_label_rename::tool(),
+        super::sch_hier_labels::tool(),
     ]
 }
 

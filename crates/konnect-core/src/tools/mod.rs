@@ -60,6 +60,10 @@ pub mod sch_export;
 mod sch_field_edit;
 #[cfg(test)]
 mod sch_field_edit_tests;
+mod sch_hier_labels;
+mod sch_hier_labels_args;
+#[cfg(test)]
+mod sch_hier_labels_tests;
 pub mod sch_hierarchy;
 mod sch_label_rename;
 mod sch_label_rename_guard;

@@ -3,6 +3,7 @@
   "adopted_outcome_tools": [
     "add_schematic_component",
     "annotate_schematic",
+    "batch_add_hierarchical_labels",
     "batch_add_wire",
     "batch_connect_pins",
     "batch_connect_to_net",

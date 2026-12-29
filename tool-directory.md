@@ -13,7 +13,7 @@ Compatibility notes for removed or narrowed arguments are recorded in
 ## Overview
 
 - **21 toolsets** organized into 10 categories
-- **236 registered tools** + **7 always-visible meta-tools** = **243 total**
+- **237 registered tools** + **7 always-visible meta-tools** = **244 total**
 - **Discovery pattern**: the server pre-loads only the **starter kit** (`project`, `config`) so baseline `tools/list` costs ~2K tokens instead of ~23K. The LLM reads `list_toolboxes` → calls `load_toolset(name)` to expose additional tools on demand; `unload_toolset(name)` prunes them. `tools/list_changed` is notified on every mutation. If the LLM calls a tool whose toolset isn't loaded, the error names the owning toolset so recovery is a single `load_toolset` hop. `load_toolset` also accepts an array of names to load several toolsets with a single `tools/list` refresh.
 - **Live-only tools**: every tool registered with `BoardAccess::LiveOnly` serves a description that starts with "Requires KiCad running with the board open; there is no saved-file fallback." The server adds the sentence from `board_access` (`ToolDef::served_description`), so the tool sources do not repeat it.
 - **Observability**: every `tools/call` is recorded — ring buffer of the last 100 calls + per-tool counters + JSONL at `<konnect dir>/logs/calls.jsonl`. The LLM self-diagnoses via `get_recent_calls` and `server_stats`.
@@ -173,8 +173,8 @@ and Windows servers do not.
 | `get_connected_items` | Get all wires, labels, and components connected to a given component by tracing each of its pins. |
 | `check_schematic_overlaps` | Find collisions among placed symbol bodies, pins, visible schematic text, and text over wires. |
 
-### `sch_batch` · 13 tools
-**Purpose:** Bulk add, edit, delete, move, and rename schematic elements in one call, including renaming a placed net label in place.
+### `sch_batch` · 14 tools
+**Purpose:** Bulk add, edit, delete, move, and rename schematic elements in one call, including renaming a placed net label in place and adding a sheet's hierarchical labels.
 **Source:** [`crates/konnect-core/src/tools/sch_batch.rs`](crates/konnect-core/src/tools/sch_batch.rs)
 
 | Tool | Description |
@@ -192,6 +192,7 @@ and Windows servers do not.
 | `batch_place_components` | Place multiple symbols from KiCAD libraries in one write with committed-file readback. Copies each library Value and Footprint unless that entry explicitly overrides it, preserves every saved hierarchy instance, and preflights stale metadata before any placement. Pass explicit references -- there is no auto-numbering; an omitted reference becomes '?' like an eeschema-unannotated symbol, same as `add_schematic_component`. |
 | `batch_connect_pins` | Connect multiple component pin pairs by reference and pin number, in a single file read/write cycle. |
 | `rename_schematic_net_label` | Rename a placed local net label in place: only its text token changes, so uuid, position, rotation, effects and fields are kept byte-for-byte. Select by `uuid` or by current text `net` plus exact `x`/`y`; `scope: "net"` renames every local label of that name on the sheet in one write. Repeating the call is a no-op (`already_named`). A rename that would join two nets or split one (same-name labels of every kind and power symbols join on one sheet) is refused with `plan_blocked` naming the nets and pins, unless `allow_connectivity_change`, which writes and lists them in `connectivity_changes`; a rename that leaves the old name on the net is refused either way. Global and hierarchical labels, bus labels, bus members and text variables are refused. Reports `net_name_after`, `unlisted_symbols` (pins it cannot list) and ERC-style `warnings`. |
+| `batch_add_hierarchical_labels` | Add a sheet interface in one write: many hierarchical labels, each with its own `name`, `shape` (`input` default, `output`, `bidirectional`, `tri_state`, `passive`) and anchor, either `x`/`y` (with `rotation`) or a pin (`reference`, `pin_number`, `direction`; the label sits on the pin endpoint pointing away from the body). All-or-nothing, unlike the per-item batch tools: one refused item refuses the call, every refused item is listed in `outcome.failures` (joins next to other refusals), and nothing is written. Repeating the call is a no-op (`already_present`). Two items with one name or on one point are refused, and so is a name that an existing hierarchical label already has elsewhere or with another shape or rotation, including after a hand move (a re-run with another `rotation` or `direction` is refused, not reported `already_present`). A label that joins nets is refused with `would_join_nets` unless `allow_join`, then listed in `joins`: a name a local or global label or power symbol gives another net (labelling an unnamed pin net `SIG` while a local `SIG` sits elsewhere joins them), or a net that would carry two names. Only the sheet file changes; run `import_sheet_pins` on the parent's sheet block next. `warnings` report dangling labels, case variants, global or power names, and a project's root sheet (KiCad ERC flags each). |
 
 ### `sch_export` · 10 tools
 **Purpose:** Export schematic to SVG/PDF/PNG/netlist, run ERC, and synchronize a live PCB.

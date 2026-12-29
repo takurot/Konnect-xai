@@ -184,6 +184,14 @@ fn cases() -> Vec<Case> {
             mixed: Some(json!({"references": ["R1", "R99"], "group_name": "G"})),
         },
         Case {
+            tool: "batch_add_hierarchical_labels",
+            mode: AllOrNothing,
+            all_fail: json!({"labels": [{"name": "A", "reference": "R99", "pin_number": "1"}]}),
+            mixed: Some(json!({"labels": [
+                {"name": "A", "reference": "R1", "pin_number": "1"},
+                {"name": "B", "reference": "R99", "pin_number": "1"}]})),
+        },
+        Case {
             tool: "batch_rotate_labels",
             mode: AllOrNothing,
             all_fail: json!({"labels": [{"net": "NOPE", "x": 1.0, "y": 1.0, "rotation": 90.0}]}),
