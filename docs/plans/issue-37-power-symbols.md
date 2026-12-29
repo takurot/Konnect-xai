@@ -102,6 +102,49 @@ Both upstream PRs are open and are design references only. Nothing is ported.
   `tool!(` in `sch_wiring.rs`), `sch_batch` 14 of 20 (`:63`). The cap test is
   `no_toolset_exceeds_max_size` (`router/mod.rs:424`).
 - `sch_wiring.rs` is 5775 lines and `sch_batch.rs` 6049.
+- The unit tests of `add_power_symbol` embed a hand-written `power:GND` or
+  `power:VCC` that has only Reference and Value properties: no `(power)`
+  marker and no pin (`sch_wiring.rs:4650`, `:4718`, `:4776`, `:4816`,
+  `sheet_with_power_symbols` at `:4998`, `GND_SHEET` at `:5706`). The
+  placement matrix (`schematic_placement_tests.rs:96-110`) and the ecc83
+  tests (`:4861`) embed KiCad-saved definitions that carry `(power)` and a
+  `power_in` pin.
+
+## Measured with kicad-cli 10.0.8
+
+Hand-made sheets with stock `Device:R`, `power:GND`, `power:VCC` and
+`power:PWR_FLAG` embedded, R1 at (101.6, 101.6), so pin 1 ends at
+(101.6, 97.79) facing up and pin 2 at (101.6, 105.41) facing down. Each power
+symbol sits on a pin endpoint with no stub. `kicad-cli sch erc --severity-all
+--format json` and `sch export netlist`, with `KICAD_CONFIG_HOME` isolated.
+Every sheet also reports one `lib_symbol_issues` per symbol, because the
+isolated configuration has no library table. Those are left out below.
+
+| Sheet | ERC findings | Netlist |
+|---|---|---|
+| R1 alone (control) | `pin_not_connected` on pins 1 and 2 | `unconnected-(R1-Pad1)`, `unconnected-(R1-Pad2)` |
+| VCC on pin 1, GND on pin 2 | `power_pin_not_driven` on #PWR01 and #PWR02; no `pin_not_connected` | `VCC`: R1.1; `GND`: R1.2 |
+| the same plus a PWR_FLAG on each endpoint | none | `VCC`: R1.1; `GND`: R1.2 |
+| GND on both pins, the one on pin 1 rotated 180 | `power_pin_not_driven` once | `GND`: R1.1, R1.2 |
+| GND on pin 1 with its Value edited to `SIG`, GND on pin 2 | `power_pin_not_driven` twice | `SIG`: R1.1; `GND`: R1.2 |
+
+So a power symbol directly on a pin endpoint connects it without a stub, and
+`power_pin_not_driven` (one per undriven rail) is the only finding it adds.
+The last row shows that the placed Value names the net, not the library name.
+
+Hierarchy, on copies of two committed fixtures:
+
+- `sheet_pin_edges/`: R1 is in the child, on a net that reaches the parent
+  only through sheet pin `A`. The parent has no label on it. The net is
+  `/child/A`.
+- `netlist_pic_programmer/`: `VCC_PIC` reaches the root only through a sheet
+  pin, and the net is `/pic_sockets/VCC_PIC`. `CLOCK-RB6` has a local label
+  on the root as well, and the net is `/CLOCK-RB6`. This agrees with the
+  committed `native-nets.tsv`.
+
+A net that leaves a sheet through a sheet pin with no label beside it is
+named after the sub-sheet. A power symbol placed on it renames that net in
+both sheets.
 
 ## Defects found while reading (not fixed here)
 
@@ -112,13 +155,13 @@ is filed.
   a net labelled `SIG` names that net `GND` as well. A point on a crossing of
   two unconnected wires gets a junction from `add_pin_midwire_junctions` and
   joins the two wires' nets. `connect_to_net` refuses the first case through
-  `check_named_stub_route` (`sch_wiring.rs:3008`). Slice A fixes this for
+  `check_named_stub_route` (`sch_wiring.rs:3008`). Slice A1 fixes this for
   both anchor modes.
 - D2. `add_power_symbol` writes twice (`sch_wiring.rs:2466`, then
   `tools/mod.rs:1631-1636`). Each write is revision-checked, but the second
   is checked against its own re-read. A concurrent edit made between the two
   writes is kept, and the junction lands on top of it unchecked against the
-  plan. Slice A replaces this with one write.
+  plan. Slice A1 replaces this with one write.
 - D3. `power_net` is not validated (`sch_wiring.rs:2318`). A blank name or a
   name with a control character becomes `lib_symbol_not_found` instead of
   `invalid_argument`.
@@ -157,7 +200,7 @@ symbol builder and the join guard. That is why A lands first.
 A new module `tools/sch_power.rs` holds the tool definition, the handler, the
 symbol builder and the orientation rule. `sch_wiring::tools()` keeps its slot
 and registers `super::sch_power::tool()`, the way `sch_batch` registers
-`sch_hier_labels::tool()`. The first commit of slice A moves
+`sch_hier_labels::tool()`. The first commit of slice A1 moves
 `handle_add_power_symbol` and `next_pwr_number` out of `sch_wiring.rs`
 unchanged. The tests stay in `sch_wiring.rs` and import the moved handler.
 Later commits change behaviour in the new file only, so the move is reviewable
@@ -195,14 +238,25 @@ After `ensure_lib_symbol`, the embedded definition must carry `(power)`.
 Otherwise the call is `invalid_argument` on `power_net` ("not a power symbol"),
 because the symbol would not name the net that the response claims. For a pin
 anchor the definition must also have exactly one pin. Its angle is the input
-to the orientation rule. `PWR_FLAG` passes both checks. Its `power_out` pin
-names no net, so the join guard sees nothing to refuse.
+to the orientation rule. `PWR_FLAG` passes both checks. Its only pin is
+`power_out`, not `power_in`, so `power_symbol_labels` makes no label for it,
+and the second-name check has no name of its own to compare. The foreign-merge
+check still applies: a PWR_FLAG placed on a crossing that joins two nets is
+refused like any other symbol. The already-connected test below reads pins of
+every type, so a repeated PWR_FLAG call is still a no-op.
+
+This check makes the hand-written definitions in the `sch_wiring.rs` unit
+tests (Premise, last bullet) invalid. Slice A1 rewrites them with `(power)`
+and one `power_in` pin at `(at 0 0 270)` for GND or `(at 0 0 90)` for VCC,
+copied from the stock library. Their asserted field offsets do not change.
 
 ### Orientation rule
 
 The power symbol's pin is at its origin, angled into the body at `a`, which
-is read from the embedded definition. For a requested body direction `d` (a
-quadrant, Y up, as `pin_outward_direction` returns it), the rotation is the
+is read from the embedded definition. The body direction `d` is the way the
+power symbol's graphic extends from the target pin's endpoint, away from the
+part. It is a quadrant, Y up, as `pin_outward_direction` returns it. For
+`auto`, `d` is the target pin's outward direction. The rotation is the
 `r` in {0, 90, 180, 270} for which
 `transform_direction(a, PinTransform { rotation_deg: r, .. })` equals `d`.
 The rule searches the four quadrants instead of writing `d - a`, so it uses
@@ -211,6 +265,16 @@ sign. Examples, from stock definitions: GND (`a` = 270) on a bottom-facing pin
 gets 0, VCC (`a` = 90) on a top-facing pin gets 0, and VCC on a right-facing
 pin gets 270. A unit test covers all 16 pairs, and an SVG export checks the
 rendered direction in acceptance.
+
+`auto` uses the outward direction for every symbol, grounds included. GND on
+an up-facing pin therefore gets rotation 180 and renders with its bars above
+the pin, upside down by drafting convention. Ground-kind symbols (pin angle
+270) do not hang downward by default. With no stub, a downward GND on an
+up-facing pin would draw its bars across the part's own body. KiCad accepts
+either: the inverted GND connects and adds only `power_pin_not_driven`
+(Measured, fourth row). A caller who wants the conventional look passes a
+`direction` or uses slice B, whose stub moves the symbol off the body. The
+tool description says so (Q10).
 
 ### Join guard (#22)
 
@@ -226,6 +290,12 @@ the guard sees exactly what KiCad will load. The check is skipped when
   another name, another power symbol's name, or a hidden power pin's name
   (`extract_legacy_power_pin_labels`). It also refuses two rails that would
   end up on one net.
+- **Sheet pin.** A sheet pin on the new symbol's net in the candidate whose
+  name differs from `power_net` (through `analysis_net_name`) is a second
+  name too. `aliases_of_root` reads labels only, and `SheetNets` adds sheet
+  pins as `Item::SheetPin`, not as labels, so the check above misses them.
+  KiCad names such a net after the sub-sheet (`/pic_sockets/VCC_PIC`,
+  Measured), and the power symbol would rename it in both sheets.
 - **Foreign merge.** `merges_from_additions(before, after)`. A merge is
   allowed only when every before group in it is either a requested anchor's
   group or a group whose only name is `power_net`. Anything else means a new
@@ -234,6 +304,39 @@ the guard sees exactly what KiCad will load. The check is skipped when
   `SheetNets::root_at(x, y)` and the before roots on `AddedMerge`
   (about 30 lines). An existing group named `power_net` is merged on
   purpose. That merge is the point of the call.
+- **Requested anchor group.** For a pin anchor it is the before root of the
+  target's `Item::Pin` (placement uuid, pin number, ordinal), looked up by
+  key, not by position. A pin whose endpoint lies mid-wire with no junction
+  is not on that wire in KiCad, so its before root is its own. The power
+  symbol's in-memory junction then joins the wire's group, which is foreign,
+  and the call is refused unless `allow_join` is true. For a point anchor
+  there is no requested group, so a merge of two or more before groups is
+  foreign unless every one of them already carries only the name
+  `power_net`.
+
+What the guard does not see:
+
+- **Bare wires.** `SheetNets.roots` holds labels, sheet pins and pins only.
+  A wire with none of those on its net is in no group, so a new junction or
+  bar that reaches it adds no origin, and `merges_from_additions` reports
+  nothing (`origins.len() < 2`, `sch_label_rename_guard.rs:597`). Such a
+  merge changes no net in KiCad's netlist, because the wire's net has no
+  pin and no name. The guard leaves it alone. Slice B's obstacle set still
+  counts the wire, so a bar does not land on it.
+- **Unresolved symbols.** `SheetNets::unlisted()` names placements whose
+  library definition does not resolve. Their pins are in no group, so a
+  merge through them is invisible. When `unlisted()` of the candidate is
+  non-empty, the call is refused as `plan_blocked`, naming those references,
+  unless `allow_join` is true. With `allow_join` the write goes ahead and
+  `warnings` names them. Refusing follows the semantics rule that wiring must
+  never join a net the caller did not name. It costs only sheets that KiCad
+  itself shows with a broken symbol (Q11).
+- **Other sheets.** The guard reads one sheet. On the sheet it reads, it
+  sees a sheet pin (refused above) and a hierarchical label (a second name).
+  It does not see what the net carries inside a sub-sheet or a parent, and
+  it does not see global labels of other names on other sheets. A GND symbol
+  is global by design, so GND symbols on two sheets joining is the intended
+  effect, not a join. The tool description states this limit.
 
 A refusal is `would_join_nets` with `nets` and `at`, as in
 `batch_add_hierarchical_labels::refuse_joins`. The message tells the caller
@@ -255,7 +358,12 @@ The mid-wire junction pass moves before the write. A new pure function,
 `pin_midwire_junctions(tree, reference) -> Vec<(f64, f64)>`, is split out of
 `add_pin_midwire_junctions` (`tools/mod.rs:1583`), and the in-memory model
 gets those junctions. The guard must see them because a power pin mid-wire is
-not connected in KiCad without a junction. This removes D2's second write for
+not connected in KiCad without a junction. The finder skips a point that
+already holds a junction in the tree it reads (`tools/mod.rs:1622-1625`). So
+the order is fixed: planned junctions (slice B's interior stub ends) go into
+the model first, and the finder runs on the tree of that model. A power pin
+on a planned junction then gets no second dot. A test counts the junctions
+at that point. This removes D2's second write for
 `add_power_symbol`. `add_schematic_component` (`sch_components.rs:772`) keeps
 calling the two-write wrapper. Its fault test for `CommittedRead::Junctions`
 stays. The `add_power_symbol` fault test on that read
@@ -274,6 +382,9 @@ which calls `konnect_sexp::geometry::fmt_mm`. Responses use `round6` of the
 written value.
 
 ## Slice A: `add_power_symbol` on a named pin
+
+Slice A ships as two PRs, A1 (guard and single write) and A2 (pin anchor).
+Slices and sizes, below, says what each holds.
 
 ### Data shape
 
@@ -304,7 +415,7 @@ readback, never from the request.
 | `power_net` | required; `net_name` rules, no leading or trailing whitespace; must resolve to a `(power)` definition |
 | `x`, `y`, `rotation` | point anchor, as today: `schematic_coord`, snapped to 1.27 mm; `rotation` through `schematic_rotation_arg`, default 0 |
 | `reference`, `pin_number` | pin anchor; `reference` may be a placement uuid, as in `connect_to_net` |
-| `direction` | pin anchor only; `auto` (default), `right`, `left`, `up`, `down`; the way the symbol body points |
+| `direction` | pin anchor only; `auto` (default), `right`, `left`, `up`, `down`; the way the power symbol's body extends from the pin endpoint, away from the part (`auto` = the pin's outward direction) |
 | `allow_join` | optional boolean, default `false` |
 
 - A call gives exactly one anchor. Both anchors, neither, half of one (`x`
@@ -336,20 +447,31 @@ readback, never from the request.
 
 ### Idempotency
 
-- **Pin anchor.** If a placed symbol with the same `lib_id` already has its
-  pin on the target pin's net (the same root in the analysis graph of the
-  file as read), the call writes nothing. It returns
-  `already_connected: true` with that symbol's reference, uuid and position.
-  The net test covers a symbol on the pin and a symbol reached through a
-  wire. Upstream measured that an endpoint-only test still stacked a
-  duplicate after a wired rail. Same-name joins count as the same root, so a
-  pin already on `GND` through a local `GND` label and a GND symbol elsewhere
-  on the sheet is also `already_connected`. KiCad treats that net as `GND`
-  already.
-- **Point anchor.** A symbol with the same `lib_id` whose pin is already at
-  the snapped point is `already_present`, with no write. A second GND symbol
-  elsewhere on a GND net is still placed, because a caller can want two
-  arrows on one rail for readability (Q2).
+"On the rail" is decided by the name KiCad gives, never by `lib_id`. A
+`power:GND` whose Value was edited to `SIG` names its net `SIG` (Measured,
+last row), so it does not make a pin `already_connected` for GND. The test
+is: a placed symbol whose embedded definition carries `(power)` and whose
+placed Value, through `analysis_net_name`, equals `analysis_net_name(power_net)`,
+with a pin of any electrical type on the target root. That is the Value
+`power_symbol_labels` reads (`konnect-sexp/src/schematic.rs:894`, `:918`),
+widened to every pin type so `PWR_FLAG` (a `power_out` pin, no label) is
+covered.
+
+- **Pin anchor.** If such a symbol has its pin on the target pin's net (the
+  same root in the analysis graph of the file as read), the call writes
+  nothing. It returns `already_connected: true` with that symbol's
+  reference, uuid and position. The net test covers a symbol on the pin and
+  a symbol reached through a wire. Upstream measured that an endpoint-only
+  test still stacked a duplicate after a wired rail. Same-name joins count as
+  the same root, so a pin already on `GND` through a local `GND` label and a
+  GND symbol elsewhere on the sheet is also `already_connected`. KiCad treats
+  that net as `GND` already. A Value-edited `power:GND` named `SIG` on the
+  pin is not a match. The call then reaches the guard, which refuses it as a
+  second name (`SIG`).
+- **Point anchor.** Such a symbol whose pin is already at the snapped point
+  is `already_present`, with no write. A second GND symbol elsewhere on a
+  GND net is still placed, because a caller can want two arrows on one rail
+  for readability (Q2).
 
 ### Response
 
@@ -376,6 +498,22 @@ The no-write responses carry `written: false`. This slice does not move
   its junction now leaves nothing or both.
 - `power_net` values that were `lib_symbol_not_found` because they were blank
   or held a control character are now `invalid_argument`.
+- A `power_net` whose definition has no `(power)` marker is now
+  `invalid_argument` (Q5).
+
+Existing callers, checked against the join refusal, the duplicate no-op, the
+`(power)` check, the single write and the optional `x`/`y` schema:
+
+| Caller | Verdict |
+|---|---|
+| `schematic_placement_tests.rs:126` (`place`, the shared `PLACERS` matrix at `:10-14`, used by `:488`, `:644`, `:1397`) | passes unchanged. The point snaps to (100.33, 80.01). No wire, pin or label of `ampli_ht.kicad_sch` is within 3 mm, each fixture places once, and the embedded GND is the demo's, with `(power)` and a `power_in` pin. The off-grid assertion (`:544-558`) holds, because point anchors still snap. |
+| `schematic_placement_tests.rs:453` (`noncardinal_schematic_rotation_refuses_every_write`) | passes unchanged, provided `rotation` 45 is still `invalid_argument` before the file is read. The new parser keeps `schematic_rotation_arg` for point anchors. |
+| `schematic_placement_tests.rs:777` (`served_place`, used by `:1147-1416` for `stale_target`) and `:1561` (`a_power_symbol_is_snapped_through_the_served_dispatch`) | pass unchanged, provided the sheet-instance and stale-target preflight keeps running before the guard and the duplicate test. A refusal must still be `stale_target`, not `would_join_nets`. The advertised schema is not asserted there, so `x`/`y` leaving `required` breaks nothing. |
+| `tools/mod.rs:3111` (ownership `conflict` for a loose sheet) | passes unchanged, provided ownership is resolved before the file is planned. The test asserts that the file is untouched and the kind is `conflict`. |
+| `crates/konnect/tests/e2e_kicad.rs:1218` (ignored real-KiCad test, GND at (55.88, 55.88) rotation -90) | passes unchanged. R1 is rotated 270 at (50.8, 50.8), so its pins end at (46.99, 50.8) and (54.61, 50.8), and the GND touches nothing. The stock `power:GND` carries `(power)`. |
+| `sch_wiring.rs` `power_symbol_tests` at `:4643`, `:4713`, `:4771`, `:4812`, and the tests built on `sheet_with_power_symbols` (`:5015` and the one after it) | need edits. Their hand-written definitions lack `(power)` and a pin, which the definition check refuses. Slice A1 adds both to each definition. The asserted values do not change. |
+| `sch_wiring.rs` ecc83 tests (`:4911`, `:4948`) | pass unchanged. The spliced definition is eeschema's GND, with `(power)`, and nothing on the sheet is at y = 25.4. |
+| `committed_power_symbol_readback_tests` (`:5701`) | need edits. `GND_SHEET` gets `(power)` and a pin. `a_failed_junction_pass_after_adding_power_is_uncertain` (`:5765`) is rewritten, because the `CommittedRead::Junctions` read no longer happens after the write (see Write, then read back). The `Reload` case passes unchanged. |
 
 ### Tests (Red first)
 
@@ -402,13 +540,30 @@ sheets for join cases.
 6. Join guard. A pin on a net labelled `SIG` is refused. A point on a wire
    labelled `SIG` is refused. A point on a crossing of two unconnected wires
    is refused. A pin whose symbol has a hidden `VCC` power pin on the same
-   net is refused for GND. Each case writes with `allow_join: true` and lists
-   the join. A pin already on an unnamed net with other pins is allowed,
-   because the caller named it.
+   net is refused for GND. A point on a parent-sheet net that leaves through
+   a sheet pin named `VCC_PIC` is refused for GND. Each case writes with
+   `allow_join: true` and lists the join. A pin already on an unnamed net
+   with other pins is allowed, because the caller named it.
+6a. Pin-keyed anchor group: a target pin whose endpoint lies mid-wire with no
+   junction, on a wire that reaches another part's pin. The power symbol's
+   junction would join that wire. The call is refused as `would_join_nets`
+   naming the other pin, the file is byte-identical, and with
+   `allow_join: true` it writes the symbol and the junction.
+6b. Unresolved symbol: a sheet where one placement's definition is removed
+   from `lib_symbols`. The call is refused as `plan_blocked` naming that
+   reference. With `allow_join: true` it writes and `warnings` names it.
+   Negative control: the same sheet with the definition present writes
+   without the warning, and with the `unlisted()` check disabled the refusal
+   case writes.
 7. Idempotency: the same pin call twice. The second call writes nothing and
    reports `already_connected` with the first symbol's reference. A pin wired
    to an existing GND symbol is `already_connected`. The same point call
-   twice gives `already_present` on the second call.
+   twice gives `already_present` on the second call. A repeated `PWR_FLAG`
+   pin call is `already_connected`.
+7a. Value, not `lib_id`: a `power:GND` whose Value is `SIG` sits on the
+   target pin. A GND call on that pin is not `already_connected`. It is
+   refused as a second name (`SIG`). A `power:VCC` whose Value was edited to
+   `GND` on the pin makes the GND call `already_connected`.
 8. One write: a power pin landing mid-wire gets its junction in the same
    write. A fault injected after the write
    (`fail_next_committed_read(CommittedRead::Reload, ..)`) is
@@ -426,9 +581,14 @@ sheets for join cases.
     fail), the idempotency check (7 fails), the revision check (9 fails), and
     build the candidate without the embedded definition (every case in 6
     passes vacuously, which proves the guard needs it).
-14. The existing `power_symbol_tests` and
-    `committed_power_symbol_readback_tests` in `sch_wiring.rs` pass unchanged
-    except for imports.
+14. The existing callers in the Compatibility table: those marked "passes
+    unchanged" are not edited, and those marked "needs edits" change only
+    their embedded definitions, their imports and the `Junctions` fault case.
+
+Slice A1 owns 5 (the `power_net` cases), 6, 6a (with a point anchor on the
+pin's endpoint), 6b, the point half of 7, 8, 9, 11, the A1 half of 13 and
+14. Slice A2 owns 1 to 4, the `rotation`/`direction` cases of 5, 6a as
+written, the pin half of 7, 7a, 10, 12 and the A2 half of 13.
 
 ### Fixture
 
@@ -462,28 +622,42 @@ items in the PR. Sub-sheet file locking is the existing gap #217.
 
 ### Docs
 
-- `tool-directory.md`: the `add_power_symbol` row names the pin anchor,
-  `direction`, `allow_join` and the no-op.
-- `docs/API_MIGRATIONS.md`: an "Unreleased" entry with the new arguments, the
-  join refusal on point calls, the no-op, the single write and the
-  `invalid_argument` for bad names.
+Slice A1:
+
+- `docs/API_MIGRATIONS.md`: an "Unreleased" entry with `allow_join`, the
+  join refusal on point calls, the `unlisted` refusal, the duplicate no-op,
+  the single write, and `invalid_argument` for a bad name or a definition
+  without `(power)`.
+- `tool-directory.md`: the `add_power_symbol` row names `allow_join`, the
+  join refusal and the no-op.
+- The tool description: the join refusal, the one-sheet limit and the no-op.
+
+Slice A2:
+
+- `docs/API_MIGRATIONS.md`: the same "Unreleased" entry gains the pin anchor
+  and `direction`, and says `x`/`y` are no longer required.
+- `tool-directory.md`: the `add_power_symbol` row names the pin anchor and
+  `direction`.
 - `crates/konnect/assets/skills/kicad-schematic/SKILL.md` (`:122`, `:170`)
   and `references/wiring-patterns.md` (`:14`, `:34`, `:40`, `:56`, `:75`):
   the recipes name the pin (`add_power_symbol` with `reference` +
   `pin_number`) instead of a coordinate.
-- The tool description: the pin anchor, the orientation rule, the join
-  refusal and the no-op.
+- The tool description: the pin anchor, the orientation rule and the
+  inverted ground on an up-facing pin.
 
-No toolset count changes. `sch_wiring` stays at 20.
+Neither slice changes a toolset count. `sch_wiring` stays at 20 (the
+`ToolsetMeta` at `router/registry.rs:41-46` and the `sch_wiring` heading of
+`tool-directory.md`), and `add_power_symbol` stays out of
+`ADOPTED_OUTCOME_TOOLS` (Q8).
 
 ### Size
 
-About 120 lines moved, 250 to 300 lines new or changed in `sch_power.rs`,
-40 lines in `sch_label_rename_guard.rs`, 20 lines in `tools/mod.rs` for the
-pure junction finder, and 500 to 650 lines of tests, plus the fixture and
-docs. One medium PR.
+See Slices and sizes below.
 
 ## Slice B: `batch_add_power_symbol`
+
+Slice B ships as two PRs, B1 (the tool with single symbols) and B2 (bars).
+Slices and sizes, below, says what each holds.
 
 ### Data shape
 
@@ -504,11 +678,14 @@ struct RailPoint {
     indexes: Vec<usize>,      // stacked pins at one endpoint fold into one point
     at: (f64, f64),           // pin endpoint, unsnapped
     outward: Quadrant,        // pin_outward_direction; stacked pins must agree
+    root: NetGraphRoot,       // before root of the point's pins (SheetNets of the file as read)
     state: PointState,        // Open | AlreadyOnRail { reference, uuid }
 }
 
 enum Layout {
-    Single { point: RailPoint, symbol: PowerSymbolPlan },
+    // One symbol on points[0]'s endpoint, no new wire. More than one point
+    // only when existing wiring already joins them (same `root`).
+    Single { points: Vec<RailPoint>, symbol: PowerSymbolPlan },
     Bar {
         points: Vec<RailPoint>,              // sorted across the row
         stubs: Vec<((f64, f64), (f64, f64))>,
@@ -548,9 +725,16 @@ naming the same pin are `plan_blocked`. A refusal never drops an item.
    point, for example the VSS pins 23, 35 and 47 of an STM32. Stacked pins
    whose outward directions differ cannot share a stub and are
    `plan_blocked`.
-3. Mark each point that is already on the rail by the slice A test (a
-   symbol with this `lib_id` on its net). Those points are skipped and
-   reported as `already_connected`.
+3. Mark each point that is already on the rail by the slice A test: a
+   `(power)` symbol whose placed Value names `power_net`, with a pin on the
+   point's net. The `lib_id` is not read, so a `power:GND` whose Value is
+   `SIG` does not count. Those points are skipped and reported as
+   `already_connected`.
+3a. Fold the open points that share a before root into one set. Existing
+   wiring already joins them, for example a bar that survived when a hand
+   edit deleted only its symbol. Such a set gets one `Single` symbol on the
+   endpoint of its middle point in across-row order (the lower-index one of
+   two middles), and no new wire. Its points never join a new bar.
 4. Group the remaining points by outward direction, then by depth, which is
    the coordinate along that direction. Depth must match exactly within
    `COINCIDENT_TOLERANCE`, so pins that end on one row group together (Q6).
@@ -564,24 +748,48 @@ naming the same pin are `plan_blocked`. A refusal never drops an item.
 
 - **Bar.** Each stub runs `stub_length` outward from its pin. The bar is one
   wire across the stub ends. A junction goes at each interior stub end, where
-  a stub meets the bar mid-span. The symbol goes on the middle stub's end.
-  For an even count, that is the lower-index stub of the two middle ones,
-  in across-row order. Its rotation is the orientation rule with `d` = the
-  group's outward direction. The symbol pin lands mid-bar on a junction
-  already planned, so it needs no extra dot. Pin endpoints are not snapped.
-  The stubs and the bar start from them and move in multiples of 1.27, so
-  points on grid stay on grid.
+  a stub meets the bar mid-span. The two end stubs meet the bar at its
+  endpoints, where coincident endpoints connect without a dot. The symbol
+  goes on the end of stub `floor((n - 1) / 2)` in across-row order, the
+  lower-index one of the two middles for an even count. Its rotation is the
+  orientation rule with `d` = the group's outward direction. Pin endpoints
+  are not snapped. The stubs and the bar start from them and move in
+  multiples of 1.27, so points on grid stay on grid.
+
+  | n | Junctions | Symbol on | Its point |
+  |---|---|---|---|
+  | 2 | none | stub 0's end | a bar end: stub end, bar end and symbol pin meet end to end, no dot needed |
+  | 3 | stub 1's end | stub 1's end | mid-bar, on the planned junction |
+  | 4 | stub 1's and stub 2's ends | stub 1's end | mid-bar, on the planned junction |
+
+  For n = 2 the symbol therefore sits at a bar end, not mid-bar. The
+  mid-wire finder (`pin_midwire_junctions`) runs after the planned junctions
+  are in the model, so for n ≥ 3 it finds the junction already there and
+  adds no second one, and for n = 2 the symbol pin is on a wire endpoint,
+  not mid-wire, so it adds none.
 - **Single.** The symbol sits on the endpoint with the slice A placement.
   There is no stub.
-- **Collision fallback.** The stubs and bar of a group may touch something
-  other than the group's own pin endpoints: a pin endpoint, label, junction,
-  no-connect, sheet pin, wire or bus, or a wire planned earlier in the call.
-  Such a group is laid out as Singles instead. Its response entry carries
-  `not_joined_reason` naming the obstacle (Q7). The test uses
-  `point_on_segment` for points and segment intersection for wires, as
-  `sch_route_safety::foreign_hits` does. Symbol bodies are not checked. A
-  part pressed against the pins can still be crossed, and the tool
-  description says so.
+- **Obstacles.** The obstacle set of a group is every existing pin endpoint,
+  label, power-symbol pin, junction, no-connect, sheet pin, wire and bus,
+  plus every wire, junction and symbol pin planned earlier in the call,
+  minus two things:
+  1. the group's own pin endpoints, as points;
+  2. existing geometry on the before root of one of the group's own points,
+     when a planned segment only touches it at a point. Connecting there
+     merges only requested groups, which the guard allows.
+
+  A planned segment that runs collinearly along any existing wire, the
+  group's own included, is always an obstacle, because two overlapping
+  wires cannot be read. So a wire that leaves one of the group's own pin
+  endpoints at an angle to the stub is not an obstacle, and one that runs
+  out along the stub is. Step 3a has already taken out points that existing
+  wiring joins, so a surviving bar never reaches this test as an obstacle.
+- **Collision fallback.** A group whose stubs or bar touch an obstacle is
+  laid out as Singles instead. Its response entry carries `not_joined_reason`
+  naming the obstacle (Q7). The test uses `point_on_segment` for points and
+  segment intersection for wires, as `sch_route_safety::foreign_hits` does.
+  Symbol bodies are not checked. A part pressed against the pins can still
+  be crossed, and the tool description says so.
 
 ### Join guard
 
@@ -613,8 +821,12 @@ mirrors `sch_hier_labels.rs:358-397`.
 
 The same call twice: every point is `already_connected`, nothing is written,
 and the file is byte-identical. After a hand edit that removes one symbol,
-the call places only what is missing. Those points group among themselves
-and do not rebuild the existing bar.
+the call places only what is missing:
+
+- If the bar survived, its points share a before root (step 3a). They get
+  one symbol on the middle point's endpoint and no wire. No stub is planned
+  over the surviving ones, so nothing falls back to N singles.
+- If the bar went too, the points group among themselves and get a new bar.
 
 ### Write, plan check, readback
 
@@ -644,9 +856,11 @@ the plan.
 ### Compatibility
 
 The change is additive: one new tool in `sch_batch` (14 to 15). It joins
-`ADOPTED_OUTCOME_TOOLS` and `adopted_outcome_tools` in
-`docs/reliability-legacy-inventory.json`. With `sch_batch` unloaded, a call
-returns `toolset_not_loaded`.
+`ADOPTED_OUTCOME_TOOLS` (`crates/konnect-core/src/outcome.rs:17-35`) and
+`adopted_outcome_tools` in `docs/reliability-legacy-inventory.json`. With
+`sch_batch` unloaded, a call returns `toolset_not_loaded`. The tool is
+registered in slice B1, so the counts and the inventory change there. B2
+changes only behaviour and the description.
 
 ### Module
 
@@ -678,6 +892,19 @@ one obstacle (a labelled wire end) between two capacitors.
    item writes nothing.
 7. The same call twice is a no-op. After a hand-deleted symbol, the second
    call restores only the missing part.
+7a. Surviving bar: delete only the bar's symbol. The second call places one
+   symbol on the middle point's endpoint, adds no wire and no junction, and
+   reports no `not_joined_reason`. The netlist puts every pin on `GND` again.
+   Negative control: without step 3a the call falls back to one symbol per
+   pin.
+7b. Value, not `lib_id`: a capacitor whose pin 2 already carries a
+   `power:GND` with Value `SIG` is not `already_connected`. The call is
+   refused as a second name, and the file is byte-identical.
+7c. Bar shapes for n = 2, 3 and 4 capacitors: the junction count (0, 1, 2),
+   the symbol's position (a bar end for 2, stub 1's end for 3 and 4) and its
+   rotation, as literals. For 3 and 4, exactly one junction sits under the
+   symbol pin, which shows the dedupe against `pin_midwire_junctions`. The
+   netlist puts every pin on `GND` and ERC adds no `pin_not_connected`.
 8. Uncertain readback, the revision race and the escaping round trip, as in
    slice A.
 9. The advertised item keys and the parser's set are equal, and a direct
@@ -691,32 +918,65 @@ one obstacle (a labelled wire end) between two capacitors.
     and SVG for cases 2, 3 and 5, next to the existing `kicad_*` ignored
     tests.
 
+Slice B1 owns 1, 3 (as Singles: the stacked pins fold into one point and get
+one symbol), 6, 7 and 7a with Singles only, 7b, 8, 9, and the fold,
+already-connected and all-or-nothing controls of 10. Slice B2 owns 2, 4, 5,
+7c, the bar half of 3 and 7a, the collision and gap controls of 10, and 11.
+
 Headless kicad-cli can show and cannot show the same things as in slice A.
 In addition, how a bar reads in the GUI next to the part outline is not
 checked beyond the SVG.
 
 ### Docs
 
+Slice B1:
+
 - `tool-directory.md`: a `batch_add_power_symbol` row under `sch_batch`, the
-  count 14 to 15 and the purpose line. Run `cargo xtask fix-doc-counts` for
-  the totals.
-- `router/registry.rs`: the `sch_batch` description and `tool_count` 15.
-- `docs/API_MIGRATIONS.md`: an "Unreleased" entry for the new tool.
+  heading count 14 to 15 (`tool-directory.md:176`) and the purpose line.
+  Run `cargo xtask fix-doc-counts` for the totals elsewhere.
+- `crates/konnect-core/src/router/registry.rs:59-64`: the `sch_batch`
+  description and `tool_count` 15.
+- `crates/konnect-core/src/outcome.rs` `ADOPTED_OUTCOME_TOOLS` and
+  `docs/reliability-legacy-inventory.json` `adopted_outcome_tools`.
+- `docs/API_MIGRATIONS.md`: an "Unreleased" entry for the new tool, saying
+  that every group is placed as single symbols until bars land.
+- The tool description states that the call is all-or-nothing, unlike the
+  per-item batch tools, and the one-sheet limit of the guard.
+
+Slice B2:
+
+- `docs/API_MIGRATIONS.md`: the entry gains bars, `max_gap` and
+  `stub_length`.
+- The tool description gains the grouping rule, the bar shape, the
+  collision fallback and the fact that symbol bodies are not checked.
 - `crates/konnect/assets/skills/kicad-schematic/SKILL.md`: a bulk-operations
   row ("Many pins to one rail") and a note under `add_power_symbol`.
   `references/wiring-patterns.md`: the decoupling recipe (`:14`) and the
-  crystal recipe (`:56`) use the batch tool.
-- The tool description states that the call is all-or-nothing, unlike the
-  per-item batch tools. It also gives the grouping rule, the collision
-  fallback and the fact that symbol bodies are not checked.
+  crystal recipe (`:56`) use the batch tool. The recipes wait for B2,
+  because they are about rows of pins.
 
 ### Size
 
-About 450 to 550 lines in `sch_power_rail.rs` and 600 to 800 lines of tests,
-plus the fixture and docs. One medium-to-large PR. If review needs it smaller,
-the collision fallback can land as a second commit series with its own tests.
-The fallback must not be cut, because without it the guard refuses every
-crowded row.
+See Slices and sizes below.
+
+## Slices and sizes
+
+Four PRs, each reviewable alone and green alone (the four Rust gates, the
+toolset cap test `no_toolset_exceeds_max_size` and the doc-count check). The
+order puts the guard first, so no pin anchor and no batch tool ever lands
+on `main` without it.
+
+| Slice | Content | Code | Tests | Size |
+|---|---|---|---|---|
+| A1 | Move `handle_add_power_symbol` and `next_pwr_number` to `sch_power.rs` (first commit, no behaviour change); `power_net` validation (D3); the `(power)` definition check; the join guard with `allow_join` (D1), sheet pins and `unlisted`; `root_at` and before roots in `sch_label_rename_guard.rs`; the pure `pin_midwire_junctions` and one write (D2); point-anchor `already_present`; the test fixture edits in the Compatibility table | about 120 moved, 200 to 250 new in `sch_power.rs`, 40 in `sch_label_rename_guard.rs`, 20 in `tools/mod.rs` | 350 to 450 | medium |
+| A2 | Pin anchor (`reference`, `pin_number`, `direction`), `BodyDirection`, the orientation rule, pin-anchor `already_connected` by Value, `x`/`y` out of `required`; the `power_on_pin_kicad10` fixture and README; skill recipes | 150 to 200 in `sch_power.rs` | 350 to 450, plus the fixture | medium |
+| B1 | `batch_add_power_symbol` in `sch_power_rail.rs`: parsing, resolution, folding (steps 2 and 3a), already-on-rail, every group laid out as Singles, all-or-nothing, the guard, write and readback; registration, counts and outcome inventory; the `power_rows_kicad10` fixture | 300 to 350 | 400 to 500, plus the fixture | medium |
+| B2 | Grouping by row and `max_gap`, the bar layout (n = 2, 3, 4 table), the obstacle set and the collision fallback; `max_gap` and `stub_length` arguments; skill recipes | 200 to 250 | 350 to 450 | medium |
+
+Bars are not enabled until B2. In B1 the schema does not advertise
+`max_gap` or `stub_length`, so a B1 caller never sees an argument that does
+nothing. The collision fallback lands in the same PR as bars, because
+without it the guard refuses every crowded row.
 
 ## Out of scope
 
@@ -755,3 +1015,16 @@ crowded row.
   `BatchOutcome` envelope (default). Adopting it is a separate migration.
 - Q9. Defaults for slice B: `max_gap` 10.16 mm and `stub_length` 2.54 mm,
   upstream's values (default).
+- Q10. `auto` points every symbol outward from the part, grounds included,
+  so GND on an up-facing pin renders inverted (default). The alternative
+  hangs ground-kind symbols (pin angle 270) downward, which with no stub
+  draws the ground over the part's body.
+- Q11. A sheet with unresolved symbols (`SheetNets::unlisted()` non-empty)
+  is refused as `plan_blocked` unless `allow_join` is true, which writes and
+  warns (default). The alternative only warns, as
+  `rename_schematic_net_label` does once a connectivity change is allowed
+  (`sch_label_rename.rs:588-594`).
+- Q12. Slices land in the order A1, A2, B1, B2, guard first (default). The
+  review proposed A1 as the pin anchor and A2 as the guard. That order puts
+  an unguarded pin anchor on `main` between the two PRs, so the plan swaps
+  the guard into A1.
