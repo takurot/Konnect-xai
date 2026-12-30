@@ -422,8 +422,9 @@ their own worktree. Sizes count production and test lines together.
   `pad_info_from_sexp` body is deleted, a characterization test compares it
   with the `from_sexp`-based one on every pad of every committed board and
   footprint fixture.
-- **Acceptance.** `grep -rn "extract_pad_definitions\|fn validate_pad"`
-  returns nothing. The #14 chamfer readback tests in `pcb_footprint_update.rs`
+- **Acceptance.** `grep -rn "extract_pad_definitions\|fn validate_pad("`
+  over `crates` returns nothing (without the `(`, it also matches the
+  unrelated `validate_pad_layers` of `create_footprint`). The #14 chamfer readback tests in `pcb_footprint_update.rs`
   pass unchanged.
 
 ### P2. Oval drills and drill offsets, authoring and live (L, about 650 lines)
