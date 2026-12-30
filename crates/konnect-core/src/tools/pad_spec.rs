@@ -3,7 +3,9 @@
 //! `docs/plans/issue-30-library-authoring.md` (Data shapes, P1b).
 
 use konnect_ipc::builders::nm_to_mm;
-use konnect_ipc::{IpcChamferCorners, IpcPadDefinition};
+use konnect_ipc::{
+    IpcChamferCorners, IpcPad, IpcPadDefinition, IpcPadDrill, IpcPadLayerGeometry, IpcVector2,
+};
 use konnect_sexp::SexpNode;
 
 /// Direct pad children in the order KiCad 10.0.8 writes them. A headless
@@ -86,11 +88,11 @@ pub(crate) enum PadShape {
     Trapezoid,
     Custom,
     RoundRect {
-        round_ratio: f64,
+        round_ratio: Option<f64>,
         chamfer: Option<Chamfer>,
     },
     ChamferedRect {
-        round_ratio: f64,
+        round_ratio: Option<f64>,
         chamfer: Chamfer,
     },
 }
@@ -109,11 +111,12 @@ impl PadShape {
     }
 }
 
-/// `ratio` is in `0..=0.5`. `corners` is `None` when the pad has no
+/// `ratio` is in `0..=0.5`, or `None` when the pad has no `chamfer_ratio`
+/// (KiCad then reads 0.2). `corners` is `None` when the pad has no
 /// `(chamfer …)` clause, which the live path keeps distinct from an empty one.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Chamfer {
-    pub(crate) ratio: f64,
+    pub(crate) ratio: Option<f64>,
     pub(crate) corners: Option<IpcChamferCorners>,
 }
 
@@ -150,11 +153,12 @@ pub(crate) enum PadFabProperty {
     Heatsink,
     Castellated,
     Mechanical,
+    PressFit,
 }
 
-/// `(property, json_name, kicad_token)`. Only `pad_prop_heatsink` is observed
-/// in a KiCad-written file; the rest are read, never written, until P3
-/// measures them.
+/// `(property, json_name, kicad_token)`. Headless KiCad 10.0.8 keeps every
+/// token on a `thru_hole` pad (`pad_fab_properties_kicad10.kicad_mod`); they
+/// are read, never written, until P3 measures the other pad types.
 pub(crate) const PAD_FAB_PROPERTIES: &[(PadFabProperty, &str, &str)] = &[
     (PadFabProperty::Bga, "bga", "pad_prop_bga"),
     (
@@ -179,6 +183,7 @@ pub(crate) const PAD_FAB_PROPERTIES: &[(PadFabProperty, &str, &str)] = &[
         "mechanical",
         "pad_prop_mechanical",
     ),
+    (PadFabProperty::PressFit, "press_fit", "pad_prop_pressfit"),
 ];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -263,6 +268,7 @@ impl PadFabProperty {
             Self::Heatsink => "pad_prop_heatsink",
             Self::Castellated => "pad_prop_castellated",
             Self::Mechanical => "pad_prop_mechanical",
+            Self::PressFit => "pad_prop_pressfit",
         }
     }
 }
@@ -431,7 +437,7 @@ impl PadSpec {
                     ),
                 ))
             }
-            PadShape::Circle | PadShape::Rect | PadShape::Oval => (0.0, None),
+            PadShape::Circle | PadShape::Rect | PadShape::Oval => (None, None),
             PadShape::RoundRect {
                 round_ratio,
                 chamfer,
@@ -469,8 +475,8 @@ impl PadSpec {
             drill_y,
             drill_oval,
             layers: self.layers.clone(),
-            roundrect_ratio: round_ratio,
-            chamfer_ratio: chamfer.map_or(0.0, |chamfer| chamfer.ratio),
+            roundrect_ratio: round_ratio.unwrap_or(0.0),
+            chamfer_ratio: chamfer.and_then(|chamfer| chamfer.ratio).unwrap_or(0.0),
             chamfered_corners: chamfer.and_then(|chamfer| chamfer.corners.clone()),
         })
     }
@@ -515,6 +521,113 @@ impl PadSpec {
             )
             .min_by_key(|head| rank(head))
     }
+}
+
+/// The typed IPC payload of every pad of a footprint, in file order. The
+/// first pad the typed rebuild cannot carry refuses the whole footprint.
+pub(crate) fn ipc_pad_definitions(source: &str) -> anyhow::Result<Vec<IpcPadDefinition>> {
+    konnect_sexp::parse_sexp(source)?
+        .find_all("pad")
+        .into_iter()
+        .map(|pad| {
+            let (spec, unmodelled) = PadSpec::from_sexp(pad)?;
+            Ok(spec.to_ipc(&unmodelled)?)
+        })
+        .collect()
+}
+
+/// A saved pad in the typed shape the live pad reader returns. `x`, `y` and
+/// `rotation_deg` are already in the caller's coordinate space: board space
+/// for `get_component_pads`, footprint-local for library inspection.
+pub(crate) fn saved_pad_info(
+    pad: &SexpNode,
+    x: f64,
+    y: f64,
+    rotation_deg: f64,
+    net: String,
+) -> Result<IpcPad, PadRefusal> {
+    let (spec, _) = PadSpec::from_sexp(pad)?;
+    let (shape, round_ratio, chamfer) = match &spec.shape {
+        PadShape::RoundRect {
+            round_ratio,
+            chamfer: Some(chamfer),
+        } if chamfer.corners.is_some() => ("chamfered_rect", *round_ratio, Some(chamfer)),
+        PadShape::RoundRect {
+            round_ratio,
+            chamfer,
+        } => ("roundrect", *round_ratio, chamfer.as_ref()),
+        PadShape::ChamferedRect {
+            round_ratio,
+            chamfer,
+        } => ("chamfered_rect", *round_ratio, Some(chamfer)),
+        other => (other.token(), None, None),
+    };
+    let size = IpcVector2 {
+        x: nm_to_mm(spec.size_nm.0),
+        y: nm_to_mm(spec.size_nm.1),
+    };
+    let offset = spec
+        .drill
+        .and_then(|drill| drill.offset_nm)
+        .map(|(x, y)| IpcVector2 {
+            x: nm_to_mm(x),
+            y: nm_to_mm(y),
+        });
+    let copper_layers = spec
+        .layers
+        .iter()
+        .filter(|layer| layer.ends_with(".Cu"))
+        .map(|layer| IpcPadLayerGeometry {
+            layer: layer.clone(),
+            shape: Some(shape.to_string()),
+            size: Some(size.clone()),
+            offset: offset.clone(),
+            corner_rounding_ratio: round_ratio,
+            chamfer_ratio: chamfer.and_then(|chamfer| chamfer.ratio),
+            chamfered_corners: chamfer.and_then(|chamfer| chamfer.corners.clone()),
+        })
+        .collect();
+    let drill = spec.drill.map(|drill| {
+        let (shape, width_nm, height_nm) = match drill.hole {
+            Hole::Round { diameter_nm } => ("circle", diameter_nm, diameter_nm),
+            Hole::Oval {
+                width_nm,
+                height_nm,
+            } => ("oval", width_nm, height_nm),
+        };
+        IpcPadDrill {
+            shape: Some(shape.to_string()),
+            size: Some(IpcVector2 {
+                x: nm_to_mm(width_nm),
+                y: nm_to_mm(height_nm),
+            }),
+            start_layer: None,
+            end_layer: None,
+        }
+    });
+    Ok(IpcPad {
+        uuid: pad
+            .find_str("uuid")
+            .filter(|uuid| !uuid.is_empty())
+            .map(str::to_string),
+        number: spec.number,
+        x,
+        y,
+        net,
+        pad_type: Some(
+            match spec.kind {
+                PadKind::Connect => "edge_connector",
+                kind => kind.token(),
+            }
+            .to_string(),
+        ),
+        rotation_deg: Some(rotation_deg),
+        shape: Some(shape.to_string()),
+        size: Some(size),
+        drill,
+        copper_layers,
+        layers: spec.layers,
+    })
 }
 
 fn live_refusal(head: &str) -> PadRefusal {

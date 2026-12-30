@@ -2683,7 +2683,7 @@ fn prepare_footprint_source(
         .context("invalid footprint S-expression")
         .map_err(unsupported)?;
     super::library_footprint::validate_supported_children(&root).map_err(unsupported)?;
-    let pads = super::pcb_components::extract_pad_definitions(source).map_err(unsupported)?;
+    let pads = super::pad_spec::ipc_pad_definitions(source).map_err(unsupported)?;
     let graphics =
         super::pcb_components::extract_graphic_definitions(source).map_err(unsupported)?;
     let fields = super::pcb_components::extract_field_placement(source).map_err(unsupported)?;
@@ -2998,7 +2998,7 @@ mod chunk_tests {
 
     fn footprints(count: usize) -> Vec<prost_types::Any> {
         let source = include_str!("../../tests/fixtures/c_0603_1608metric_kicad10.kicad_mod");
-        let pads = super::super::pcb_components::extract_pad_definitions(source).unwrap();
+        let pads = super::super::pad_spec::ipc_pad_definitions(source).unwrap();
         let graphics = super::super::pcb_components::extract_graphic_definitions(source).unwrap();
         let fields = super::super::pcb_components::extract_field_placement(source).unwrap();
         (0..count)
