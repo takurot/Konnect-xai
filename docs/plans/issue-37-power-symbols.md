@@ -165,6 +165,15 @@ is filed.
 - D3. `power_net` is not validated (`sch_wiring.rs:2318`). A blank name or a
   name with a control character becomes `lib_symbol_not_found` instead of
   `invalid_argument`.
+- D5 (fix round 2). The analysis graph (`analysis_net_graph`) reads a power
+  symbol's `power_in` pin and a hidden power pin as a label, attached to a
+  wire anywhere along it. KiCad 10.0.8 connects them only at a wire end or
+  through a junction. The power guard reads them as pins
+  (`PowerPinReach::EndsAndJunctions`). The other readers (netlist export,
+  the analysis tools, the label rename guard, `batch_add_hierarchical_labels`)
+  keep the label reading, so they put a mid-span power symbol with no dot on
+  the wire's net. Changing that for every reader is its own change with its
+  own tests.
 - D4. `connect_to_net` reads `direction` with `opt_str` (`sch_wiring.rs:2933`)
   and `stub_direction` falls back to `right` for an unknown value
   (`tools/mod.rs:1557-1560`). Only direct calls reach it, because the served
@@ -299,10 +308,11 @@ the guard sees exactly what KiCad will load. The check is skipped when
 - **Foreign merge.** `merges_from_additions(before, after)`. A merge is
   allowed only when every before group in it is either a requested anchor's
   group or a group whose only name is `power_net`. Anything else means a new
-  junction, stub or bar reached a net that the caller did not name. This
-  needs two small additions in `sch_label_rename_guard.rs`:
-  `SheetNets::root_at(x, y)` and the before roots on `AddedMerge`
-  (about 30 lines). An existing group named `power_net` is merged on
+  junction, stub or bar reached a net that the caller did not name. The
+  names of each before group come from `AddedMerge::before_names` in
+  `sch_label_rename_guard.rs` (slice A1). The pin anchor also needs
+  `SheetNets::root_at(x, y)` and the before roots on `AddedMerge`, which
+  land with it in slice A2. An existing group named `power_net` is merged on
   purpose. That merge is the point of the call.
 - **Requested anchor group.** For a pin anchor it is the before root of the
   target's `Item::Pin` (placement uuid, pin number, ordinal), looked up by
@@ -310,13 +320,66 @@ the guard sees exactly what KiCad will load. The check is skipped when
   is not on that wire in KiCad, so its before root is its own. The power
   symbol's in-memory junction then joins the wire's group, which is foreign,
   and the call is refused unless `allow_join` is true. For a point anchor
-  there is no requested group, so a merge of two or more before groups is
-  foreign unless every one of them already carries only the name
-  `power_net`.
+  the requested group is the one net the symbol's pin lands on, which has no
+  key. So a merge is foreign when two or more of its before groups carry
+  anything other than exactly the name `power_net` (an unnamed group counts).
+  One such group is the net the caller pointed at. The first version of this
+  rule allowed none, which refused a GND placed on an unnamed pin net
+  whenever another GND sat elsewhere on the sheet, because the name joins the
+  two groups.
+- **A symbol that names no net.** The exemption for groups named only
+  `power_net` holds only when the new symbol names that rail, that is when
+  its placed definition has a `power_in` pin. A `PWR_FLAG` (`power_out`)
+  names nothing, so a group whose label reads `PWR_FLAG` shares no name with
+  it, and every merge it makes of two or more before groups is foreign (fix
+  round 1).
+- **Power pins read as pins (fix round 2).** The guard reads
+  `SheetNets::with_power_pins`, not `SheetNets::of`. In it a power symbol's
+  `power_in` pin, which the graph carries as a label, meets a wire interior
+  only through a junction, and a power symbol pin that names no net (a
+  `PWR_FLAG`'s `power_out`) is an `Item::Pin` terminal. kicad-cli 10.0.8
+  keeps a GND symbol that sits mid-span on a `SIG` wire with no junction off
+  `SIG` (`SIG` = `R1:1`, `GND` = `R2:2`), and a flag's dot at that point
+  joins them (`GND` = `R1:1`, `R2:2`). Read as a label, the GND was already
+  on `SIG` before the call, so the guard saw no merge. Without the flag as a
+  terminal, a wire whose only terminal is a `PWR_FLAG` was in no group, and
+  a GND dot on its crossing with R1's wire joined the two unseen.
+  `SheetNets::of` keeps the label reading for the label tools, and so does
+  the analysis graph every other reader uses (see Defects found while
+  reading).
+- **Diagonal wires (fix round 2).** The electrical graph and the junction
+  finder test a point against a wire of any angle in KiCad's internal
+  units. Before, a 45 degree wire covered no point, not even its own ends,
+  so the finder wrote no dot for a pin in its middle and the guard saw no
+  label, junction or pin on it. kicad-cli 10.0.8 connects both a label and a
+  dotted pin in the middle of a 45 degree wire.
+- **Every power pin is a terminal (fix round 3).** With `with_power_pins`
+  every pin of a power symbol is an `Item::Pin`, not only one that names
+  nothing. A `power_in` pin of a symbol with an empty Value carries no
+  label (`power_symbol_labels` skips it), so before, a wire whose only
+  terminal was such a symbol was in no group, and a dot on its crossing
+  with R1's wire joined the two unseen. A `power_in` pin that does carry a
+  label sits in its label's group, and its view stays out of the pin lists
+  a refusal prints.
+- **Saved points past KiCad's range (fix round 3).**
+  `sch_connectivity::schematic_point` clamps each coordinate to
+  +-151848.5687 mm, as KiCad does on load: kicad-cli 10.0.8 `sch upgrade`
+  saves a wire written from -1e15 to 1e15 mm as -151848.5687 to
+  151848.5687. Before, a point past about 9.2e14 mm saturated to the i64
+  limits and the diagonal wire test overflowed (a panic under overflow
+  checks). Every reader of the electrical graph now places such a point
+  where KiCad loads it. A document holding a point that far out is then
+  refused by the shared writer (`not finite or representable`) with nothing
+  written.
+- **Where the refusal points (fix round 3).** `at` in `would_join_nets`,
+  and the point the message names, is where the new symbol's pin lands,
+  not the requested origin. Every join the call can make is at that pin: a
+  second name on its net, or a junction the finder places on it.
 
 What the guard does not see:
 
-- **Bare wires.** `SheetNets.roots` holds labels, sheet pins and pins only.
+- **Bare wires.** `SheetNets.roots` holds labels, sheet pins and pins only
+  (with `with_power_pins`, `PWR_FLAG` pins count as pins).
   A wire with none of those on its net is in no group, so a new junction or
   bar that reaches it adds no origin, and `merges_from_additions` reports
   nothing (`origins.len() < 2`, `sch_label_rename_guard.rs:597`). Such a
@@ -325,12 +388,25 @@ What the guard does not see:
   counts the wire, so a bar does not land on it.
 - **Unresolved symbols.** `SheetNets::unlisted()` names placements whose
   library definition does not resolve. Their pins are in no group, so a
-  merge through them is invisible. When `unlisted()` of the candidate is
-  non-empty, the call is refused as `plan_blocked`, naming those references,
-  unless `allow_join` is true. With `allow_join` the write goes ahead and
+  merge through them is invisible. When `unlisted()` of the file as read or
+  of the candidate is non-empty, the call is refused as `plan_blocked`,
+  naming those references, unless `allow_join` is true. The file as read
+  counts because embedding the new definition can resolve an existing
+  placement of the same `lib_id`: its pin then names a net the caller never
+  pointed at, and the candidate alone no longer lists it (fix round 1). With `allow_join` the write goes ahead and
   `warnings` names them. Refusing follows the semantics rule that wiring must
   never join a net the caller did not name. It costs only sheets that KiCad
   itself shows with a broken symbol (Q11).
+- **Power scope.** The graph compares names, not scopes. KiCad 10.0.8 joins
+  a `(power local)` GND and a global GND on the root sheet into one `GND`
+  net, but on a child sheet the local one is its own net (`/child/GND`,
+  measured with a two-sheet project: R1 pin 2 on a local GND in the child
+  and R2 pin 2 on a global GND in the root give `/child/GND` = `R1:2` and
+  `GND` = `R2:2`; with a global GND in the child both are on `GND`). So a
+  global GND placed on a child-sheet net that a local GND names joins
+  `/child/GND` to `GND` without a refusal. Seeing it needs a scope on every
+  power label in the shared graph, which is its own change (known limit,
+  fix round 3).
 - **Other sheets.** The guard reads one sheet. On the sheet it reads, it
   sees a sheet pin (refused above) and a hierarchical label (a second name).
   It does not see what the net carries inside a sub-sheet or a parent, and
@@ -358,8 +434,13 @@ The mid-wire junction pass moves before the write. A new pure function,
 `pin_midwire_junctions(tree, reference) -> Vec<(f64, f64)>`, is split out of
 `add_pin_midwire_junctions` (`tools/mod.rs:1583`), and the in-memory model
 gets those junctions. The guard must see them because a power pin mid-wire is
-not connected in KiCad without a junction. The finder skips a point that
-already holds a junction in the tree it reads (`tools/mod.rs:1622-1625`). So
+not connected in KiCad without a junction. Since fix round 1 the finder
+compares wire ends and existing dots in KiCad's internal units, as the
+electrical graph does, and reads only the placement's active unit and body
+style. Within 0.01 mm it took a pin 0.005 mm inside a wire end for the end
+and wrote no dot, and it could put a dot on an inactive body style's pin.
+`add_schematic_component` shares the finder and gets the same fix. The finder
+skips a point that already holds a junction in the tree it reads. So
 the order is fixed: planned junctions (slice B's interior stub ends) go into
 the model first, and the finder runs on the tree of that model. A power pin
 on a planned junction then gets no second dot. A test counts the junctions
@@ -380,6 +461,12 @@ trailing whitespace. That rule is the one `batch_add_hierarchical_labels`
 uses, and it fixes D3. Coordinates go through the model writer's `fmt_f64`,
 which calls `konnect_sexp::geometry::fmt_mm`. Responses use `round6` of the
 written value.
+
+Snapping can move a point out of KiCad's range: `x = 151848.56` is inside
+it and snaps to 151848.82. The snapped point is checked again with
+`check_schematic_coord`, and so is every active pin the placed definition
+puts on the sheet, before the no-op and the guard, because KiCad clamps a
+pin as it clamps an origin (fix round 3).
 
 ## Slice A: `add_power_symbol` on a named pin
 
@@ -468,10 +555,39 @@ covered.
   that net as `GND` already. A Value-edited `power:GND` named `SIG` on the
   pin is not a match. The call then reaches the guard, which refuses it as a
   second name (`SIG`).
-- **Point anchor.** Such a symbol whose pin is already at the snapped point
-  is `already_present`, with no write. A second GND symbol elsewhere on a
+- **Point anchor.** Such a symbol is `already_present`, with no write, when
+  each pin the new symbol would place has a pin of the same electrical type
+  at the same point. Fix round 1 tightened this in four ways. The point is
+  where the new pin lands, from the placed definition and rotation, not the
+  requested origin, so a definition whose pin sits off its origin is still
+  a no-op the second time. Points compare in KiCad's internal units
+  (`sch_connectivity::schematic_point`), not within 0.01 mm. Only the
+  placement's active unit and body style count
+  (`extract_lib_pins_for_placement`). The pin type must match, so a
+  `PWR_FLAG` whose Value reads `GND` does not satisfy a GND call and a
+  `power:GND` whose Value reads `PWR_FLAG` does not satisfy a flag call. The
+  check therefore runs after the definition is embedded, and a call whose
+  `power:<name>` does not resolve is `lib_symbol_not_found` even when a
+  symbol of that Value is already there. The contact warning reads the same
+  planned pin points at the same precision. A second GND symbol elsewhere on a
   GND net is still placed, because a caller can want two arrows on one rail
-  for readability (Q2).
+  for readability (Q2). The no-op response reports the existing symbol's own
+  position, which differs from the requested point when that symbol is
+  turned or its pin sits off its origin (fix round 2). The contact warning
+  counts only active pins and the active power labels
+  (`analysis_pin_endpoints`, `analysis_net_labels`), so an inactive body
+  style pin at the point is nothing there (fix round 2).
+- **No active pin.** A `(power)` definition with no pin in the unit and body
+  style it is placed with would connect to nothing, would never be a no-op
+  and would give the guard nothing to read. It is `invalid_argument` on
+  `power_net` before anything is written (fix round 2).
+- **Scope (fix round 3).** The existing symbol must have the scope of the
+  new one: `(power local)` against `(power global)`, with a legacy `(power)`
+  read as global, as KiCad reads it. A local GND on a child sheet is the
+  net `/child/GND`, so it does not put the point on the stock global GND
+  (measured, see Power scope under Join guard). On the root sheet KiCad
+  joins the two, so the second symbol written there is redundant but joins
+  nothing.
 
 ### Response
 
@@ -499,7 +615,11 @@ The no-write responses carry `written: false`. This slice does not move
 - `power_net` values that were `lib_symbol_not_found` because they were blank
   or held a control character are now `invalid_argument`.
 - A `power_net` whose definition has no `(power)` marker is now
-  `invalid_argument` (Q5).
+  `invalid_argument` (Q5). So is one with no pin in the placed unit and body
+  style (fix round 2).
+- The `schematic` extension check is the shared, case-insensitive
+  `has_schematic_extension`, so `board.KICAD_SCH` is still accepted (fix
+  round 2).
 
 Existing callers, checked against the join refusal, the duplicate no-op, the
 `(power)` check, the single write and the optional `x`/`y` schema:
@@ -572,7 +692,8 @@ sheets for join cases.
 9. A write raced by an external edit is refused by the revision check, and
    the external edit survives.
 10. The orientation rule's 16 pairs, as a unit test.
-11. A `power_net` with `"` and `\` that resolves through a project library
+11. A `power_net` with `"` and `\` whose definition is already embedded in
+    the sheet (`ensure_lib_symbol` keeps it, so no library table is needed)
     is written escaped and read back exactly.
 12. The advertised `direction` enum equals the parser's table.
 13. Negative controls after Green, each recorded in the PR: disable the
@@ -968,8 +1089,8 @@ on `main` without it.
 
 | Slice | Content | Code | Tests | Size |
 |---|---|---|---|---|
-| A1 | Move `handle_add_power_symbol` and `next_pwr_number` to `sch_power.rs` (first commit, no behaviour change); `power_net` validation (D3); the `(power)` definition check; the join guard with `allow_join` (D1), sheet pins and `unlisted`; `root_at` and before roots in `sch_label_rename_guard.rs`; the pure `pin_midwire_junctions` and one write (D2); point-anchor `already_present`; the test fixture edits in the Compatibility table | about 120 moved, 200 to 250 new in `sch_power.rs`, 40 in `sch_label_rename_guard.rs`, 20 in `tools/mod.rs` | 350 to 450 | medium |
-| A2 | Pin anchor (`reference`, `pin_number`, `direction`), `BodyDirection`, the orientation rule, pin-anchor `already_connected` by Value, `x`/`y` out of `required`; the `power_on_pin_kicad10` fixture and README; skill recipes | 150 to 200 in `sch_power.rs` | 350 to 450, plus the fixture | medium |
+| A1 | Move `handle_add_power_symbol` and `next_pwr_number` to `sch_power.rs` (first commit, no behaviour change); `power_net` validation (D3); the `(power)` definition check; the join guard with `allow_join` (D1), sheet pins and `unlisted`; `AddedMerge::before_names` and `SheetNets::sheet_pins_on_label_net` in `sch_label_rename_guard.rs`; the pure `pin_midwire_junctions` and one write (D2); point-anchor `already_present`; the test fixture edits in the Compatibility table | about 230 moved, 200 to 250 new in `sch_power.rs`, 40 in `sch_label_rename_guard.rs`, 20 in `tools/mod.rs` | 350 to 450 | medium |
+| A2 | Pin anchor (`reference`, `pin_number`, `direction`), `root_at` and before roots on `AddedMerge`, `BodyDirection`, the orientation rule, pin-anchor `already_connected` by Value, `x`/`y` out of `required`; the `power_on_pin_kicad10` fixture and README; skill recipes | 150 to 200 in `sch_power.rs` | 350 to 450, plus the fixture | medium |
 | B1 | `batch_add_power_symbol` in `sch_power_rail.rs`: parsing, resolution, folding (steps 2 and 3a), already-on-rail, every group laid out as Singles, all-or-nothing, the guard, write and readback; registration, counts and outcome inventory; the `power_rows_kicad10` fixture | 300 to 350 | 400 to 500, plus the fixture | medium |
 | B2 | Grouping by row and `max_gap`, the bar layout (n = 2, 3, 4 table), the obstacle set and the collision fallback; `max_gap` and `stub_length` arguments; skill recipes | 200 to 250 | 350 to 450 | medium |
 

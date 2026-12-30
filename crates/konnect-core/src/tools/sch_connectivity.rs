@@ -52,13 +52,22 @@ fn bucket(value: f64, tolerance: f64) -> i64 {
     (value / tolerance).floor() as i64
 }
 
-// KiCad 10's schematic internal unit is 0.0001 mm (base_units.h).
+// KiCad 10's schematic internal unit is 0.0001 mm (base_units.h), and KiCad
+// clamps every loaded point to its coordinate range: kicad-cli 10.0.8 saves a
+// wire written from -1e15 to 1e15 mm as -151848.5687 to 151848.5687. Reading
+// the clamped point keeps the electrical arithmetic far from i64 overflow.
 fn schematic_unit(value: f64) -> i64 {
-    (value * 10_000.0).round() as i64
+    let limit = (super::sch_values::SCHEMATIC_COORD_LIMIT_MM * 10_000.0).round();
+    (value * 10_000.0).round().clamp(-limit, limit) as i64
 }
 
 pub(crate) fn schematic_point(x: f64, y: f64) -> (i64, i64) {
     (schematic_unit(x), schematic_unit(y))
+}
+
+/// Whether `(x, y)` lies on `wire` in KiCad's internal units, ends included.
+pub(crate) fn wire_covers_point(x: f64, y: f64, wire: &Wire) -> bool {
+    Precision::Electrical.wire_covers(x, y, wire)
 }
 
 #[derive(Clone, Copy)]
@@ -101,12 +110,16 @@ impl Precision {
             Self::Proximity(tolerance) => {
                 point_on_segment(x, y, wire.x1, wire.y1, wire.x2, wire.y2, tolerance)
             }
+            // Any angle: KiCad draws and connects 45 degree wires too.
             Self::Electrical => {
                 let (x, y) = schematic_point(x, y);
                 let (x1, y1) = schematic_point(wire.x1, wire.y1);
                 let (x2, y2) = schematic_point(wire.x2, wire.y2);
-                (x == x1 && x1 == x2 && (y1.min(y2)..=y1.max(y2)).contains(&y))
-                    || (y == y1 && y1 == y2 && (x1.min(x2)..=x1.max(x2)).contains(&x))
+                let cross = i128::from(x2 - x1) * i128::from(y - y1)
+                    - i128::from(y2 - y1) * i128::from(x - x1);
+                cross == 0
+                    && (x1.min(x2)..=x1.max(x2)).contains(&x)
+                    && (y1.min(y2)..=y1.max(y2)).contains(&y)
             }
         }
     }
@@ -179,12 +192,15 @@ impl PointIndex {
 }
 
 /// Wires bucketed by the coordinate they hold constant: a horizontal wire can
-/// only be met in its own row, a vertical one in its own column. Mirrors
-/// `point_on_segment`, which answers `false` for anything diagonal.
+/// only be met in its own row, a vertical one in its own column. At a
+/// proximity tolerance this mirrors `point_on_segment`, which answers `false`
+/// for anything diagonal. At electrical precision a diagonal wire is a wire,
+/// as in KiCad, and every lookup tries it.
 struct WireIndex<'a> {
     precision: Precision,
     rows: HashMap<i64, Vec<&'a Wire>>,
     columns: HashMap<i64, Vec<&'a Wire>>,
+    diagonals: Vec<&'a Wire>,
 }
 
 impl<'a> WireIndex<'a> {
@@ -197,6 +213,7 @@ impl<'a> WireIndex<'a> {
             precision,
             rows: HashMap::new(),
             columns: HashMap::new(),
+            diagonals: Vec::new(),
         };
         for wire in wires {
             if precision.same_axis(wire.x1, wire.x2) {
@@ -211,6 +228,8 @@ impl<'a> WireIndex<'a> {
                     .entry(precision.cell(wire.y1))
                     .or_default()
                     .push(wire);
+            } else if matches!(precision, Precision::Electrical) {
+                index.diagonals.push(wire);
             }
         }
         index
@@ -221,19 +240,21 @@ impl<'a> WireIndex<'a> {
         let cell_x = self.precision.cell(x);
         let cell_y = self.precision.cell(y);
         let radius = self.precision.radius();
-        (-radius..=radius).flat_map(move |delta| {
-            let column = self
-                .columns
-                .get(&cell_x.saturating_add(delta))
-                .into_iter()
-                .flatten();
-            let row = self
-                .rows
-                .get(&cell_y.saturating_add(delta))
-                .into_iter()
-                .flatten();
-            column.chain(row)
-        })
+        (-radius..=radius)
+            .flat_map(move |delta| {
+                let column = self
+                    .columns
+                    .get(&cell_x.saturating_add(delta))
+                    .into_iter()
+                    .flatten();
+                let row = self
+                    .rows
+                    .get(&cell_y.saturating_add(delta))
+                    .into_iter()
+                    .flatten();
+                column.chain(row)
+            })
+            .chain(self.diagonals.iter())
     }
 
     /// Every wire that actually passes through `(x, y)`.
@@ -649,11 +670,25 @@ fn seed_net_graph(
     junctions: &[(f64, f64)],
     sheet_pins: &[(f64, f64)],
     on_wire: &WireIndex,
+    power_pins: PowerPinReach,
 ) -> NetGraph {
-    let mut graph = seed_physically_connected_graph(wires, labels, junctions, sheet_pins, on_wire);
+    let mut graph =
+        seed_physically_connected_graph(wires, labels, junctions, sheet_pins, on_wire, power_pins);
     graph.merge_named_nets();
     graph.name_nets();
     graph
+}
+
+/// Where a power pin, which the graph carries as a
+/// [`LabelKind::PowerSymbol`] label, meets a wire.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PowerPinReach {
+    /// Anywhere along it, like a label. What every reader but the power
+    /// symbol guard has always used.
+    AnywhereOnWire,
+    /// At a wire end, or mid-wire through a junction dot, which is how KiCad
+    /// 10.0.8 connects it: a pin is a pin, power or not.
+    EndsAndJunctions,
 }
 
 fn seed_physically_connected_graph(
@@ -662,6 +697,7 @@ fn seed_physically_connected_graph(
     junctions: &[(f64, f64)],
     sheet_pins: &[(f64, f64)],
     on_wire: &WireIndex,
+    power_pins: PowerPinReach,
 ) -> NetGraph {
     let precision = on_wire.precision;
     let mut graph = NetGraph::new(precision);
@@ -678,7 +714,9 @@ fn seed_physically_connected_graph(
     };
     for label in labels {
         graph.add_label(label.x, label.y, &label.net, label.kind);
-        attach(&mut graph, label.x, label.y);
+        if label.kind != LabelKind::PowerSymbol || power_pins == PowerPinReach::AnywhereOnWire {
+            attach(&mut graph, label.x, label.y);
+        }
     }
     for &(x, y) in junctions {
         graph.ensure(precision.net_point(x, y));
@@ -723,6 +761,7 @@ pub(crate) fn net_graph_for(tree: &SexpNode, wires: &[Wire], labels: &[Label]) -
         &extract_junctions(tree),
         &extract_sheet_pins(tree),
         &WireIndex::build(wires, COINCIDENT_TOLERANCE),
+        PowerPinReach::AnywhereOnWire,
     )
 }
 
@@ -757,12 +796,23 @@ pub(crate) fn analysis_net_labels(tree: &SexpNode) -> Vec<Label> {
 }
 
 pub(crate) fn analysis_net_graph(tree: &SexpNode, wires: &[Wire], labels: &[Label]) -> NetGraph {
+    analysis_net_graph_with(tree, wires, labels, PowerPinReach::AnywhereOnWire)
+}
+
+/// [`analysis_net_graph`], with power pins meeting wires as `power_pins` says.
+pub(crate) fn analysis_net_graph_with(
+    tree: &SexpNode,
+    wires: &[Wire],
+    labels: &[Label],
+    power_pins: PowerPinReach,
+) -> NetGraph {
     let mut graph = seed_net_graph(
         wires,
         labels,
         &extract_junctions(tree),
         &extract_sheet_pins(tree),
         &WireIndex::build_with_precision(wires, Precision::Electrical),
+        power_pins,
     );
     graph.name_unlabelled_nets(tree);
     graph
@@ -782,6 +832,7 @@ pub(crate) fn net_graph_for_physical_links(
         &extract_junctions(tree),
         &extract_sheet_pins(tree),
         &WireIndex::build(wires, COINCIDENT_TOLERANCE),
+        PowerPinReach::AnywhereOnWire,
     );
     graph.name_nets();
     graph
@@ -1426,6 +1477,7 @@ mod agreement_tests {
             &extract_junctions(tree),
             &extract_sheet_pins(tree),
             &WireIndex::build(wires, tol),
+            PowerPinReach::AnywhereOnWire,
         )
     }
 

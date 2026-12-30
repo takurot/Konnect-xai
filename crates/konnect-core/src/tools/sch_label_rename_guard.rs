@@ -8,7 +8,8 @@
 //! decides whether nets were joined or split. Pins are grouped as well, but
 //! only to name what moved.
 
-use super::sch_connectivity::{analysis_net_graph, analysis_net_labels, analysis_net_name};
+use super::sch_connectivity::PowerPinReach;
+use super::sch_connectivity::{analysis_net_graph_with, analysis_net_labels, analysis_net_name};
 use super::sch_connectivity::{NetGraph, NetRoot as NetGraphRoot};
 use konnect_sexp::geometry::round6;
 use konnect_sexp::schematic::{
@@ -170,11 +171,23 @@ pub(crate) struct SheetNets {
 
 impl SheetNets {
     pub(crate) fn of(source: &str) -> Result<Self, String> {
+        Self::read(source, PowerPinReach::AnywhereOnWire)
+    }
+
+    /// The sheet with power pins read as the pins they are: one meets a wire
+    /// interior only through a junction, and every power symbol pin is a
+    /// terminal of the net it is on, including one that names no net (a
+    /// `PWR_FLAG`'s `power_out`, a symbol with an empty Value).
+    pub(crate) fn with_power_pins(source: &str) -> Result<Self, String> {
+        Self::read(source, PowerPinReach::EndsAndJunctions)
+    }
+
+    fn read(source: &str, power_pins: PowerPinReach) -> Result<Self, String> {
         let tree =
             parse_sexp(source).map_err(|error| format!("the sheet cannot be parsed: {error}"))?;
         let wires = extract_wires(&tree);
         let labels = analysis_net_labels(&tree);
-        let graph = analysis_net_graph(&tree, &wires, &labels);
+        let graph = analysis_net_graph_with(&tree, &wires, &labels, power_pins);
         let mut nets = Self {
             graph,
             labels,
@@ -184,7 +197,7 @@ impl SheetNets {
         };
         nets.add_labels();
         nets.add_sheet_pins(&tree);
-        nets.add_pins(&tree);
+        nets.add_pins(&tree, power_pins == PowerPinReach::EndsAndJunctions);
         Ok(nets)
     }
 
@@ -249,7 +262,9 @@ impl SheetNets {
         }
     }
 
-    fn add_pins(&mut self, tree: &SexpNode) {
+    /// Every pin of an ordinary symbol, and with `power_terminals` every pin
+    /// of a power symbol.
+    fn add_pins(&mut self, tree: &SexpNode, power_terminals: bool) {
         let grouped = super::analysis_placed_pins_by_reference(tree);
         // Decided per placement by the same library lookup the pin listing
         // uses, never by uuid, which can be missing or shared.
@@ -268,7 +283,8 @@ impl SheetNets {
         // a reference (or share a uuid) must not overwrite each other's pins.
         let mut seen: HashMap<(String, String), usize> = HashMap::new();
         for (instance, pins) in grouped {
-            if super::is_power_symbol_reference(&instance.reference) {
+            let power = super::is_power_symbol_reference(&instance.reference);
+            if power && !power_terminals {
                 continue;
             }
             let placement = instance
@@ -276,6 +292,10 @@ impl SheetNets {
                 .clone()
                 .unwrap_or_else(|| instance.reference.clone());
             for (pin, transform) in pins {
+                // A power symbol's pin is a terminal even when it names
+                // nothing (an empty Value). Its power_in pin is listed by the
+                // label it carries, so it stays out of the pin lists.
+                let listed = !power || pin.electrical_type != "power_in";
                 let ordinal = seen
                     .entry((placement.clone(), pin.number.clone()))
                     .or_default();
@@ -289,7 +309,7 @@ impl SheetNets {
                 let view = ItemView {
                     text: format!("{} pin {}", instance.reference, pin.number),
                     off_sheet: false,
-                    pin: true,
+                    pin: listed,
                 };
                 self.insert(item, view, x, y);
             }
@@ -619,10 +639,37 @@ pub(crate) fn merges_from_additions(
     Ok(merges)
 }
 
+impl AddedMerge {
+    /// The names of each before group of the merge.
+    pub(crate) fn before_names(&self) -> Vec<&[String]> {
+        match &self.change {
+            NetChange::Merge { before, .. } => {
+                before.iter().map(|view| view.names.as_slice()).collect()
+            }
+            NetChange::Split { .. } => Vec::new(),
+        }
+    }
+}
+
 impl SheetNets {
     /// Symbols whose pins a report cannot list.
     pub(crate) fn unlisted(&self) -> &[String] {
         &self.unlisted
+    }
+
+    /// The names of the sheet pins on the net of the label with this uuid.
+    pub(crate) fn sheet_pins_on_label_net(&mut self, uuid: &str) -> Vec<String> {
+        let Some(root) = self.label_root(uuid) else {
+            return Vec::new();
+        };
+        self.roots
+            .iter()
+            .filter(|(_, item_root)| **item_root == root)
+            .filter_map(|(item, _)| match item {
+                Item::SheetPin { name, .. } => Some(name.clone()),
+                _ => None,
+            })
+            .collect()
     }
 }
 

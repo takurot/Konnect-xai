@@ -83,6 +83,7 @@ mod sch_mirror;
 #[cfg(test)]
 mod sch_mirror_tests;
 mod sch_overlap;
+mod sch_power;
 mod sch_project_netlist;
 mod sch_references;
 pub(crate) mod sch_route_safety;
@@ -1510,6 +1511,16 @@ pub(crate) fn all_pin_endpoints(tree: &konnect_sexp::SexpNode) -> Vec<(f64, f64)
         .collect()
 }
 
+/// [`all_pin_endpoints`] for each placement's active unit and body style, as
+/// KiCad connects them.
+pub(crate) fn analysis_pin_endpoints(tree: &konnect_sexp::SexpNode) -> Vec<(f64, f64)> {
+    analysis_placed_pins_by_reference(tree)
+        .into_iter()
+        .flat_map(|(_, pins)| pins)
+        .map(|(p, t)| konnect_sexp::schematic::pin_endpoint(&p, t))
+        .collect()
+}
+
 /// The direction leading away from the symbol body at `(x, y)`. `None` when
 /// no pin sits there, or when stacked pins disagree about which way is out.
 pub(crate) fn pin_outward_at(tree: &konnect_sexp::SexpNode, x: f64, y: f64) -> Option<f64> {
@@ -1594,50 +1605,9 @@ pub(crate) fn add_pin_midwire_junctions(
     sch_path: &std::path::Path,
     reference: &str,
 ) -> anyhow::Result<Vec<(f64, f64)>> {
-    use konnect_sexp::geometry::{point_on_segment, points_coincident};
-    use konnect_sexp::schematic::{
-        extract_junctions, extract_lib_pins_for_unit, extract_symbol_instances, extract_wires,
-        find_lib_symbol, pin_endpoint, read_schematic,
-    };
     committed_read_fault(CommittedRead::Junctions)?;
-    let tol = 0.01;
-    let (_, tree) = read_schematic(sch_path)?;
-    let wires = extract_wires(&tree);
-    if wires.is_empty() {
-        return Ok(Vec::new());
-    }
-    let junctions = extract_junctions(&tree);
-    let lib_syms = tree
-        .find("lib_symbols")
-        .map(|n| n.find_all("symbol"))
-        .unwrap_or_default();
-    let mut to_add: Vec<(f64, f64)> = Vec::new();
-    for inst in extract_symbol_instances(&tree)
-        .iter()
-        .filter(|i| i.reference == reference)
-    {
-        let Some(sym) = find_lib_symbol(&lib_syms, inst) else {
-            continue;
-        };
-        let t = inst.pin_transform();
-        // Unit-aware for the same reason as all_pin_endpoints: this one writes
-        // to the user's file, so a phantom-pin junction is a real defect.
-        for pin in extract_lib_pins_for_unit(sym, inst.unit) {
-            let (px, py) = pin_endpoint(&pin, t);
-            let mid_wire = wires.iter().any(|w| {
-                point_on_segment(px, py, w.x1, w.y1, w.x2, w.y2, tol)
-                    && !points_coincident(px, py, w.x1, w.y1, tol)
-                    && !points_coincident(px, py, w.x2, w.y2, tol)
-            });
-            let already = junctions
-                .iter()
-                .chain(to_add.iter())
-                .any(|(jx, jy)| points_coincident(px, py, *jx, *jy, tol));
-            if mid_wire && !already {
-                to_add.push((px, py));
-            }
-        }
-    }
+    let (_, tree) = konnect_sexp::schematic::read_schematic(sch_path)?;
+    let to_add = pin_midwire_junctions(&tree, reference);
     if !to_add.is_empty() {
         let mut sch = konnect_schematic_editor::Schematic::load(sch_path)?;
         for &(x, y) in &to_add {
@@ -1646,6 +1616,60 @@ pub(crate) fn add_pin_midwire_junctions(
         sch.overwrite()?;
     }
     Ok(to_add)
+}
+
+/// Where pins of `reference` land mid-segment on a wire of `tree` with no
+/// junction there yet. Points compare in KiCad's internal units, as the
+/// electrical graph does: a pin 0.005 mm inside a wire end is mid-wire.
+pub(crate) fn pin_midwire_junctions(
+    tree: &konnect_sexp::SexpNode,
+    reference: &str,
+) -> Vec<(f64, f64)> {
+    use crate::tools::sch_connectivity::{schematic_point, wire_covers_point};
+    use konnect_sexp::schematic::{
+        extract_junctions, extract_lib_pins_for_placement, extract_symbol_instance, extract_wires,
+        find_lib_symbol, pin_endpoint,
+    };
+    let wires = extract_wires(tree);
+    if wires.is_empty() {
+        return Vec::new();
+    }
+    let junctions = extract_junctions(tree);
+    let lib_syms = tree
+        .find("lib_symbols")
+        .map(|n| n.find_all("symbol"))
+        .unwrap_or_default();
+    let mut to_add: Vec<(f64, f64)> = Vec::new();
+    for placement in tree.find_all("symbol") {
+        let Some(inst) = extract_symbol_instance(placement).filter(|i| i.reference == reference)
+        else {
+            continue;
+        };
+        let Some(sym) = find_lib_symbol(&lib_syms, &inst) else {
+            continue;
+        };
+        let t = inst.pin_transform();
+        // The placement's own unit and body style, for the same reason as
+        // all_pin_endpoints: this one writes to the user's file, so a
+        // phantom-pin junction is a real defect.
+        for pin in extract_lib_pins_for_placement(sym, placement, inst.unit) {
+            let (px, py) = pin_endpoint(&pin, t);
+            let at = schematic_point(px, py);
+            let mid_wire = wires.iter().any(|w| {
+                wire_covers_point(px, py, w)
+                    && at != schematic_point(w.x1, w.y1)
+                    && at != schematic_point(w.x2, w.y2)
+            });
+            let already = junctions
+                .iter()
+                .chain(to_add.iter())
+                .any(|&(jx, jy)| schematic_point(jx, jy) == at);
+            if mid_wire && !already {
+                to_add.push((px, py));
+            }
+        }
+    }
+    to_add
 }
 
 /// A symbol-instance property positioned in absolute sheet coordinates, with

@@ -3,6 +3,85 @@
 Konnect's tool schemas are public API. This file records intentional argument
 removals and the supported replacement workflow.
 
+## Unreleased: `add_power_symbol` refuses joins and writes once (#37)
+
+`add_power_symbol` takes a new optional `allow_join` (boolean, default
+`false`). Calls that place a symbol on a free point, or on a net that is
+unnamed or already carries the same rail, write the same file as before.
+These results change:
+
+- A symbol that would give its net a second name is refused with
+  `would_join_nets` (`nets`, `at`), and nothing is written: a local, global or
+  hierarchical label of another name, another power symbol's name, a hidden
+  power pin of another name, or a sheet pin of another name on the net.
+  Before, the symbol was written and the net silently carried two names.
+- A symbol whose junction would join two nets, as on a crossing of two
+  unconnected wires or on a pin endpoint that lies mid-wire with no junction,
+  is refused the same way. A merge with groups already named only
+  `power_net`, such as a GND symbol placed while another GND sits elsewhere
+  on the sheet, is the point of the call and is allowed. A `PWR_FLAG` names
+  no net, so every join it would make is refused, whatever the joined nets
+  are called.
+- With `allow_join: true` those calls write, and the response lists each join
+  in `joins` (`kind` `second_name`, `sheet_pin` or `merge`).
+- A sheet holding a placement whose library definition does not resolve is
+  refused with `plan_blocked` naming its reference, because its pins are
+  invisible to the check. So is a placement that the call's own definition
+  would resolve, since its pin would then name a net. With
+  `allow_join: true` the call writes and `warnings` names it.
+- A `(power)` symbol whose placed Value names the same rail, with a pin of
+  the same electrical type exactly where the new pin would land (KiCad's
+  internal units, active unit and body style), makes the call a no-op:
+  `already_present: true`,
+  `written: false`, that symbol's `reference`, `uuid` and position (`x`,
+  `y`), and the file untouched. Before, a duplicate was stacked on top.
+  The existing symbol must have the same power scope: a `(power local)`
+  symbol does not satisfy a request for a global one such as stock
+  `power:GND`, and a legacy `(power)` counts as global.
+- The check reads a power symbol's pin as KiCad connects it: on a wire end,
+  or mid-wire only through a junction dot, and a `PWR_FLAG` pin is a
+  terminal of its net. So a junction that joins a mid-span GND symbol to the
+  wire it sits on, or a flag's wire to another net, is a join. A power
+  symbol with an empty Value names nothing, but its pin is still a terminal.
+- `would_join_nets` reports in `at`, and in its message, where the new
+  symbol's pin lands, which differs from the requested point when the
+  definition's pin sits off its origin.
+- The electrical graph the analysis tools and this guard share reads a saved
+  point beyond KiCad's coordinate range where KiCad loads it, clamped to
+  +-151848.5687 mm. Before, a point past about 9.2e14 mm could overflow the
+  wire test.
+- `power_net` that is blank, holds a control character, or has leading or
+  trailing whitespace is `invalid_argument` on `power_net`. Before, it was a
+  `lib_symbol_not_found` error.
+- A `power:<name>` definition without KiCad's `(power)` marker is
+  `invalid_argument` on `power_net`, because the symbol would name no net.
+  So is a `(power)` definition with no pin in the unit and body style it is
+  placed with, because the symbol would connect to nothing.
+- A `schematic` path that is not a `.kicad_sch` file (in any letter case)
+  is `invalid_argument`.
+- `x` and `y` beyond KiCad's schematic coordinate range are
+  `invalid_argument`, checked after snapping to the grid, and so is a call
+  whose pin would land beyond it.
+- The symbol and the junction for a power pin that lands mid-wire are
+  written in one revision-checked write. A pin counts as mid-wire when it is
+  not exactly on a wire end in KiCad's internal units; within 0.01 mm of an
+  end, or of an existing dot, no longer counts as there. This also applies
+  to `add_schematic_component`, which shares the junction finder, and both
+  ignore pins of an inactive body style. A pin in the middle of a diagonal
+  wire now gets its dot too. Before, a second write added the
+  junction, so a failure between the two could leave the symbol without it.
+  A concurrent edit of the file is a `conflict`, and nothing is written.
+- Successful responses add `already_present: false`, `written: true`,
+  `joins` and `warnings` (a symbol that touches nothing; unresolved
+  placements written past with `allow_join`).
+- Every tool that reads the electrical net graph or index (netlist export,
+  the schematic analysis tools, `find_orphan_items`,
+  `rename_schematic_net_label`, `batch_add_hierarchical_labels`, mirroring)
+  now puts a label or a junction dot in the middle of a diagonal wire on
+  that wire's net, as kicad-cli 10.0.8 does. `get_net_connectivity` lists a
+  wire end on the middle of a diagonal wire in `t_junctions`. Before, only
+  horizontal and vertical wires held a point between their ends.
+
 ## Unreleased: `edit_footprint_pad` span edits, `create_footprint` pad errors (#30)
 
 `edit_footprint_pad` now edits a pad's own tokens and direct children instead
