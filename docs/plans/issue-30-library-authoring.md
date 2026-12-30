@@ -78,14 +78,14 @@ pub(crate) struct PadSpec {
 }
 pub(crate) enum PadShape {
     Circle, Rect, Oval, Trapezoid, Custom,
-    RoundRect { round_ratio: f64, chamfer: Option<Chamfer> },   // 0..=0.5
-    ChamferedRect { round_ratio: f64, chamfer: Chamfer },       // read-only token
+    RoundRect { round_ratio: Option<f64>, chamfer: Option<Chamfer> },   // 0..=0.5; None: clause absent
+    ChamferedRect { round_ratio: Option<f64>, chamfer: Chamfer },       // read-only token
 }
-pub(crate) struct Chamfer { ratio: f64, corners: Option<Corners> }
+pub(crate) struct Chamfer { ratio: Option<f64>, corners: Option<Corners> }
 pub(crate) struct Drill { hole: Hole, offset: Option<(i64, i64)> }
 pub(crate) enum Hole { Round { diameter: i64 }, Oval { width: i64, height: i64 } }
 pub(crate) enum PadFabProperty {
-    Bga, FiducialGlobal, FiducialLocal, Testpoint, Heatsink, Castellated, Mechanical,
+    Bga, FiducialGlobal, FiducialLocal, Testpoint, Heatsink, Castellated, Mechanical, PressFit,
 }
 ```
 
@@ -124,8 +124,9 @@ that only appear in Konnect-authored test text do not count.
 | `(drill D)` on an `smd` or `connect` pad | Dropped: headless `fp upgrade --force` exits 0 and writes the pad without it; a `thru_hole` control keeps it. `edit_footprint_pad` refuses `drill` on such pads | P1a (measured) |
 | Pad child order `at size rect_delta drill property layers remove_unused_layers keep_end_layers roundrect_rratio chamfer_ratio chamfer die_length solder_mask_margin solder_paste_margin solder_paste_margin_ratio clearance zone_connect thermal_bridge_width thermal_bridge_angle thermal_gap options primitives teardrops tenting uuid` | Observed: three scrambled pads (round-trip `fp upgrade --force`, exit 0) were written in this order. `net pinfunction pintype` are dropped from a footprint library; KiCad-saved boards (`drc_ownership_j1.kicad_pcb`) show them after `roundrect_rratio` and before `uuid`. `zone_layer_connections` was dropped and `padstack` not tried: unverified | P1a (measured) |
 | `chamfered_rect` as the pad shape token | Rejected: the same command refuses a footprint with an `smd chamfered_rect` pad, exit 2; `roundrect` with `chamfer_ratio` and `chamfer` is accepted | P1a (measured), for P3 |
-| `pad_prop_castellated`, `pad_prop_bga`, `pad_prop_testpoint`, `pad_prop_mechanical` | Unverified (`pad_prop_mechanical` only in `library.rs:8051` test text) | P3 |
-| `pad_prop_fiducial_glob`, `pad_prop_fiducial_loc` | Unverified | P3 |
+| `pad_prop_castellated`, `pad_prop_bga`, `pad_prop_testpoint`, `pad_prop_mechanical`, `pad_prop_pressfit` | Kept by headless KiCad 10.0.8 `fp upgrade --force` on a `thru_hole circle` pad, `pad_fab_properties_kicad10.kicad_mod`; an unknown `pad_prop_bogus` is dropped. Placement on other pad types unverified | P1c (measured), for P3 |
+| `pad_prop_fiducial_glob`, `pad_prop_fiducial_loc` | Kept, same fixture | P1c (measured), for P3 |
+| `roundrect` with no `roundrect_rratio`; `chamfer` with no `chamfer_ratio` | KiCad reads and writes them as `(roundrect_rratio 0.25)` and `(chamfer_ratio 0.2)` | P1c (measured) |
 | `chamfered_rect` with `(chamfer_ratio r) (chamfer top_left …)` | Konnect test text only (`pcb_components.rs:5103-5111`, `pcb_footprint_update.rs:5305`) | P3 |
 | Chamfer ratio capped at 0.5 | Konnect enforces `0..=0.5` (`pcb_components.rs:244-247`); KiCad's own cap unverified | P3 |
 | `chamfered_rect` also writes `roundrect_rratio` | Unverified | P3 |
@@ -374,8 +375,53 @@ their own worktree. Sizes count production and test lines together.
   table above to `from_sexp` and `to_ipc()`, move `pad_info_from_sexp` onto
   `from_sexp`, then delete `validate_pad`, `extract_pad_definitions` and the
   P1b differential test's legacy side in the same PR.
-- **Red first.** None new; the #14 placement, refresh, sync and JLCPCB
-  midpoint tests are the oracle and must pass unchanged.
+  The test call sites also include P1b's own `pad_spec_tests.rs`, whose
+  `library_footprint.rs` pad cases call `validate_supported_children` on
+  partial pads (no `at`, `size` or `layers`); they are completed into whole
+  pads, as P1b's matrix test does, because `from_sexp` refuses a missing `at`
+  before `to_ipc` can name the clause under test.
+- **Model corrections found while migrating.** Both measured with headless
+  KiCad 10.0.8 `fp upgrade --force`.
+  - KiCad keeps `(property pad_prop_pressfit)`, a token missing from
+    `PAD_FAB_PROPERTIES`, so `from_sexp` refuses a KiCad-written press-fit
+    pad. Moving the saved pad readers onto `from_sexp` would turn that into a
+    refused read, so P1c adds `PressFit` to the table (read only, like the
+    rest until P3). KiCad also keeps the other seven tokens and drops an
+    unknown one.
+  - KiCad reads a `roundrect` pad with no `roundrect_rratio` as 0.25 and a
+    chamfer with no `chamfer_ratio` as 0.2, and writes those values. The
+    model's `f64` ratios default an absent clause to 0, which the saved
+    readers would then report as a measured 0 where they report `null` today.
+    `round_ratio` and `Chamfer::ratio` become `Option<f64>`. `to_ipc` still
+    sends 0 for an absent ratio, as the live path does today; that live
+    default is a separate defect, issue #303.
+- **Not in P1c.** The saved readers' table row above lists the fabrication
+  property, but `IpcPad` has no field for it and the live reader cannot fill
+  one (the KiCad 10 proto `Pad` has none). P1c keeps the reader output shape;
+  reporting the fabrication property moves to P3 with its authoring.
+- **Behavior changes for existing callers.** Each goes in
+  `docs/API_MIGRATIONS.md`.
+  - Live placement, duplicate, array placement, `update_footprints_from_library`
+    and `update_pcb_from_schematic` live placement: every input in P1b's
+    strictness list (PR #299, Compatibility) is refused on its clause. The
+    differential shows no committed fixture hits any of them.
+  - `repair_corrupted_footprints` read library pads with
+    `extract_pad_definitions` alone, without `validate_pad`, and rebuilt each
+    pad from the typed payload, so a library pad clause the typed path cannot
+    carry (`property`, `zone_connect`, a drill offset, margins) was dropped
+    from the repaired pad. It now reports `library_pad_parse_failed` naming
+    that clause and leaves the footprint alone.
+  - The saved pad readers (`get_component_pads` file path,
+    `get_footprint_info include_pads`) refuse a pad that `from_sexp` refuses,
+    naming the clause, where they reported `null` or a default: an unknown
+    type or shape, a missing `size` or `layers`, and the strictness list.
+- **Red first.** The #14 placement, refresh, sync and JLCPCB midpoint tests
+  are the oracle and must pass unchanged. New Red tests for each behavior
+  change above: the repair refusal, a saved read of a malformed pad, a
+  press-fit pad read, and `null` for an absent ratio. Before the legacy
+  `pad_info_from_sexp` body is deleted, a characterization test compares it
+  with the `from_sexp`-based one on every pad of every committed board and
+  footprint fixture.
 - **Acceptance.** `grep -rn "extract_pad_definitions\|fn validate_pad"`
   returns nothing. The #14 chamfer readback tests in `pcb_footprint_update.rs`
   pass unchanged.
