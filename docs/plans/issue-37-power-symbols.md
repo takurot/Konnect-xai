@@ -531,6 +531,16 @@ readback, never from the request.
   KiCad's `hv_converter` demo: snapping C4 pin 2 at (149.352, 84.328)
   missed the pin. The rotation comes from the orientation rule, with `d` =
   `pin_outward_direction` for `auto`, or the named direction.
+- The pin is the one of the placed unit and body style
+  (`extract_lib_pins_for_placement` on the placement node, after
+  `resolve_placed_pin` has refused a missing or ambiguous part), and its own
+  hide flag decides the hidden-pin warning. The endpoint and the inverse
+  offset add the origin and the pin offset as KiCad loads each, in whole
+  0.0001 mm units (`pin_endpoint`), and an origin outside
+  `SCHEMATIC_COORD_LIMIT_MM` is refused (fix round 1). Known limit: the
+  other callers of `resolve_placed_pin` (`connect_pins`, `connect_to_net`,
+  `batch_add_hierarchical_labels` and the batch wiring tools) still read a
+  pin of any body style.
 - No stub wire in this slice. The symbol sits on the endpoint, as most stock
   demos draw it. A `stub_length` can be added later without breaking callers
   (Q3).

@@ -19,9 +19,16 @@ nothing is read or written. Point calls behave as below.
   `-12V` turn like `VCC`, and a ground on an up-facing pin is drawn upside
   down, clear of the part. A definition with more than one pin is
   `invalid_argument` on `power_net` for a pin anchor.
-- A missing part is `invalid_argument` on `reference`, a missing pin on
-  `pin_number`, and a reference that names two placements of one unit is
-  `ambiguous_reference`. Nothing is written.
+- The pin is read from the unit and body style the part is placed with. Its
+  endpoint adds the placement origin and the pin offset as KiCad loads each,
+  in whole 0.0001 mm units. Every tool that computes a pin endpoint now adds
+  them the same way, which changes a result only for a file holding digits
+  below 0.0001 mm. A symbol whose pin is off its origin and whose
+  origin would fall outside KiCad's coordinate range is `invalid_argument` on
+  `reference`.
+- A missing part is `invalid_argument` on `reference`, a missing pin, or one
+  only in another body style, on `pin_number`, and a reference that names two
+  placements of one unit is `ambiguous_reference`. Nothing is written.
 - A `(power)` symbol whose placed Value names the rail, with the new pin's
   electrical type and scope and a pin on the target pin's net (through a
   wire or a same-named label), makes a pin call a no-op:
