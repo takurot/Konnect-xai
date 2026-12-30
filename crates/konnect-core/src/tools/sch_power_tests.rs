@@ -579,7 +579,7 @@ pub(super) fn kicad_nets(path: &Path) -> Vec<(String, Vec<String>)> {
 
 /// The ERC violation types kicad-cli reports, sorted, without the library
 /// table findings an isolated configuration adds.
-fn kicad_erc_types(path: &Path) -> Vec<String> {
+pub(super) fn kicad_erc_types(path: &Path) -> Vec<String> {
     let output = path.with_extension("erc.json");
     std::process::Command::new(kicad_cli())
         .args(["sch", "erc", "--severity-all", "--format", "json", "-o"])
@@ -602,7 +602,7 @@ fn kicad_erc_types(path: &Path) -> Vec<String> {
 
 /// `kicad-cli sch upgrade --force` loads and saves the file; a second run
 /// must change nothing.
-fn kicad_upgrade_is_stable(path: &Path) {
+pub(super) fn kicad_upgrade_is_stable(path: &Path) {
     let copy = path.with_file_name("upgraded.kicad_sch");
     std::fs::copy(path, &copy).unwrap();
     let upgrade = || {
