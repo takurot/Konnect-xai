@@ -6,13 +6,13 @@ use super::{placed_power_symbols, PlacedPower};
 use crate::mcp::protocol::CallToolResult;
 use crate::tools::sch_connectivity::analysis_net_name;
 use crate::tools::sch_label_rename_guard::SheetNets;
-use crate::tools::sch_values::{check_schematic_coord, schematic_coord};
+use crate::tools::sch_values::{check_schematic_coord, schematic_coord, SCHEMATIC_COORD_LIMIT_MM};
 use crate::tools::sch_wiring::{ambiguous_reference_result, resolve_placed_pin};
 use crate::tools::{invalid_arg, require_str, schematic_rotation_arg};
-use konnect_sexp::geometry::{snap_point, transform_direction, transform_pin, PinTransform};
+use konnect_sexp::geometry::{round6, snap_point, transform_direction, PinTransform};
 use konnect_sexp::schematic::{
-    extract_lib_pins_for_placement, extract_symbol_instances, find_lib_symbol, pin_endpoint,
-    pin_outward_direction, SymbolInstance,
+    extract_lib_pins_for_placement, extract_symbol_instance, extract_symbol_instances,
+    find_lib_symbol, pin_endpoint, pin_outward_direction, LibPin, SymbolInstance,
 };
 use konnect_sexp::SexpNode;
 use serde_json::{json, Value};
@@ -101,7 +101,7 @@ impl PowerAnchor {
         &self,
         tree: &SexpNode,
         lib_id: &str,
-        pins: &[konnect_sexp::schematic::LibPin],
+        pins: &[LibPin],
     ) -> Result<Placing, CallToolResult> {
         let (reference, pin_number, body) = match self {
             Self::Point { x, y, rotation } => {
@@ -137,9 +137,26 @@ impl PowerAnchor {
                 ),
             ));
         };
-        let (dx, dy) = transform_pin(pin.local_x, pin.local_y, turned(rotation));
+        let (dx, dy) = pin_endpoint(pin, turned(rotation));
+        let (x, y) = (target.at.0 - dx, target.at.1 - dy);
+        // An in-range pin can need an origin out of range, which KiCad
+        // would clamp, pulling the pin off its target.
+        if [x, y]
+            .iter()
+            .any(|&v| check_schematic_coord(v, "").is_err())
+        {
+            return Err(invalid_arg(
+                "reference",
+                &format!(
+                    "the origin of {lib_id} would be at ({}, {}), outside the schematic \
+                     coordinate range of +-{SCHEMATIC_COORD_LIMIT_MM} mm; KiCad would clamp it",
+                    round6(x),
+                    round6(y)
+                ),
+            ));
+        }
         Ok(Placing {
-            at: (target.at.0 - dx, target.at.1 - dy),
+            at: (x, y),
             rotation,
             target: Some(target),
         })
@@ -201,26 +218,28 @@ impl PinTarget {
             .find("lib_symbols")
             .map(|node| node.find_all("symbol"))
             .unwrap_or_default();
-        let (pin, t) =
-            resolve_placed_pin(&instances, &library, reference, pin_number).map_err(|error| {
-                ambiguous_reference_result(&error)
-                    .unwrap_or_else(|| invalid_arg("pin_number", &error.to_string()))
-            })?;
+        resolve_placed_pin(&instances, &library, reference, pin_number).map_err(|error| {
+            ambiguous_reference_result(&error)
+                .unwrap_or_else(|| invalid_arg("pin_number", &error.to_string()))
+        })?;
+        let Some((pin, t)) = active_pin(tree, &library, reference, pin_number) else {
+            return Err(invalid_arg(
+                "pin_number",
+                &format!(
+                    "pin '{pin_number}' of {reference} is not in the body style it is placed with"
+                ),
+            ));
+        };
         let body = body.unwrap_or_else(|| pin_outward_direction(&pin, t));
         let direction = BODY_DIRECTIONS
             .iter()
             .find(|(_, angle)| *angle == Some(body))
             .map_or("right", |(name, _)| name);
-        let hidden = instances
-            .iter()
-            .filter(named)
-            .filter_map(|instance| find_lib_symbol(&library, instance))
-            .any(|definition| pin_hidden(definition, pin_number));
         Ok(Self {
             at: pin_endpoint(&pin, t),
             body,
             direction,
-            hidden,
+            hidden: pin.hidden,
             name: format!("{reference} pin {pin_number}"),
         })
     }
@@ -247,7 +266,7 @@ fn turned(rotation: f64) -> PinTransform {
 
 /// The pins `definition` puts on the sheet in unit 1, body style 1, which is
 /// how `add_power_symbol` places it.
-pub(super) fn placed_pins(definition: &SexpNode) -> Vec<konnect_sexp::schematic::LibPin> {
+pub(super) fn placed_pins(definition: &SexpNode) -> Vec<LibPin> {
     let placement = SexpNode::List(vec![SexpNode::Atom("symbol".to_owned())]);
     extract_lib_pins_for_placement(definition, &placement, 1)
 }
@@ -276,32 +295,25 @@ fn body_direction(args: &Value) -> Result<Option<f64>, CallToolResult> {
         })
 }
 
-/// Whether the pin numbered `number` is hidden in `definition`, by the
-/// `(hide yes)` field of KiCad 10 or the bare `hide` flag of older files.
-fn pin_hidden(definition: &SexpNode, number: &str) -> bool {
-    definition
-        .children()
-        .unwrap_or_default()
-        .iter()
-        .any(|child| match child.head() {
-            Some("pin") => {
-                child
-                    .find("number")
-                    .and_then(|n| n.get(1))
-                    .and_then(SexpNode::as_str)
-                    == Some(number)
-                    && child.find_str("hide").map_or_else(
-                        || {
-                            child.children().is_some_and(|fields| {
-                                fields.iter().skip(3).any(|f| f.as_str() == Some("hide"))
-                            })
-                        },
-                        |value| value == "yes",
-                    )
-            }
-            Some("symbol") => pin_hidden(child, number),
-            _ => false,
-        })
+/// The pin numbered `pin_number` in the unit and body style a placement of
+/// `reference` is drawn with, and the transform placing it. Ambiguity and a
+/// missing part are refused before this by `resolve_placed_pin`.
+fn active_pin(
+    tree: &SexpNode,
+    library: &[&SexpNode],
+    reference: &str,
+    pin_number: &str,
+) -> Option<(LibPin, PinTransform)> {
+    tree.find_all("symbol").into_iter().find_map(|placement| {
+        let instance = extract_symbol_instance(placement).filter(|instance| {
+            instance.reference == reference || instance.uuid.as_deref() == Some(reference)
+        })?;
+        let definition = find_lib_symbol(library, &instance)?;
+        extract_lib_pins_for_placement(definition, placement, instance.unit)
+            .into_iter()
+            .find(|pin| pin.number == pin_number)
+            .map(|pin| (pin, instance.pin_transform()))
+    })
 }
 
 /// A `(power)` symbol already on the target pin's net in the file as read,

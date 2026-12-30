@@ -947,21 +947,10 @@ pub fn extract_legacy_power_pin_labels(tree: &SexpNode) -> Vec<Label> {
         }
         let style = symbol_body_style(placement);
         visit_unit_pin_nodes(symbol, instance.unit, Some(style), &mut |node| {
-            let hidden = node.find_str("hide").map_or_else(
-                || {
-                    node.children().is_some_and(|fields| {
-                        fields
-                            .iter()
-                            .skip(3)
-                            .any(|field| field.as_str() == Some("hide"))
-                    })
-                },
-                |value| value == "yes",
-            );
-            if !hidden || node.get(1).and_then(SexpNode::as_str) != Some("power_in") {
-                return;
-            }
-            let Some(pin) = parse_lib_pin(node).filter(|pin| !pin.name.is_empty()) else {
+            let Some(pin) = parse_lib_pin(node)
+                .filter(|pin| pin.hidden && pin.electrical_type == "power_in")
+                .filter(|pin| !pin.name.is_empty())
+            else {
                 return;
             };
             let (x, y) = pin_endpoint(&pin, instance.pin_transform());
@@ -992,6 +981,8 @@ pub struct LibPin {
     pub local_y: f64,
     pub rotation: f64,
     pub length: f64,
+    /// `(hide yes)` in KiCad 10, or the bare `hide` flag of older files.
+    pub hidden: bool,
 }
 
 /// Parse pins from a library symbol definition node.
@@ -1116,6 +1107,17 @@ fn parse_lib_pin(node: &SexpNode) -> Option<LibPin> {
         .and_then(|n| n.as_str())
         .unwrap_or("")
         .to_string();
+    let hidden = node.find_str("hide").map_or_else(
+        || {
+            node.children().is_some_and(|fields| {
+                fields
+                    .iter()
+                    .skip(3)
+                    .any(|field| field.as_str() == Some("hide"))
+            })
+        },
+        |value| value == "yes",
+    );
     Some(LibPin {
         number,
         name,
@@ -1124,6 +1126,7 @@ fn parse_lib_pin(node: &SexpNode) -> Option<LibPin> {
         local_y: y,
         rotation,
         length,
+        hidden,
     })
 }
 
@@ -1137,7 +1140,21 @@ pub fn pin_endpoint(pin: &LibPin, t: PinTransform) -> (f64, f64) {
     // KiCAD actually joins wires (eeschema's ERC reports pin positions at the
     // (at) point, and pin tips land exactly on the body outline only after
     // adding length — verified against Device:R in the KiCAD 10 libraries).
-    transform_pin(pin.local_x, pin.local_y, t)
+    //
+    // KiCad loads the placement origin and the pin offset as separate
+    // 0.0001 mm integers and adds those, so each is rounded before the sum:
+    // an origin of 100.00004 and an offset of 2.54004 put the pin at 102.54.
+    let t = PinTransform {
+        comp_x: kicad_unit(t.comp_x),
+        comp_y: kicad_unit(t.comp_y),
+        ..t
+    };
+    transform_pin(kicad_unit(pin.local_x), kicad_unit(pin.local_y), t)
+}
+
+/// A schematic length as KiCad loads it, in whole 0.0001 mm units.
+fn kicad_unit(mm: f64) -> f64 {
+    (mm * 10_000.0).round() / 10_000.0
 }
 
 /// The on-screen direction leading *away* from the symbol body at this pin —
@@ -1627,6 +1644,7 @@ mod pin_endpoint_tests {
             local_y,
             rotation,
             length: 1.27,
+            hidden: false,
         }
     }
 
@@ -1938,6 +1956,7 @@ mod pin_label_rotation_tests {
             local_y: -10.0 * rad.sin(),
             rotation: angle,
             length: 2.54,
+            hidden: false,
         }
     }
 

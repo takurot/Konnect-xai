@@ -381,8 +381,11 @@ const BODY_STYLES_DEF: &str = "\t\t(symbol \"Dev:DS\"\n\
 
 /// `Dev:DS` placed at (152.4, 101.6) with body style 2.
 fn second_body_style() -> (tempfile::TempDir, PathBuf) {
-    let placed = part("Dev:DS", "U1", "DS", 152.4, 101.6)
-        .replacen("(unit 1) (uuid", "(unit 1) (body_style 2) (uuid", 1);
+    let placed = part("Dev:DS", "U1", "DS", 152.4, 101.6).replacen(
+        "(unit 1) (uuid",
+        "(unit 1) (body_style 2) (uuid",
+        1,
+    );
     fixture(&sheet_with(BODY_STYLES_DEF, &[placed]))
 }
 
