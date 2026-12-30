@@ -634,7 +634,7 @@ mod tests {
         let document = client.find_open_board(&board).unwrap();
         assert_eq!(client.get_open_documents().unwrap(), vec![document.clone()]);
         let source = std::fs::read_to_string(library).unwrap();
-        let pads = super::super::pcb_components::extract_pad_definitions(&source).unwrap();
+        let pads = super::super::pad_spec::ipc_pad_definitions(&source).unwrap();
         let graphics = super::super::pcb_components::extract_graphic_definitions(&source).unwrap();
         let fields = super::super::pcb_components::extract_field_placement(&source).unwrap();
         let mut creates = Vec::new();
@@ -665,7 +665,7 @@ mod tests {
                 "Resistor_SMD:R_0805_2012Metric",
                 "R1",
                 "10k",
-                &super::super::pcb_components::extract_pad_definitions(&centered).unwrap(),
+                &super::super::pad_spec::ipc_pad_definitions(&centered).unwrap(),
                 &super::super::pcb_components::extract_graphic_definitions(&centered).unwrap(),
                 &super::super::pcb_components::extract_field_placement(&centered).unwrap(),
                 80.0,

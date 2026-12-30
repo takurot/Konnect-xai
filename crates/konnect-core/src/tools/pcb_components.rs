@@ -8,6 +8,7 @@ use crate::mcp::protocol::CallToolResult;
 use crate::tool;
 use crate::tools::board_source::{self, BoardSource};
 use crate::tools::library::{footprint_lib_nickname_for_dir, is_lib_id, resolve_footprint_path};
+use crate::tools::pad_spec::{ipc_pad_definitions, saved_pad_info};
 use crate::tools::pcb_board::{attempt_ipc_write, BoardWrite};
 use crate::tools::pcb_saved_reads;
 use crate::tools::placement_value;
@@ -215,123 +216,6 @@ fn prepare_footprint_source(
     prepared.insert_str(layer_end, &format!("\n\t{}", format_at(x, y, rotation)));
     konnect_sexp::parse_sexp(&prepared).context("prepared footprint is not valid S-expression")?;
     Ok(prepared)
-}
-
-pub(crate) fn extract_pad_definitions(
-    source: &str,
-) -> anyhow::Result<Vec<konnect_ipc::IpcPadDefinition>> {
-    let footprint = konnect_sexp::parse_sexp(source)?;
-    footprint
-        .find_all("pad")
-        .into_iter()
-        .map(|pad| {
-            let required = |index: usize, label: &str| {
-                pad.get(index)
-                    .and_then(konnect_sexp::SexpNode::as_str)
-                    .ok_or_else(|| anyhow::anyhow!("footprint pad is missing {label}"))
-            };
-            let shape = required(3, "shape")?.to_string();
-            if !matches!(
-                shape.as_str(),
-                "circle" | "rect" | "oval" | "roundrect" | "chamfered_rect"
-            ) {
-                anyhow::bail!("pad shape '{shape}' is not supported by typed IPC placement");
-            }
-            let chamfered_corners = pad_chamfer_corners(pad)?;
-            let chamfer_ratio = match pad.find("chamfer_ratio") {
-                Some(clause) => {
-                    let ratio = clause.get_f64(1).context("pad chamfer_ratio is invalid")?;
-                    if !ratio.is_finite() || !(0.0..=0.5).contains(&ratio) {
-                        anyhow::bail!("pad chamfer_ratio must be finite and between 0 and 0.5");
-                    }
-                    ratio
-                }
-                None => 0.0,
-            };
-            if (chamfered_corners.is_some() || chamfer_ratio != 0.0)
-                && !matches!(shape.as_str(), "roundrect" | "chamfered_rect")
-            {
-                anyhow::bail!("pad shape '{shape}' cannot carry chamfer geometry");
-            }
-            let at = pad
-                .find("at")
-                .context("footprint pad is missing its position")?;
-            let size = pad
-                .find("size")
-                .context("footprint pad is missing its size")?;
-            let layers = pad
-                .find("layers")
-                .context("footprint pad is missing its layer set")?
-                .children()
-                .unwrap_or_default()
-                .iter()
-                .skip(1)
-                .filter_map(konnect_sexp::SexpNode::as_str)
-                .map(str::to_string)
-                .collect();
-            let (drill_x, drill_y, drill_oval) = match pad.find("drill") {
-                Some(drill)
-                    if drill.get(1).and_then(konnect_sexp::SexpNode::as_str) == Some("oval") =>
-                {
-                    (
-                        drill.get_f64(2),
-                        drill.get_f64(3).or_else(|| drill.get_f64(2)),
-                        true,
-                    )
-                }
-                Some(drill) => (
-                    drill.get_f64(1),
-                    drill.get_f64(2).or_else(|| drill.get_f64(1)),
-                    false,
-                ),
-                None => (None, None, false),
-            };
-            Ok(konnect_ipc::IpcPadDefinition {
-                number: required(1, "number")?.to_string(),
-                pad_type: required(2, "type")?.to_string(),
-                shape,
-                x: at
-                    .get_f64(1)
-                    .context("footprint pad has an invalid X position")?,
-                y: at
-                    .get_f64(2)
-                    .context("footprint pad has an invalid Y position")?,
-                rotation: at.get_f64(3).unwrap_or(0.0),
-                size_x: size
-                    .get_f64(1)
-                    .context("footprint pad has an invalid width")?,
-                size_y: size
-                    .get_f64(2)
-                    .context("footprint pad has an invalid height")?,
-                drill_x,
-                drill_y,
-                drill_oval,
-                layers,
-                roundrect_ratio: pad.find_f64("roundrect_rratio").unwrap_or(0.0),
-                chamfer_ratio,
-                chamfered_corners,
-            })
-        })
-        .collect()
-}
-
-fn pad_chamfer_corners(
-    pad: &konnect_sexp::SexpNode,
-) -> anyhow::Result<Option<konnect_ipc::IpcChamferCorners>> {
-    let Some(clause) = pad.find("chamfer") else {
-        return Ok(None);
-    };
-    let mut corners = konnect_ipc::IpcChamferCorners::default();
-    for corner in clause.children().unwrap_or_default().iter().skip(1) {
-        match corner.as_str() {
-            Some("top_left") => corners.top_left = true,
-            Some("top_right") => corners.top_right = true,
-            Some("bottom_left") => corners.bottom_left = true,
-            Some("bottom_right") => corners.bottom_right = true,
-            _ => anyhow::bail!("pad chamfer contains an unsupported corner"),
-        }
-    }
-    Ok(Some(corners))
 }
 
 fn validate_live_library(source: &str, lib_id: &str, reference: &str) -> anyhow::Result<()> {
@@ -983,7 +867,7 @@ impl PreparedFootprintPlacement {
         let ipc = (|| -> anyhow::Result<_> {
             validate_live_library(source, lib_id, reference)?;
             Ok(PreparedIpcFootprint {
-                pads: extract_pad_definitions(&prepared)?,
+                pads: ipc_pad_definitions(&prepared)?,
                 graphics: extract_graphic_definitions(&prepared)?,
                 fields: extract_field_placement(&prepared)?,
             })
@@ -3330,7 +3214,7 @@ async fn handle_repair_corrupted_footprints(
                         continue;
                     }
                 };
-                let pads = match extract_pad_definitions(&source) {
+                let pads = match ipc_pad_definitions(&source) {
                     Ok(pads) => pads,
                     Err(error) => {
                         diagnostics.push(json!({
@@ -3649,137 +3533,6 @@ fn saved_pad_count(board_path: &std::path::Path, reference: &str) -> Option<usiz
         .map(|fp| fp.find_all("pad").len())
 }
 
-fn file_pad_drill(pad: &konnect_sexp::SexpNode) -> Option<konnect_ipc::IpcPadDrill> {
-    let drill = pad.find("drill")?;
-    let oval = drill.get(1).and_then(konnect_sexp::SexpNode::as_str) == Some("oval");
-    let first = if oval { 2 } else { 1 };
-    let x = drill.get_f64(first)?;
-    let y = drill.get_f64(first + 1).unwrap_or(x);
-    Some(konnect_ipc::IpcPadDrill {
-        shape: Some(if oval { "oval" } else { "circle" }.to_string()),
-        size: Some(konnect_ipc::IpcVector2 { x, y }),
-        // The serialized pad drill does not independently name a layer span.
-        // Do not turn the pad's wildcard/copper layer list into measured drill
-        // endpoints; live IPC provides those when KiCad exposes them.
-        start_layer: None,
-        end_layer: None,
-    })
-}
-
-/// Parse the geometry KiCad saved for one pad and express it in the same typed
-/// shape returned by the live IPC path.
-///
-/// `x`, `y`, and `rotation_deg` are already in the caller's declared coordinate
-/// space: board-space for `get_component_pads`, footprint-local for library
-/// inspection.  Keeping this serializer shared prevents the two file readers
-/// from drifting as new native pad fields are exposed.
-pub(crate) fn pad_info_from_sexp(
-    pad: &konnect_sexp::SexpNode,
-    x: f64,
-    y: f64,
-    rotation_deg: f64,
-    net: String,
-) -> anyhow::Result<konnect_ipc::IpcPad> {
-    let number = pad
-        .get(1)
-        .and_then(konnect_sexp::SexpNode::as_str)
-        .context("pad has no readable number")?
-        .to_string();
-    let pad_type = pad
-        .get(2)
-        .and_then(konnect_sexp::SexpNode::as_str)
-        .and_then(|kind| {
-            match kind {
-                "thru_hole" => Some("thru_hole"),
-                "smd" => Some("smd"),
-                "connect" => Some("edge_connector"),
-                "np_thru_hole" => Some("np_thru_hole"),
-                _ => None,
-            }
-            .map(str::to_string)
-        });
-    let mut shape = pad
-        .get(3)
-        .and_then(konnect_sexp::SexpNode::as_str)
-        .and_then(|shape| {
-            matches!(
-                shape,
-                "circle"
-                    | "rect"
-                    | "oval"
-                    | "trapezoid"
-                    | "roundrect"
-                    | "chamfered_rect"
-                    | "custom"
-            )
-            .then(|| shape.to_string())
-        });
-    let size = pad.find("size").and_then(|size| {
-        Some(konnect_ipc::IpcVector2 {
-            x: size.get_f64(1)?,
-            y: size.get_f64(2)?,
-        })
-    });
-    let layers: Vec<String> = pad
-        .find("layers")
-        .and_then(konnect_sexp::SexpNode::children)
-        .unwrap_or_default()
-        .iter()
-        .skip(1)
-        .filter_map(konnect_sexp::SexpNode::as_str)
-        .map(str::to_string)
-        .collect();
-    let offset = pad
-        .find("drill")
-        .and_then(|drill| drill.find("offset"))
-        .and_then(|offset| {
-            Some(konnect_ipc::IpcVector2 {
-                x: offset.get_f64(1)?,
-                y: offset.get_f64(2)?,
-            })
-        });
-    let corner_rounding_ratio = pad
-        .find("roundrect_rratio")
-        .and_then(|node| node.get_f64(1));
-    let chamfer_ratio = pad.find("chamfer_ratio").and_then(|node| node.get_f64(1));
-    let chamfered_corners = pad_chamfer_corners(pad)?;
-    if shape.as_deref() == Some("roundrect") && chamfered_corners.is_some() {
-        shape = Some("chamfered_rect".to_string());
-    }
-    let copper_layers = layers
-        .iter()
-        .filter(|layer| layer.as_str() == "*.Cu" || layer.ends_with(".Cu"))
-        .map(|layer| konnect_ipc::IpcPadLayerGeometry {
-            layer: layer.clone(),
-            shape: shape.clone(),
-            size: size.clone(),
-            offset: offset.clone(),
-            corner_rounding_ratio,
-            chamfer_ratio,
-            chamfered_corners: chamfered_corners.clone(),
-        })
-        .collect();
-    let uuid = pad
-        .find_str("uuid")
-        .filter(|uuid| !uuid.is_empty())
-        .map(str::to_string);
-
-    Ok(konnect_ipc::IpcPad {
-        uuid,
-        number,
-        x,
-        y,
-        net,
-        layers,
-        pad_type,
-        rotation_deg: Some(rotation_deg),
-        shape,
-        size,
-        drill: file_pad_drill(pad),
-        copper_layers,
-    })
-}
-
 async fn handle_get_component_pads(
     args: &serde_json::Value,
     ctx: &ToolContext,
@@ -3928,7 +3681,7 @@ async fn handle_get_component_pads(
         // angle here. Unlike a library footprint, adding the footprint
         // angle again would double-rotate the reported geometry.
         let rotation_deg = pad_at.get_f64(3).unwrap_or(0.0);
-        let pad_info = match pad_info_from_sexp(
+        let pad_info = match saved_pad_info(
             pad,
             board_x,
             board_y,
@@ -4179,7 +3932,7 @@ async fn handle_place_array(
                 Ok(prepared) => prepared,
                 Err(error) => return Ok(CallToolResult::error(error.to_string())),
             };
-            let pads = match extract_pad_definitions(&prepared) {
+            let pads = match ipc_pad_definitions(&prepared) {
                 Ok(pads) => pads,
                 Err(error) => return Ok(CallToolResult::error(error.to_string())),
             };
@@ -4377,7 +4130,7 @@ async fn handle_duplicate_component(
     let fp_value = src.value.clone();
     let fp_layer = src.layer.clone();
     let fp_rotation = src.rotation;
-    let pads = match extract_pad_definitions(&prepared) {
+    let pads = match ipc_pad_definitions(&prepared) {
         Ok(pads) => pads,
         Err(error) => return Ok(CallToolResult::error(error.to_string())),
     };
@@ -4675,7 +4428,7 @@ mod tests {
             "Resistor_SMD:R_0805_2012Metric",
             "R1",
             "custom source value",
-            &extract_pad_definitions(&library_footprint()).unwrap(),
+            &ipc_pad_definitions(&library_footprint()).unwrap(),
             &[],
             &Default::default(),
             10.0,
@@ -5147,7 +4900,7 @@ mod tests {
             (pad "2" thru_hole circle (at 0 0) (size 2 2) (drill 0.7) (layers "*.Cu"))
             (pad "3" smd roundrect (at 0 0) (size 1 1) (layers "F.Cu")
                 (roundrect_rratio 0.25) (chamfer_ratio 0.3) (chamfer top_right bottom_left)))"#;
-        let pads = extract_pad_definitions(source).unwrap();
+        let pads = ipc_pad_definitions(source).unwrap();
         assert_eq!(
             (pads[0].drill_x, pads[0].drill_y, pads[0].drill_oval),
             (Some(0.5), Some(0.8), true)
@@ -5752,7 +5505,7 @@ mod tests {
         assert!(prepared.contains("(at 12.5 8.25 90)"));
         assert!(prepared.contains("(pad \"1\""));
         assert!(prepared.contains("(layers \"F.Cu\" \"F.Paste\" \"F.Mask\")"));
-        let pads = extract_pad_definitions(&prepared).unwrap();
+        let pads = ipc_pad_definitions(&prepared).unwrap();
         assert_eq!(pads.len(), 1);
         assert_eq!(pads[0].number, "1");
         assert_eq!(pads[0].shape, "roundrect");
@@ -5911,7 +5664,7 @@ mod tests {
         let source = r#"(footprint "F" (layer "F.Cu")
             (pad "1" smd chamfered_rect (at 0 0) (size 2 1)
                 (layers "F.Cu") (chamfer_ratio 0.2) (chamfer top_left bottom_right)))"#;
-        let pads = extract_pad_definitions(source).unwrap();
+        let pads = ipc_pad_definitions(source).unwrap();
         let item = KiCadIpcClient::build_footprint_item(
             "L:F",
             "U1",
@@ -6107,7 +5860,7 @@ mod tests {
             include_str!("../../tests/fixtures/custom_pads_vqfn20_kicad10.kicad_mod"),
             include_str!("../../tests/fixtures/custom_pads_texas_rje0020a_kicad10.kicad_mod"),
         ] {
-            let error = extract_pad_definitions(source).unwrap_err().to_string();
+            let error = ipc_pad_definitions(source).unwrap_err().to_string();
             assert!(error.contains("'custom'"), "{error}");
         }
     }
@@ -9340,8 +9093,8 @@ mod pad_net_shape_tests {
     #[tokio::test]
     async fn kicad_10_pads_report_their_net_names() {
         let pads = pads_of(&board_with_pads(
-            "\t\t(pad \"1\" smd rect (at -1 0) (size 1 1) (net \"GND\"))\n\
-             \t\t(pad \"2\" smd rect (at 1 0) (size 1 1) (net \"VCC\"))\n",
+            "\t\t(pad \"1\" smd rect (at -1 0) (size 1 1) (layers \"F.Cu\") (net \"GND\"))\n\
+             \t\t(pad \"2\" smd rect (at 1 0) (size 1 1) (layers \"F.Cu\") (net \"VCC\"))\n",
         ))
         .await;
         assert_eq!(pads["pads"][0]["net"], json!("GND"));
@@ -9351,8 +9104,8 @@ mod pad_net_shape_tests {
     #[tokio::test]
     async fn legacy_pads_still_report_their_net_names() {
         let pads = pads_of(&board_with_pads(
-            "\t\t(pad \"1\" smd rect (at -1 0) (size 1 1) (net 1 \"GND\"))\n\
-             \t\t(pad \"2\" smd rect (at 1 0) (size 1 1) (net 2 \"VCC\"))\n",
+            "\t\t(pad \"1\" smd rect (at -1 0) (size 1 1) (layers \"F.Cu\") (net 1 \"GND\"))\n\
+             \t\t(pad \"2\" smd rect (at 1 0) (size 1 1) (layers \"F.Cu\") (net 2 \"VCC\"))\n",
         ))
         .await;
         assert_eq!(pads["pads"][0]["net"], json!("GND"));
@@ -9365,7 +9118,7 @@ mod pad_net_shape_tests {
     #[tokio::test]
     async fn a_pad_with_no_net_node_reports_an_empty_name() {
         let pads = pads_of(&board_with_pads(
-            "\t\t(pad \"1\" smd rect (at -1 0) (size 1 1))\n",
+            "\t\t(pad \"1\" smd rect (at -1 0) (size 1 1) (layers \"F.Cu\"))\n",
         ))
         .await;
         assert_eq!(pads["pads"][0]["net"], json!(""));
@@ -9377,8 +9130,8 @@ mod pad_net_shape_tests {
     #[tokio::test]
     async fn a_net_node_we_cannot_read_reports_null_not_empty() {
         let pads = pads_of(&board_with_pads(
-            "\t\t(pad \"1\" smd rect (at -1 0) (size 1 1) (net 1))\n\
-             \t\t(pad \"2\" smd rect (at 1 0) (size 1 1) (net))\n",
+            "\t\t(pad \"1\" smd rect (at -1 0) (size 1 1) (layers \"F.Cu\") (net 1))\n\
+             \t\t(pad \"2\" smd rect (at 1 0) (size 1 1) (layers \"F.Cu\") (net))\n",
         ))
         .await;
         assert_eq!(pads["pads"][0]["net"], serde_json::Value::Null);
@@ -9390,7 +9143,7 @@ mod pad_net_shape_tests {
     #[tokio::test]
     async fn the_unconnected_pseudo_net_reports_an_empty_name() {
         let pads = pads_of(&board_with_pads(
-            "\t\t(pad \"1\" smd rect (at -1 0) (size 1 1) (net 0 \"\"))\n",
+            "\t\t(pad \"1\" smd rect (at -1 0) (size 1 1) (layers \"F.Cu\") (net 0 \"\"))\n",
         ))
         .await;
         assert_eq!(pads["pads"][0]["net"], json!(""));

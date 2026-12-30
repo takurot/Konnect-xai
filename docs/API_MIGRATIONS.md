@@ -3,6 +3,42 @@
 Konnect's tool schemas are public API. This file records intentional argument
 removals and the supported replacement workflow.
 
+## Unreleased: one pad model for live placement and saved pad reads (#30)
+
+Live footprint placement and the saved pad readers now read each pad through
+one model (`PadSpec`). Every pad in the committed KiCad 10 board and footprint
+fixtures (246 pads) reads as before, and the live payload is unchanged for
+every fixture pad it placed before. These results change, each only for pad
+text KiCad does not write, except where noted:
+
+- `place_component` (live), `duplicate_component`, `place_array`,
+  `update_footprints_from_library` and `update_pcb_from_schematic` (live
+  placement) refuse a library pad with any of the following, naming its
+  clause, and change nothing. Before, each was read with a default or a guess:
+  a non-number rotation, `roundrect_rratio` or drill (read as 0 or no hole);
+  a round drill with two unequal numbers such as `(drill 1 2)` (sent as a
+  1 x 2 round hole); a repeated pad clause (the first was used); an unknown
+  pad type (sent as SMD); `roundrect_rratio` on a shape that is not rounded; a
+  size or drill that rounds to 0 nm; an unknown fabrication property or zone
+  connection; a layer list with a nested or blank entry, or no entries; a
+  clause with more arguments than KiCad writes, such as `(size 1 2 3)` or
+  `(at 0 0 90 1)`; and a chamfer that names a corner twice.
+- `repair_corrupted_footprints` reports `library_pad_parse_failed` naming the
+  clause, and leaves that footprint alone, when a library pad carries a clause
+  the typed rebuild cannot carry: `property` (fabrication property),
+  `zone_connect`, a drill offset, mask or paste margins, `clearance`, or
+  another unsupported clause. KiCad writes these. Before, the repair rebuilt
+  the pad without the clause, so the repaired pad lost it.
+- `get_component_pads` (saved-board fallback) and `get_footprint_info` with
+  `include_pads` refuse a pad that the model refuses, with
+  `Could not read pad '<number>' …` naming the problem. Before, an unknown pad
+  type reported `pad_type: null`, a missing `size` reported `size: null`, a
+  missing layer list reported no layers, and the cases in the first item were
+  reported with the same defaults.
+- A KiCad 10 press-fit pad, `(property pad_prop_pressfit)`, is read. KiCad
+  10.0.8 keeps that token; the model did not know it. Live placement still
+  refuses every fabrication property by clause name.
+
 ## Unreleased: `add_power_symbol` refuses joins, writes once, and takes a pin (#37)
 
 `add_power_symbol` takes a pin anchor: `reference` (or a placement uuid) and

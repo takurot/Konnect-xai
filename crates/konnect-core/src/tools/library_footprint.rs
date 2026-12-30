@@ -164,7 +164,10 @@ pub(crate) fn validate_supported_children(root: &konnect_sexp::SexpNode) -> Resu
             }
         }
         match tag {
-            "pad" => validate_pad(child)?,
+            "pad" => {
+                let (spec, unmodelled) = super::pad_spec::PadSpec::from_sexp(child)?;
+                spec.to_ipc(&unmodelled)?;
+            }
             "fp_line" | "fp_rect" | "fp_circle" | "fp_arc" | "fp_poly" => {
                 validate_graphic(child, tag)?
             }
@@ -411,54 +414,6 @@ fn validate_graphic(graphic: &konnect_sexp::SexpNode, kind: &str) -> Result<()> 
                 bail!("fp_poly contains a non-xy point");
             }
             _ => {}
-        }
-    }
-    Ok(())
-}
-
-pub(super) fn validate_pad(pad: &konnect_sexp::SexpNode) -> Result<()> {
-    let shape = pad
-        .get(3)
-        .and_then(konnect_sexp::SexpNode::as_str)
-        .context("footprint pad is missing its shape")?;
-    if !matches!(
-        shape,
-        "circle" | "rect" | "oval" | "roundrect" | "chamfered_rect"
-    ) {
-        bail!("pad shape '{shape}' is not supported by typed IPC footprint rebuild");
-    }
-    for child in pad.children().unwrap_or_default().iter().skip(4) {
-        let Some(tag) = child.head() else {
-            continue;
-        };
-        if !matches!(
-            tag,
-            "at" | "size"
-                | "layers"
-                | "drill"
-                | "roundrect_rratio"
-                | "chamfer_ratio"
-                | "chamfer"
-                | "uuid"
-                | "tstamp"
-                | "remove_unused_layers"
-        ) {
-            bail!("pad clause '{tag}' is not supported by typed IPC footprint rebuild");
-        }
-        if tag == "remove_unused_layers" {
-            // The typed rebuild always keeps unused layers (`UlrKeep`), so a
-            // pad that actually removes them cannot be rebuilt losslessly.
-            let value = child.get(1).and_then(konnect_sexp::SexpNode::as_str);
-            if value != Some("no") {
-                bail!("pad 'remove_unused_layers yes' is not supported by typed IPC footprint rebuild");
-            }
-        }
-        if tag == "drill" {
-            for nested in child.children().unwrap_or_default().iter().skip(1) {
-                if nested.head().is_some() {
-                    bail!("nested drill clauses are not supported by typed IPC footprint rebuild");
-                }
-            }
         }
     }
     Ok(())
@@ -1962,34 +1917,41 @@ mod refusal_tests {
             );
         }
         assert_refused(
-            pad("smd trapezoid (at 0 0)"),
+            pad("smd trapezoid (at 0 0) (size 1 1) (layers \"F.Cu\")"),
             "pad shape 'trapezoid' is not supported",
         );
         assert_refused(pad("smd"), "missing its shape");
         assert_refused(
-            pad("smd rect (at 0 0) (solder_mask_margin 0.1)"),
+            pad("smd rect (at 0 0) (size 1 1) (layers \"F.Cu\") (solder_mask_margin 0.1)"),
             "pad clause 'solder_mask_margin' is not supported",
         );
     }
 
+    const THT: &str = "thru_hole circle (at 0 0) (size 2 2) (drill 0.8) (layers \"*.Cu\")";
+
     #[test]
     fn pads_that_remove_unused_layers_or_nest_drills_are_refused() {
-        assert!(pad("thru_hole circle (remove_unused_layers no)").is_ok());
+        assert!(pad(&format!("{THT} (remove_unused_layers no)")).is_ok());
         assert_refused(
-            pad("thru_hole circle (remove_unused_layers yes)"),
+            pad(&format!("{THT} (remove_unused_layers yes)")),
             "remove_unused_layers yes' is not supported",
         );
         assert_refused(
-            pad("thru_hole circle (remove_unused_layers)"),
+            pad(&format!("{THT} (remove_unused_layers)")),
             "remove_unused_layers yes' is not supported",
         );
-        assert!(pad("thru_hole circle (drill 0.8)").is_ok());
-        assert!(pad("thru_hole oval (drill oval 0.8 1.2)").is_ok());
+        assert!(pad(THT).is_ok());
+        assert!(
+            pad("thru_hole oval (at 0 0) (size 2 2) (drill oval 0.8 1.2) (layers \"*.Cu\")")
+                .is_ok()
+        );
         assert_refused(
-            pad("thru_hole circle (drill (offset 0.1 0))"),
+            pad(
+                "thru_hole circle (at 0 0) (size 2 2) (drill 0.8 (offset 0.1 0)) (layers \"*.Cu\")",
+            ),
             "nested drill clauses are not supported",
         );
-        assert!(pad("smd rect stray_atom (at 0 0)").is_ok());
+        assert!(pad("smd rect stray_atom (at 0 0) (size 1 1) (layers \"F.Cu\")").is_ok());
     }
 
     #[test]

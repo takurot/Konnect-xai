@@ -1,9 +1,7 @@
-use super::library_footprint::validate_pad;
 use super::pad_spec::{
     PadFabProperty, PadKind, PadShape, PadSpec, PadZoneConnect, CHAMFER_CORNERS,
     PAD_FAB_PROPERTIES, PAD_KINDS, PAD_SHAPES, PAD_ZONE_CONNECTS,
 };
-use super::pcb_components::extract_pad_definitions;
 use konnect_sexp::parse_sexp;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -12,26 +10,6 @@ use std::path::{Path, PathBuf};
 enum Outcome {
     Placed(String),
     Refused { clause: String, message: String },
-}
-
-/// `validate_pad` then `extract_pad_definitions`, the two checks the live
-/// placement path runs on a library pad today.
-fn legacy(pad_text: &str) -> Outcome {
-    let node = parse_sexp(pad_text).unwrap();
-    let result = validate_pad(&node).and_then(|()| {
-        extract_pad_definitions(&format!("(footprint \"X\" {pad_text})"))
-            .map(|mut pads| pads.remove(0))
-    });
-    match result {
-        Ok(pad) => Outcome::Placed(format!("{pad:?}")),
-        Err(error) => {
-            let message = error.to_string();
-            Outcome::Refused {
-                clause: legacy_clause(&message),
-                message,
-            }
-        }
-    }
 }
 
 fn modelled(pad_text: &str) -> Outcome {
@@ -44,35 +22,6 @@ fn modelled(pad_text: &str) -> Outcome {
             message: refusal.to_string(),
         },
     }
-}
-
-/// The pad clause a legacy error message is about. Panics on a message it
-/// does not know, so a new legacy refusal cannot be compared by accident.
-fn legacy_clause(message: &str) -> String {
-    if let Some(rest) = message.strip_prefix("pad clause '") {
-        return rest[..rest.find('\'').unwrap()].to_string();
-    }
-    let clause = [
-        ("remove_unused_layers", "remove_unused_layers"),
-        ("nested drill", "drill"),
-        ("cannot carry chamfer", "shape"),
-        ("pad shape", "shape"),
-        ("missing its shape", "shape"),
-        ("missing number", "number"),
-        ("missing type", "type"),
-        ("chamfer_ratio", "chamfer_ratio"),
-        ("chamfer contains", "chamfer"),
-        ("position", "at"),
-        ("missing its size", "size"),
-        ("width", "size"),
-        ("height", "size"),
-        ("layer set", "layers"),
-    ]
-    .into_iter()
-    .find(|(needle, _)| message.contains(needle))
-    .unwrap_or_else(|| panic!("unclassified legacy pad error: {message}"))
-    .1;
-    clause.to_string()
 }
 
 fn fixture_root() -> PathBuf {
@@ -98,12 +47,16 @@ fn pad_texts(source: &str) -> Vec<&str> {
         .collect()
 }
 
+/// Every committed KiCad-saved pad either places or is refused on a clause
+/// the typed rebuild cannot carry. P1b compared this, pad by pad, with the
+/// two legacy live pad readers it replaced: 91 identical, 44
+/// refused by both on the same clause.
 #[test]
-fn every_committed_footprint_pad_places_or_is_refused_as_the_legacy_readers_do() {
+fn every_committed_footprint_pad_places_or_is_refused_on_a_clause_live_cannot_carry() {
     let mut fixtures = Vec::new();
     footprint_fixtures(&fixture_root(), &mut fixtures);
     fixtures.sort();
-    assert!(fixtures.len() >= 12, "fixture scan found {fixtures:?}");
+    assert!(fixtures.len() >= 13, "fixture scan found {fixtures:?}");
 
     let (mut placed, mut refused, mut oval_holes) = (0, BTreeSet::new(), 0);
     for path in &fixtures {
@@ -111,29 +64,19 @@ fn every_committed_footprint_pad_places_or_is_refused_as_the_legacy_readers_do()
         let pads = pad_texts(&source);
         assert!(!pads.is_empty(), "{} has no pads", path.display());
         for pad in pads {
-            let context = format!("{}: {pad}", path.display());
-            match (legacy(pad), modelled(pad)) {
-                (Outcome::Placed(old), Outcome::Placed(new)) => {
-                    assert_eq!(old, new, "{context}");
+            match modelled(pad) {
+                Outcome::Placed(new) => {
                     placed += 1;
                     oval_holes += usize::from(new.contains("drill_oval: true"));
                 }
-                (
-                    Outcome::Refused { clause: old, .. },
-                    Outcome::Refused {
-                        clause: new,
-                        message,
-                    },
-                ) => {
-                    assert_eq!(old, new, "{context}: {message}");
-                    refused.insert(new);
+                Outcome::Refused { clause, .. } => {
+                    refused.insert(clause);
                 }
-                (old, new) => panic!("{context}: legacy {old:?}, model {new:?}"),
             }
         }
     }
     assert!(
-        placed > 0 && oval_holes > 0,
+        placed >= 91 && oval_holes > 0,
         "{placed} placed, {oval_holes} oval"
     );
     assert_eq!(
@@ -150,7 +93,8 @@ const FULL: &str = "(at 0 0) (size 1 1) (layers \"F.Cu\")";
 
 /// The #14 placement refusal matrix (`pcb_components.rs`,
 /// `placement_boundary_rejects_malformed_library_pads_before_live_writes`) and the
-/// pad cases of `library_footprint.rs`, completed into whole pads.
+/// pad cases of `library_footprint.rs`, completed into whole pads. P1b showed
+/// the legacy readers gave the same diagnostics.
 #[test]
 fn the_live_refusal_matrix_refuses_through_to_ipc_with_the_same_diagnostics() {
     let refusals = [
@@ -253,13 +197,11 @@ fn the_live_refusal_matrix_refuses_through_to_ipc_with_the_same_diagnostics() {
         ),
     ];
     for (text, diagnostic) in refusals {
-        for (path, outcome) in [("legacy", legacy(&text)), ("model", modelled(&text))] {
-            match outcome {
-                Outcome::Refused { message, .. } => {
-                    assert!(message.contains(diagnostic), "{path} {text}: {message}")
-                }
-                Outcome::Placed(pad) => panic!("{path} placed {text}: {pad}"),
+        match modelled(&text) {
+            Outcome::Refused { message, .. } => {
+                assert!(message.contains(diagnostic), "{text}: {message}")
             }
+            Outcome::Placed(pad) => panic!("placed {text}: {pad}"),
         }
     }
 
@@ -270,10 +212,7 @@ fn the_live_refusal_matrix_refuses_through_to_ipc_with_the_same_diagnostics() {
         format!("smd rect stray_atom {FULL} (uuid \"u\")"),
     ] {
         let text = pad(&body);
-        match (legacy(&text), modelled(&text)) {
-            (Outcome::Placed(old), Outcome::Placed(new)) => assert_eq!(old, new, "{text}"),
-            other => panic!("{text}: {other:?}"),
-        }
+        assert!(matches!(modelled(&text), Outcome::Placed(_)), "{text}");
     }
 }
 
