@@ -315,8 +315,12 @@ the guard sees exactly what KiCad will load. The check is skipped when
   land with it in slice A2. An existing group named `power_net` is merged on
   purpose. That merge is the point of the call.
 - **Requested anchor group.** For a pin anchor it is the before root of the
-  target's `Item::Pin` (placement uuid, pin number, ordinal), looked up by
-  key, not by position. A pin whose endpoint lies mid-wire with no junction
+  target pin's endpoint, `SheetNets::root_at(x, y)` on the file as read.
+  That is the root its `Item::Pin` carries, because `SheetNets` files every
+  item by `root_at` of its point and the graph attaches a point to a wire
+  only at the wire's end or through a junction (slice A2 measured this
+  against the code: the plan first said the root had to be looked up by the
+  item's key instead). A pin whose endpoint lies mid-wire with no junction
   is not on that wire in KiCad, so its before root is its own. The power
   symbol's in-memory junction then joins the wire's group, which is foreign,
   and the call is refused unless `allow_join` is true. For a point anchor
@@ -518,12 +522,25 @@ readback, never from the request.
 
 - **Point anchor.** Unchanged: the symbol origin is the snapped point, with
   `rotation` as given.
-- **Pin anchor.** The symbol origin, which is its power pin, is the target
-  pin's endpoint from `resolve_placed_pin` + `pin_endpoint`. It is not
-  snapped, so an off-grid pin is still reached. Upstream measured this on
+- **Pin anchor.** The symbol is placed so that its one pin lands on the
+  target pin's endpoint from `resolve_placed_pin` + `pin_endpoint`. For every
+  stock symbol that pin is at the origin, so the origin is the endpoint. A
+  project definition whose pin sits off its origin gets the origin moved by
+  the rotated offset. It is not snapped, so an off-grid pin is still
+  reached. Upstream measured this on
   KiCad's `hv_converter` demo: snapping C4 pin 2 at (149.352, 84.328)
   missed the pin. The rotation comes from the orientation rule, with `d` =
   `pin_outward_direction` for `auto`, or the named direction.
+- The pin is the one of the placed unit and body style
+  (`extract_lib_pins_for_placement` on the placement node, after
+  `resolve_placed_pin` has refused a missing or ambiguous part), and its own
+  hide flag decides the hidden-pin warning. The endpoint and the inverse
+  offset add the origin and the pin offset as KiCad loads each, in whole
+  0.0001 mm units (`pin_endpoint`), and an origin outside
+  `SCHEMATIC_COORD_LIMIT_MM` is refused (fix round 1). Known limit: the
+  other callers of `resolve_placed_pin` (`connect_pins`, `connect_to_net`,
+  `batch_add_hierarchical_labels` and the batch wiring tools) still read a
+  pin of any body style.
 - No stub wire in this slice. The symbol sits on the endpoint, as most stock
   demos draw it. A `stub_length` can be added later without breaking callers
   (Q3).
@@ -539,10 +556,14 @@ readback, never from the request.
 last row), so it does not make a pin `already_connected` for GND. The test
 is: a placed symbol whose embedded definition carries `(power)` and whose
 placed Value, through `analysis_net_name`, equals `analysis_net_name(power_net)`,
-with a pin of any electrical type on the target root. That is the Value
-`power_symbol_labels` reads (`konnect-sexp/src/schematic.rs:894`, `:918`),
-widened to every pin type so `PWR_FLAG` (a `power_out` pin, no label) is
-covered.
+with a pin on the target root of the electrical type the new symbol's pin
+has, and the new symbol's scope. That is the Value `power_symbol_labels`
+reads (`konnect-sexp/src/schematic.rs:894`, `:918`), widened to the
+`power_out` pin type so `PWR_FLAG` (no label) is covered. Slice A2 narrowed
+"a pin of any electrical type" to the new pin's type and scope, as fix
+rounds 1 and 3 did for the point anchor: with any type, a `PWR_FLAG` whose
+Value reads `GND` would make a GND call on that pin a no-op although the
+flag names no net.
 
 - **Pin anchor.** If such a symbol has its pin on the target pin's net (the
   same root in the analysis graph of the file as read), the call writes
@@ -714,12 +735,14 @@ written, the pin half of 7, 7a, 10, 12 and the A2 half of 13.
 ### Fixture
 
 `crates/konnect-core/tests/fixtures/power_on_pin_kicad10.kicad_sch`, with a
-`.README.md`. It is built through Konnect against stock `Device`,
-`Amplifier_Operational` and `power`, then saved by `kicad-cli sch upgrade
---force` (10.0.8). It holds pins facing each way, a mirrored resistor, an
-LM358 with its power unit placed apart, an off-grid pin, and a symbol with a
-hidden power pin. The README records the ERC pin positions that KiCad reports
-for each target, as the oracle.
+`.README.md`. It is composed by a script (`power_on_pin_kicad10.build.py`)
+from the stock `Device`, `Amplifier_Operational` and `power` definitions,
+then saved by `kicad-cli sch upgrade --force` (10.0.8). It holds pins facing
+each way, a mirrored resistor, an LM2904 (the definition LM358 `extends`,
+with the same pins) with its power unit placed apart, and an off-grid pin.
+The hidden power pin case stays on the hand-written sheet of slice A1, which
+already covers it. The README records the ERC pin positions that KiCad
+reports for each target, as the oracle.
 
 ### What headless kicad-cli can show
 
@@ -1090,7 +1113,7 @@ on `main` without it.
 | Slice | Content | Code | Tests | Size |
 |---|---|---|---|---|
 | A1 | Move `handle_add_power_symbol` and `next_pwr_number` to `sch_power.rs` (first commit, no behaviour change); `power_net` validation (D3); the `(power)` definition check; the join guard with `allow_join` (D1), sheet pins and `unlisted`; `AddedMerge::before_names` and `SheetNets::sheet_pins_on_label_net` in `sch_label_rename_guard.rs`; the pure `pin_midwire_junctions` and one write (D2); point-anchor `already_present`; the test fixture edits in the Compatibility table | about 230 moved, 200 to 250 new in `sch_power.rs`, 40 in `sch_label_rename_guard.rs`, 20 in `tools/mod.rs` | 350 to 450 | medium |
-| A2 | Pin anchor (`reference`, `pin_number`, `direction`), `root_at` and before roots on `AddedMerge`, `BodyDirection`, the orientation rule, pin-anchor `already_connected` by Value, `x`/`y` out of `required`; the `power_on_pin_kicad10` fixture and README; skill recipes | 150 to 200 in `sch_power.rs` | 350 to 450, plus the fixture | medium |
+| A2 | Pin anchor (`reference`, `pin_number`, `direction`), `root_at` and before roots on `AddedMerge`, `BodyDirection`, the orientation rule, pin-anchor `already_connected` by Value, `x`/`y` out of `required`; the `power_on_pin_kicad10` fixture and README; skill recipes | 150 to 200 in a new `sch_power_anchor.rs` (`sch_power.rs` is 745 lines after A1) | 350 to 450, plus the fixture | medium |
 | B1 | `batch_add_power_symbol` in `sch_power_rail.rs`: parsing, resolution, folding (steps 2 and 3a), already-on-rail, every group laid out as Singles, all-or-nothing, the guard, write and readback; registration, counts and outcome inventory; the `power_rows_kicad10` fixture | 300 to 350 | 400 to 500, plus the fixture | medium |
 | B2 | Grouping by row and `max_gap`, the bar layout (n = 2, 3, 4 table), the obstacle set and the collision fallback; `max_gap` and `stub_length` arguments; skill recipes | 200 to 250 | 350 to 450 | medium |
 

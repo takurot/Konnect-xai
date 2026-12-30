@@ -592,6 +592,9 @@ pub(crate) fn changes_between(
 pub(crate) struct AddedMerge {
     pub(crate) change: NetChange,
     pub(crate) added: Vec<String>,
+    /// The before root of each before group, in the order of the change's
+    /// before views.
+    before_roots: Vec<NetGraphRoot>,
 }
 
 /// Merges caused by adding items to a sheet. Adding cannot split a net, so
@@ -634,20 +637,23 @@ pub(crate) fn merges_from_additions(
                 after: after.describe(*root, items),
             },
             added,
+            before_roots: origins.into_iter().collect(),
         });
     }
     Ok(merges)
 }
 
 impl AddedMerge {
-    /// The names of each before group of the merge.
-    pub(crate) fn before_names(&self) -> Vec<&[String]> {
-        match &self.change {
-            NetChange::Merge { before, .. } => {
-                before.iter().map(|view| view.names.as_slice()).collect()
-            }
-            NetChange::Split { .. } => Vec::new(),
-        }
+    /// Each before group of the merge: its before root and its names.
+    pub(crate) fn before_groups(&self) -> impl Iterator<Item = (NetGraphRoot, &[String])> {
+        let views = match &self.change {
+            NetChange::Merge { before, .. } => before.as_slice(),
+            NetChange::Split { .. } => &[],
+        };
+        self.before_roots
+            .iter()
+            .copied()
+            .zip(views.iter().map(|view| view.names.as_slice()))
     }
 }
 
@@ -655,6 +661,12 @@ impl SheetNets {
     /// Symbols whose pins a report cannot list.
     pub(crate) fn unlisted(&self) -> &[String] {
         &self.unlisted
+    }
+
+    /// The group of the point (`x`, `y`), which is the group an item there
+    /// is filed under.
+    pub(crate) fn root_at(&mut self, x: f64, y: f64) -> NetGraphRoot {
+        self.graph.root_at(x, y)
     }
 
     /// The names of the sheet pins on the net of the label with this uuid.

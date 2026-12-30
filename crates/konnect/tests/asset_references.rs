@@ -750,6 +750,9 @@ fn backticked_tool_names_in_prose_exist_in_the_registry() {
         "not_found",
         "unavailable",
         "ambiguous",
+        // `add_power_symbol` no-op response field for a pin anchor, not a
+        // callable tool (#37).
+        "already_connected",
     ];
 
     let mut phantom = Vec::new();

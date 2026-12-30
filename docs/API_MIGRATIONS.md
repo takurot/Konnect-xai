@@ -39,9 +39,45 @@ text KiCad does not write, except where noted:
   10.0.8 keeps that token; the model did not know it. Live placement still
   refuses every fabrication property by clause name.
 
-## Unreleased: `add_power_symbol` refuses joins and writes once (#37)
+## Unreleased: `add_power_symbol` refuses joins, writes once, and takes a pin (#37)
 
-`add_power_symbol` takes a new optional `allow_join` (boolean, default
+`add_power_symbol` takes a pin anchor: `reference` (or a placement uuid) and
+`pin_number`, with an optional `direction` (`auto`, the default, or `right`,
+`left`, `up`, `down`). `x` and `y` are no longer required; a call gives
+exactly one anchor. Both anchors, neither, half of one, `rotation` with a pin
+or `direction` with a point is `invalid_argument` naming the field, and
+nothing is read or written. Point calls behave as below.
+
+- On a pin, the symbol's one pin lands on the pin's endpoint, unsnapped, so
+  an off-grid pin is still reached. The symbol is turned so its body extends
+  the way `direction` names, `auto` being away from the part. The rotation
+  comes from the definition's pin angle, not the net name, so `VSS` and
+  `-12V` turn like `VCC`, and a ground on an up-facing pin is drawn upside
+  down, clear of the part. A definition with more than one pin is
+  `invalid_argument` on `power_net` for a pin anchor.
+- The pin is read from the unit and body style the part is placed with. Its
+  endpoint adds the placement origin and the pin offset as KiCad loads each,
+  in whole 0.0001 mm units. Every tool that computes a pin endpoint now adds
+  them the same way, which changes a result only for a file holding digits
+  below 0.0001 mm. A symbol whose pin is off its origin and whose
+  origin would fall outside KiCad's coordinate range is `invalid_argument` on
+  `reference`.
+- A missing part is `invalid_argument` on `reference`, a missing pin, or one
+  only in another body style, on `pin_number`, and a reference that names two
+  placements of one unit is `ambiguous_reference`. Nothing is written.
+- A `(power)` symbol whose placed Value names the rail, with the new pin's
+  electrical type and scope and a pin on the target pin's net (through a
+  wire or a same-named label), makes a pin call a no-op:
+  `already_connected: true`, `written: false`, and that symbol's
+  `reference`, `uuid`, `x`, `y`.
+- The join check of a pin call allows only the pin's own net and nets named
+  only `power_net`. A point call still lets one net of any name through as
+  the net at the point.
+- Responses gain `anchor` (`{reference, pin_number, direction}`, the
+  resolved direction name, or `null` for a point) and `already_connected`.
+  A hidden target pin is written with a warning.
+
+`add_power_symbol` also takes a new optional `allow_join` (boolean, default
 `false`). Calls that place a symbol on a free point, or on a net that is
 unnamed or already carries the same rail, write the same file as before.
 These results change:
