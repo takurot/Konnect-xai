@@ -4,6 +4,7 @@
 //! fixture (`power_on_pin_kicad10.README.md`).
 
 use super::anchor::{rotation_for, BODY_DIRECTIONS};
+use super::role_tests::{sheet_with, OFFSET_DEF};
 use super::tests::{
     assert_refused, body, call, fixture, junctions, kicad_erc_types, kicad_nets,
     kicad_upgrade_is_stable, label, part, placed, read, resistor, sheet, wire,
@@ -361,6 +362,106 @@ async fn a_flag_whose_value_reads_the_rail_does_not_connect_the_pin() {
     let result = body(&call(&path, on_pin("GND", "R1", "2")).await);
     assert_eq!(result["written"], true, "{result}");
     assert_eq!(placed(&path, "power:GND").len(), 1);
+}
+
+// ─── Fix round 1: body style, coordinate range, KiCad units ─────────────────
+
+/// `Dev:DS`: body style 1 has pin 1 hidden above the origin and pin 3 on the
+/// right; body style 2 has only pin 1, visible, below the origin.
+const BODY_STYLES_DEF: &str = "\t\t(symbol \"Dev:DS\"\n\
+     \t\t\t(property \"Reference\" \"U\" (at 0 0 0))\n\
+     \t\t\t(property \"Value\" \"DS\" (at 0 0 0))\n\
+     \t\t\t(symbol \"DS_1_1\"\n\
+     \t\t\t\t(pin passive line (at 0 3.81 270) (length 1.27) hide (name \"A\") (number \"1\"))\n\
+     \t\t\t\t(pin passive line (at 2.54 0 180) (length 1.27) (name \"B\") (number \"3\"))\n\
+     \t\t\t)\n\
+     \t\t\t(symbol \"DS_1_2\"\n\
+     \t\t\t\t(pin passive line (at 0 -3.81 90) (length 1.27) (name \"A\") (number \"1\"))\n\
+     \t\t\t)\n\t\t)\n";
+
+/// `Dev:DS` placed at (152.4, 101.6) with body style 2.
+fn second_body_style() -> (tempfile::TempDir, PathBuf) {
+    let placed = part("Dev:DS", "U1", "DS", 152.4, 101.6)
+        .replacen("(unit 1) (uuid", "(unit 1) (body_style 2) (uuid", 1);
+    fixture(&sheet_with(BODY_STYLES_DEF, &[placed]))
+}
+
+#[tokio::test]
+async fn a_pin_anchor_takes_the_pin_of_the_placed_body_style() {
+    let (_dir, path) = second_body_style();
+    let result = call(&path, on_pin("GND", "U1", "1")).await;
+    assert!(!result.is_error, "{}", body(&result));
+    assert_eq!(placements(&path, "power:GND"), [(152.4, 105.41, 0.0)]);
+}
+
+#[tokio::test]
+async fn a_pin_hidden_only_in_another_body_style_gets_no_hidden_warning() {
+    let (_dir, path) = second_body_style();
+    let result = body(&call(&path, on_pin("VCC", "U1", "1")).await);
+    assert_eq!(result["written"], true, "{result}");
+    assert!(
+        !result["warnings"].to_string().contains("hidden"),
+        "{result}"
+    );
+}
+
+#[tokio::test]
+async fn a_pin_only_in_another_body_style_is_refused() {
+    let (_dir, path) = second_body_style();
+    let body = assert_refused(&path, on_pin("GND", "U1", "3"), "invalid_argument").await;
+    assert_eq!(body["error"]["field"], "pin_number", "{body}");
+}
+
+/// `power:OFF` has its pin 2.54 mm above the origin, so on a pin at
+/// y = 151847 (inside the range) its origin would be at y = 151849.54,
+/// which KiCad clamps, pulling the pin off its target.
+#[tokio::test]
+async fn an_origin_past_the_coordinate_range_is_refused() {
+    let (_dir, path) = fixture(&sheet_with(
+        OFFSET_DEF,
+        &[resistor("R1", 101.6, 151_843.19)],
+    ));
+    let body = assert_refused(&path, on_pin("OFF", "R1", "2"), "invalid_argument").await;
+    assert!(body.to_string().contains("151849.54"), "{body}");
+}
+
+/// `Dev:Q` has pin 1 at x = 2.54004 and is placed at x = 100.00004. KiCad
+/// reads each in 0.0001 mm units, 2.54 and 100, so the pin is at 102.54, not
+/// at the 102.5401 the summed value rounds to.
+const SUB_UNIT_DEF: &str = "\t\t(symbol \"Dev:Q\"\n\
+     \t\t\t(property \"Reference\" \"U\" (at 0 0 0))\n\
+     \t\t\t(property \"Value\" \"Q\" (at 0 0 0))\n\
+     \t\t\t(symbol \"Q_1_1\"\n\
+     \t\t\t\t(pin passive line (at 2.54004 0 180) (length 1.27) (name \"A\") (number \"1\"))\n\
+     \t\t\t)\n\t\t)\n";
+
+fn sub_unit_part() -> (tempfile::TempDir, PathBuf) {
+    let placed = part("Dev:Q", "U1", "Q", 100.00004, 101.6);
+    fixture(&sheet_with(SUB_UNIT_DEF, &[placed]))
+}
+
+#[tokio::test]
+async fn the_endpoint_adds_coordinates_as_kicad_loads_them() {
+    let (_dir, path) = sub_unit_part();
+    let result = body(&call(&path, on_pin("VCC", "U1", "1")).await);
+    assert_eq!(result["written"], true, "{result}");
+    assert_eq!(placements(&path, "power:VCC"), [(102.54, 101.6, 270.0)]);
+    assert!(
+        !result["warnings"].to_string().contains("touches nothing"),
+        "{result}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs an installed KiCad 10 kicad-cli"]
+async fn kicad_connects_a_pin_whose_coordinates_carry_sub_unit_digits() {
+    let (_dir, path) = sub_unit_part();
+    assert!(!call(&path, on_pin("VCC", "U1", "1")).await.is_error);
+    let nets = kicad_nets(&path);
+    assert!(
+        nets.contains(&("VCC".to_owned(), vec!["U1:1".to_owned()])),
+        "{nets:?}"
+    );
 }
 
 // ─── 10: the orientation rule ────────────────────────────────────────────────
