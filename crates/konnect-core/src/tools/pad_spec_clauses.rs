@@ -98,7 +98,7 @@ pub(super) fn read_shape(token: &str, clauses: &Clauses) -> Result<PadShape, Pad
         .get("roundrect_rratio")
         .map(|clause| ratio(clause, "roundrect_rratio"))
         .transpose()?;
-    let chamfer = (corners.is_some() || chamfer_ratio.is_some()).then(|| Chamfer {
+    let chamfer = (corners.is_some() || chamfer_ratio.is_some()).then_some(Chamfer {
         ratio: chamfer_ratio,
         corners,
     });

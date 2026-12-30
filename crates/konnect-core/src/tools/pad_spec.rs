@@ -259,6 +259,10 @@ impl PadKind {
 }
 
 impl PadFabProperty {
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "issue #30 P3 writes the fabrication property")
+    )]
     pub(crate) fn token(self) -> &'static str {
         match self {
             Self::Bga => "pad_prop_bga",
@@ -321,6 +325,13 @@ impl PadRefusal {
         }
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "issue #30 P2 reports the clause as the invalid_argument field"
+        )
+    )]
     pub(crate) fn clause(&self) -> &str {
         &self.clause
     }
