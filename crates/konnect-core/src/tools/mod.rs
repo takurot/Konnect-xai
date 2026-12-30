@@ -28,13 +28,8 @@ pub(crate) mod live_board;
 pub mod manufacturing;
 pub(crate) mod navigation_target;
 mod odb_archive;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "issue #30 P1c moves the live pad readers onto this model"
-    )
-)]
+#[cfg(test)]
+mod pad_readers_tests;
 mod pad_spec;
 #[cfg(test)]
 mod pad_spec_tests;

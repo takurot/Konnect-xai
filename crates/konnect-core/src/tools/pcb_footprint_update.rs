@@ -1102,7 +1102,7 @@ fn parse_library_footprint(library_id: &str, source: &str) -> Result<LibraryFoot
         })
         .cloned()
         .collect();
-    let pads = super::pcb_components::extract_pad_definitions(source)?;
+    let pads = super::pad_spec::ipc_pad_definitions(source)?;
     // Custom properties travel as typed Field items below. Treating visible
     // properties as generic graphics as well would duplicate their text.
     let graphics = super::pcb_components::extract_graphic_definitions_without_properties(source)?;
@@ -5494,7 +5494,7 @@ mod issue14_chamfer_tests {
         let source = r#"(footprint "F" (layer "F.Cu")
             (pad "1" smd chamfered_rect (at 1 2 30) (size 2 1)
                 (layers "F.Cu") (chamfer_ratio 0.2) (chamfer top_left)))"#;
-        let pad = super::super::pcb_components::extract_pad_definitions(source)
+        let pad = super::super::pad_spec::ipc_pad_definitions(source)
             .unwrap()
             .remove(0);
         let mirrored = mirror_pad(&pad, 2).unwrap();

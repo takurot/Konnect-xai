@@ -98,22 +98,22 @@ pub(super) fn read_shape(token: &str, clauses: &Clauses) -> Result<PadShape, Pad
         .get("roundrect_rratio")
         .map(|clause| ratio(clause, "roundrect_rratio"))
         .transpose()?;
-    let chamfer = (corners.is_some() || chamfer_ratio.is_some()).then(|| Chamfer {
-        ratio: chamfer_ratio.unwrap_or(0.0),
+    let chamfer = (corners.is_some() || chamfer_ratio.is_some()).then_some(Chamfer {
+        ratio: chamfer_ratio,
         corners,
     });
     let shape = match token {
         "roundrect" => {
             return Ok(PadShape::RoundRect {
-                round_ratio: round_ratio.unwrap_or(0.0),
+                round_ratio,
                 chamfer,
             })
         }
         "chamfered_rect" => {
             return Ok(PadShape::ChamferedRect {
-                round_ratio: round_ratio.unwrap_or(0.0),
+                round_ratio,
                 chamfer: chamfer.unwrap_or(Chamfer {
-                    ratio: 0.0,
+                    ratio: None,
                     corners: None,
                 }),
             })
@@ -125,7 +125,9 @@ pub(super) fn read_shape(token: &str, clauses: &Clauses) -> Result<PadShape, Pad
         "custom" => PadShape::Custom,
         other => unreachable!("PAD_SHAPES lists '{other}' without a variant"),
     };
-    if chamfer.is_some_and(|chamfer| chamfer.ratio != 0.0 || chamfer.corners.is_some()) {
+    if chamfer.is_some_and(|chamfer| {
+        chamfer.ratio.is_some_and(|ratio| ratio != 0.0) || chamfer.corners.is_some()
+    }) {
         return Err(PadRefusal::new(
             "shape",
             format!("pad shape '{token}' cannot carry chamfer geometry"),

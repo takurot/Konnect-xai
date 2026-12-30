@@ -5045,7 +5045,7 @@ async fn handle_list_library_footprints(
     ))
 }
 
-async fn handle_get_footprint_info(
+pub(super) async fn handle_get_footprint_info(
     args: &serde_json::Value,
     _ctx: &ToolContext,
 ) -> anyhow::Result<CallToolResult> {
@@ -5128,13 +5128,8 @@ async fn handle_get_footprint_info(
                 )));
             };
             let rotation_deg = at.get_f64(3).unwrap_or(0.0);
-            let info = match super::pcb_components::pad_info_from_sexp(
-                pad,
-                x,
-                y,
-                rotation_deg,
-                String::new(),
-            ) {
+            let info = match super::pad_spec::saved_pad_info(pad, x, y, rotation_deg, String::new())
+            {
                 Ok(info) => info,
                 Err(error) => {
                     return Ok(CallToolResult::error(format!(
