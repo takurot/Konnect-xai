@@ -65,21 +65,23 @@ file reader and the live IPC payload cannot drift.
 ```rust
 pub(crate) struct PadSpec {
     number: String,
-    kind: PadKind,                    // Smd | ThruHole | NpThruHole
+    kind: PadKind,                    // Smd | ThruHole | NpThruHole | Connect
     shape: PadShape,
     at: PadAt,                        // x, y in nm; rotation in degrees
     size: (i64, i64),                 // nm, both > 0 after rounding
-    layers: Vec<PadLayer>,            // canonical names only
+    layers: Vec<String>,              // as written; P2's from_args checks canonical names
     drill: Option<Drill>,
     fab_property: Option<PadFabProperty>,
-    margins: PadMargins,              // solder_mask, solder_paste (mm), solder_paste_ratio
-    zone_connect: PadZoneConnect,     // moved from library.rs:1155-1207
+    remove_unused_layers: bool,
+    margins: PadMargins,              // solder_mask, solder_paste (nm), solder_paste_ratio
+    zone_connect: PadZoneConnect,     // moved from library_pad_edit.rs
 }
 pub(crate) enum PadShape {
-    Circle, Rect, Oval,
-    RoundRect { ratio: f64 },                                   // 0..=0.5
-    ChamferedRect { ratio: f64, corners: Corners, round_ratio: Option<f64> },
+    Circle, Rect, Oval, Trapezoid, Custom,
+    RoundRect { round_ratio: f64, chamfer: Option<Chamfer> },   // 0..=0.5
+    ChamferedRect { round_ratio: f64, chamfer: Chamfer },       // read-only token
 }
+pub(crate) struct Chamfer { ratio: f64, corners: Option<Corners> }
 pub(crate) struct Drill { hole: Hole, offset: Option<(i64, i64)> }
 pub(crate) enum Hole { Round { diameter: i64 }, Oval { width: i64, height: i64 } }
 pub(crate) enum PadFabProperty {
@@ -87,9 +89,25 @@ pub(crate) enum PadFabProperty {
 }
 ```
 
+KiCad 10 writes a chamfered pad as `roundrect` with `chamfer_ratio` and
+`chamfer` (it refuses the `chamfered_rect` token, measured in P1a), so
+`RoundRect` carries the optional chamfer. `ChamferedRect` exists only because
+Konnect test text and the live path accept that token today. `Trapezoid` and
+`Custom` are read so that `from_sexp` reads every pad a KiCad file holds (the
+committed fixtures have 16 custom pads); `to_ipc` refuses them by name.
+`connect` is a KiCad pad type that 8 fixture pads use and the live path sends
+as an edge connector. `remove_unused_layers` is modelled because KiCad writes it
+on every through-hole pad and the live path refuses `yes`.
+
 Each enum has one keyword table of `(json_name, kicad_token)` pairs. The
 schema `enum` lists and the parsers both read that table, and a test asserts the
-advertised set equals the accepted set.
+advertised set equals the accepted set. P1b changes no caller, so no schema
+reads the tables yet: its test checks that every table entry round-trips
+through `from_sexp`, that a token outside the table is refused, and that each
+enum an existing schema advertises (`PAD_TYPES`, `PAD_SHAPES`,
+`edit_footprint_pad.zone_connect`) is contained in the matching table. P2
+moves the schemas onto the tables and makes the check an equality of the
+authorable entries.
 
 ### KiCad tokens: observed versus unverified
 
@@ -133,13 +151,20 @@ name instead.
 - `PadPatch::from_args(&Value)` parses `edit_footprint_pad`'s optional fields.
   An absent field leaves the pad alone; an explicit `null` removes an optional
   clause (`fab_property`, a margin, `drill.offset`).
-- `PadSpec::from_sexp(&SexpNode) -> (PadSpec, Vec<Unmodelled>)` reads a saved
-  pad. Clauses it does not model (`uuid`, `teardrops`, `primitives`,
-  `thermal_*`, and others) are returned by name and kept byte-for-byte by
-  edits.
+- `PadSpec::from_sexp(&SexpNode) -> Result<(PadSpec, Vec<Unmodelled>), PadRefusal>`
+  reads a saved pad. Clauses it does not model (`uuid`, `teardrops`,
+  `primitives`, `thermal_*`, and others) are returned by name and kept
+  byte-for-byte by edits. A modelled clause that is malformed or repeated is
+  refused naming the clause, where the legacy reader defaulted a non-number
+  rotation, `roundrect_rratio` or drill to zero or no hole.
 - `PadSpec::clauses()` produces each modelled clause in KiCad's child order.
-- `PadSpec::to_ipc() -> Result<IpcPadDefinition, LiveUnsupported>` builds the
-  live payload. It refuses by clause name what the typed path cannot carry.
+- `PadSpec::to_ipc(&self, &[Unmodelled]) -> Result<IpcPadDefinition, PadRefusal>`
+  builds the live payload. It takes the unmodelled clauses because the typed
+  path refuses most of them (all but `uuid` and `tstamp`), and a `PadSpec`
+  alone does not hold them. It refuses by clause name what the typed path
+  cannot carry; with several such clauses it names the first in
+  `PAD_CHILD_ORDER`, which is file order for a KiCad-saved pad.
+  `PAD_CHILD_ORDER` moves from `library_pad_edit.rs` to `pad_spec.rs`.
 
 Call sites, re-counted on `9d5604ba` with `grep -rn`:
 
@@ -324,12 +349,17 @@ their own worktree. Sizes count production and test lines together.
   and `extract_pad_definitions` stay and keep every caller.
 - **Out of scope.** Any caller change. New authoring arguments.
 - **Red first.**
-  - Differential test: for every committed `.kicad_mod` fixture (the eight
-    `*_kicad10.kicad_mod` files plus `placement_fidelity/*.kicad_mod`),
-    `from_sexp` then `to_ipc` gives the same `Ok(IpcPadDefinition)` list as
+  - Differential test: for every committed `.kicad_mod` fixture (the ten
+    `*_kicad10.kicad_mod` files, P1a's two included, plus
+    `placement_fidelity/*.kicad_mod`, found by scanning
+    `tests/fixtures`), pad by pad,
+    `from_sexp` then `to_ipc` gives the same `Ok(IpcPadDefinition)` as
     `extract_pad_definitions`, field for field, and refuses exactly when
     `validate_pad` or `extract_pad_definitions` refuses, with the same clause
-    name.
+    name. Pad by pad, because the legacy path checks every pad with
+    `validate_pad` before it extracts any, so on a whole footprint its first
+    error can come from a later pad. Values are compared after the nm round
+    trip, which is exact for the six decimals KiCad writes.
   - The #14 refusal matrix (`pcb_components.rs:5100-5115` and the
     `library_footprint.rs` tests) run against `to_ipc()` gives the same
     refusals.

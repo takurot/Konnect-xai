@@ -7,44 +7,8 @@ use crate::mcp::protocol::CallToolResult;
 use konnect_schematic_editor::types::fmt_f64;
 use konnect_sexp::writer::{apply_edits, find_balanced_block, SexpEdit};
 
-/// Direct pad children in the order KiCad 10.0.8 writes them. A headless
-/// `kicad-cli fp upgrade` of scrambled pads wrote every child here in this
-/// order except `net`, `pinfunction`, `pintype` (a footprint library drops
-/// them; KiCad-saved boards show them after `roundrect_rratio`),
-/// `zone_layer_connections` and `padstack`, whose places are unverified.
-/// A sibling missing from this table never decides where a new child goes.
-const PAD_CHILD_ORDER: &[&str] = &[
-    "at",
-    "size",
-    "rect_delta",
-    "drill",
-    "property",
-    "layers",
-    "remove_unused_layers",
-    "keep_end_layers",
-    "roundrect_rratio",
-    "chamfer_ratio",
-    "chamfer",
-    "net",
-    "pinfunction",
-    "pintype",
-    "die_length",
-    "solder_mask_margin",
-    "solder_paste_margin",
-    "solder_paste_margin_ratio",
-    "clearance",
-    "zone_connect",
-    "thermal_bridge_width",
-    "thermal_bridge_angle",
-    "thermal_gap",
-    "options",
-    "primitives",
-    "zone_layer_connections",
-    "padstack",
-    "teardrops",
-    "tenting",
-    "uuid",
-];
+pub(super) use crate::tools::pad_spec::PadZoneConnect;
+use crate::tools::pad_spec::PAD_CHILD_ORDER;
 
 /// Children a shape change removes because they only mean something for
 /// another shape.
@@ -59,59 +23,14 @@ const SHAPE_SPECIFIC_CHILDREN: &[&str] = &[
 
 const DEFAULT_ROUNDRECT_RATIO: &str = "(roundrect_rratio 0.25)";
 
-/// A pad's `(zone_connect N)` override. The numbers are KiCad's
-/// `ZONE_CONNECTION` values; `Inherited` is written by omitting the token.
-/// KiCad's pad dialog offers these four and not `THT_THERMAL` (3), which is a
-/// zone setting.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum PadZoneConnect {
-    Inherited,
-    None,
-    Thermal,
-    Solid,
-}
-
 impl PadZoneConnect {
-    pub(super) fn parse(name: &str) -> Option<Self> {
-        match name {
-            "inherited" => Some(Self::Inherited),
-            "none" => Some(Self::None),
-            "thermal" => Some(Self::Thermal),
-            "solid" => Some(Self::Solid),
-            _ => None,
-        }
-    }
-
-    pub(super) fn as_str(self) -> &'static str {
-        match self {
-            Self::Inherited => "inherited",
-            Self::None => "none",
-            Self::Thermal => "thermal",
-            Self::Solid => "solid",
-        }
-    }
-
-    fn token(self) -> Option<u8> {
-        match self {
-            Self::Inherited => None,
-            Self::None => Some(0),
-            Self::Thermal => Some(1),
-            Self::Solid => Some(2),
-        }
-    }
-
     /// The connection a pad block carries, or `None` for a value this enum
     /// cannot name (such as KiCad's `3`).
     pub(super) fn of_pad(pad_block: &str) -> Option<Self> {
         let Some(child) = pad_child(pad_block, "zone_connect") else {
             return Some(Self::Inherited);
         };
-        match item(child, 1)? {
-            "0" => Some(Self::None),
-            "1" => Some(Self::Thermal),
-            "2" => Some(Self::Solid),
-            _ => None,
-        }
+        item(child, 1).and_then(Self::from_token)
     }
 }
 
