@@ -464,6 +464,8 @@ struct PadGeom {
     offset: (f64, f64),
     /// Half the width and height of the box round the turned hole at `(x, y)`.
     hole: (f64, f64),
+    /// How far the pad's own margin opens the front mask past the copper.
+    mask: f64,
 }
 
 impl PadGeom {
@@ -506,6 +508,23 @@ impl PadGeom {
                 pad.at.rotation_deg,
             ),
             hole: half_extents(hole_nm, true),
+            mask: pad
+                .margins
+                .solder_mask_nm
+                .filter(|nm| {
+                    let front = |layer: &String| matches!(layer.as_str(), "F.Mask" | "*.Mask");
+                    *nm > 0 && pad.layers.iter().any(front)
+                })
+                .map_or(0.0, nm_to_mm),
+        }
+    }
+
+    /// The pad grown to its front mask opening.
+    fn mask_opening(&self) -> Self {
+        Self {
+            w: self.w + 2.0 * self.mask,
+            h: self.h + 2.0 * self.mask,
+            ..self.clone()
         }
     }
 }
@@ -680,14 +699,17 @@ fn build_footprint_graphics(args: &serde_json::Value, name: &str, pads: &[PadGeo
         pmax_y + clearance,
     );
 
-    // Silk: just outside the pad envelope so it clears pads (avoids the
-    // silk-over-pad DRC violation) regardless of the body outline.
+    // Silk: just outside the pads and the mask openings their own margins
+    // widen (avoids the silk-over-pad DRC violation) regardless of the body
+    // outline.
     let silk_margin = 0.15;
+    let openings: Vec<_> = pads.iter().map(PadGeom::mask_opening).collect();
+    let (omin_x, omin_y, omax_x, omax_y) = pads_bbox(&openings);
     let (smin_x, smin_y, smax_x, smax_y) = (
-        pmin_x - silk_margin,
-        pmin_y - silk_margin,
-        pmax_x + silk_margin,
-        pmax_y + silk_margin,
+        omin_x - silk_margin,
+        omin_y - silk_margin,
+        omax_x + silk_margin,
+        omax_y + silk_margin,
     );
 
     // Fab: the component body when given, else the pad envelope. May overlap
@@ -6949,6 +6971,7 @@ mod tests {
             h,
             offset: (0.0, 0.0),
             hole: (0.0, 0.0),
+            mask: 0.0,
         }
     }
 
@@ -11118,6 +11141,7 @@ mod generated_geometry_contract_tests {
             h: 1.0,
             offset: (0.0, 0.0),
             hole: (0.0, 0.0),
+            mask: 0.0,
         }
     }
 

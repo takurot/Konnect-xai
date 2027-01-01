@@ -20,6 +20,9 @@ removals and the supported replacement workflow.
   `solder_paste_ratio`, a fraction of the pad size from -1 to 1. `-10` is
   refused, since KiCad's dialogs show this value in percent.
 
+The silk outline `create_footprint` draws clears a mask opening that a positive
+`solder_mask_margin` widens.
+
 `edit_footprint_pad` also takes `roundrect_rratio`, on a rounded pad. `null`
 removes `fab_property` or a margin; an absent argument leaves the pad alone.
 

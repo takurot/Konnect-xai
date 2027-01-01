@@ -326,6 +326,13 @@ async fn an_edit_that_cannot_hold_is_refused_without_writing() {
             json!({"roundrect_rratio": 0.1}),
             "roundrect_rratio",
         ),
+        // KiCad reads this pad as chamfered with a radius of 0.25, so a radius
+        // of 0 must not be written without asking.
+        (
+            smd("rect", " (chamfer_ratio 0.2) (chamfer top_left)"),
+            json!({"shape": "chamfered_rect"}),
+            "chamfer",
+        ),
         (
             smd("roundrect", ""),
             json!({"shape": "rect", "roundrect_rratio": 0.1}),
@@ -554,5 +561,31 @@ async fn a_castellated_module_keeps_every_pad_clause_through_kicad() {
         let lost = written.replacen(clause, "", 1);
         assert_ne!(lost, written, "{clause}");
         assert_ne!(pad_clauses(&lost), pad_clauses(MODULE_KICAD), "{clause}");
+    }
+}
+
+#[tokio::test]
+async fn generated_silk_stays_outside_a_widened_mask_opening() {
+    let silk = |source: String| {
+        let root = parse_sexp(&source).unwrap();
+        let rects = root.find_all("fp_rect");
+        let silk = rects
+            .iter()
+            .find(|rect| rect.find_str("layer") == Some("F.SilkS"))
+            .unwrap();
+        let end = silk.find("end").unwrap();
+        [end.get_f64(1).unwrap(), end.get_f64(2).unwrap()]
+    };
+    for (extra, end) in [
+        (json!({}), [0.65, 1.15]),
+        (json!({"solder_mask_margin": 0.2}), [0.85, 1.35]),
+        (json!({"solder_mask_margin": -0.2}), [0.65, 1.15]),
+        (
+            json!({"solder_mask_margin": 0.2, "layers": ["B.Cu", "B.Mask"]}),
+            [0.65, 1.15],
+        ),
+    ] {
+        let written = created(one_pad(pad_with(extra.clone()))).await;
+        assert_eq!(silk(written), end, "{extra}");
     }
 }

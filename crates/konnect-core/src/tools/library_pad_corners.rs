@@ -132,7 +132,7 @@ pub(super) fn set_pad_shape(pad_block: &str, shape: &str) -> Result<String, Call
     for head in SHAPE_SPECIFIC_CHILDREN {
         let keep = match *head {
             "roundrect_rratio" => keep_ratio,
-            "chamfer_ratio" | "chamfer" => chamfering,
+            "chamfer_ratio" | "chamfer" => chamfering && keep_ratio,
             _ => false,
         };
         if !keep {
