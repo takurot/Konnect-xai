@@ -1,0 +1,15 @@
+{
+  "name": "Labelled_Jumper",
+  "description": "Two-pad jumper with every kind of user text",
+  "pads": [
+    {"number": "1", "type": "smd", "shape": "rect", "x": -1.5, "y": 0, "width": 1, "height": 2},
+    {"number": "2", "type": "smd", "shape": "rect", "x": 1.5, "y": 0, "width": 1, "height": 2}
+  ],
+  "texts": [
+    {"text": "say \"5V\" \\ C:\\new\n(at 9 9) 抵抗", "at": {"x": 0, "y": 5}, "layer": "F.SilkS"},
+    {"text": "${REFERENCE}", "at": {"x": 0, "y": 0}, "rotation": -90, "layer": "F.Fab", "height_mm": 0.5},
+    {"text": "NARROW", "at": {"x": 0, "y": -6}, "rotation": 30.5, "layer": "F.SilkS", "height_mm": 2, "width_mm": 1, "thickness_mm": 0.25},
+    {"text": "GND", "at": {"x": 0, "y": 9}, "layer": "F.Cu", "knockout": true},
+    {"text": "BACK", "at": {"x": 0, "y": 0}, "layer": "B.SilkS"}
+  ]
+}

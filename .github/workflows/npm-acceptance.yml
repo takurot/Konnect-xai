@@ -47,9 +47,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-latest
-            platform: darwin
-            arch: arm64
+          # Temporary (#286): add macos-latest (darwin, arm64) back once hosted runners return.
           - runner: windows-latest
             platform: win32
             arch: x64

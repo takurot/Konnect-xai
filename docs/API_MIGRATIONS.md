@@ -32,6 +32,36 @@ zones before you retry.
 
 Other zones are not refilled. Refill them and run DRC after a deletion.
 
+## Unreleased: footprint user text (#30)
+
+`create_footprint` takes `texts`, and `set_footprint_graphics` takes a `text`
+kind in `graphics`. Both have `text`, `at`, `rotation`, `height_mm` (default 1),
+`width_mm`, `thickness_mm` and `knockout`. `texts` items also have `layer`;
+`set_footprint_graphics` uses its selector's layer.
+
+- Text may hold line breaks and variables such as `${REFERENCE}`. Blank text
+  and other control characters are refused.
+- Text on a `B.*` layer is written mirrored, since KiCad's DRC reports it
+  otherwise.
+- There is no `hide`: KiCad 10 turns hidden footprint text into a custom field.
+- `mode: "replace"` swaps only the kinds the call lists, so a call with shapes
+  keeps the layer's text, as before, and a call with text keeps its shapes.
+  `delete` still removes shapes only. The reference and value are never changed.
+- Live placement refuses knockout, back-layer and non-square text by name.
+  Closed-board placement keeps them.
+
+Changed results:
+
+- `create_footprint` adds `text_count`.
+- `get_footprint_info` with `include_graphics` or `graphics_layer` also lists
+  user text, as `type: "text"` items after the shapes, and counts it in
+  `graphic_count`. These items have no `stroke_width_mm`.
+- Text on a courtyard layer does not count as a courtyard in `has_courtyard`,
+  `courtyard` or `courtyard_layers`.
+- Layer names such as `User.+1` and `In+1.Cu` are refused.
+- Live placement keeps a text whose content is the word `hide`. Before, it took
+  the word for KiCad's hidden flag and left the text out.
+
 ## Unreleased: `move_region` moves a whole block (#37)
 
 `move_region` takes a new optional argument, `include`:

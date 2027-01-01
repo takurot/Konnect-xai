@@ -416,3 +416,21 @@ fn lint_and_dependency_gates_cover_platforms_and_both_lockfiles() {
                 && step["with"]["manifest-path"] == manifest));
     }
 }
+
+// Temporary (#286): restoring the macOS lanes changes these expectations back.
+#[test]
+fn optional_workflows_run_no_macos_lane_while_hosted_runners_are_unavailable() {
+    let e2e = workflow("e2e-kicad-unix.yml");
+    assert_eq!(
+        e2e["jobs"]["e2e"]["strategy"]["matrix"]["os"],
+        serde_json::json!(["ubuntu-24.04", "ubuntu-24.04-arm"])
+    );
+    let npm = workflow("npm-acceptance.yml");
+    let runners: Vec<_> = npm["jobs"]["registry"]["strategy"]["matrix"]["include"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["runner"].as_str().unwrap())
+        .collect();
+    assert_eq!(runners, ["windows-latest", "ubuntu-24.04-arm"]);
+}

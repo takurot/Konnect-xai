@@ -25,7 +25,7 @@ Line numbers are in `crates/konnect-core/src/tools/` unless a path is given.
 | G6 | Drill offset | Done in P1a (read) and P2 (authoring, live). Was open on every path | Authoring has no argument. Live refuses any nested drill clause (`library_footprint.rs:456-462`), a named refusal. **Defect found:** the saved-file pad reader looks for `offset` as a direct pad child (`pcb_components.rs:3732-3737`, `SexpNode::find` is direct-child only, `konnect-sexp/src/parser.rs:54`), but KiCad writes it inside `(drill … (offset x y))`, so `get_footprint_info include_pads` and saved `get_component_pads` report no offset for a pad that has one (inferred from the code) |
 | G7 | Pad fabrication property (castellated, heatsink, testpoint, BGA, fiducial) | Done in P3 (authoring). Was open. Live refuses by name, and must keep refusing | `property` is not in the live pad clause allowlist (`library_footprint.rs:434-446`). The vendored KiCad 10 proto `Pad` message has no fabrication-property field (`konnect-ipc/proto/board/board_types.proto:632-663`; field 12 is "used in 11.0"), so the typed path cannot carry it |
 | G8 | Chamfered pad corners | Done in P3. Was partial: read and live were done by #14 (PR #65, `0d3813e9` … `2fae11d8`), authoring was open | Live: `pcb_components.rs:240-255`, `client.rs:4253-4281`, chamfer readback in `pcb_footprint_update.rs`. Authoring: `PAD_SHAPES` (`library.rs:23`) lacks `chamfered_rect`; `edit_footprint_pad` deletes `chamfer_ratio` / `chamfer` on any shape change (`library.rs:1427`) |
-| G9a | Footprint text items | Open | `create_footprint` writes only reference and value text (`library.rs:727-736`); `set_footprint_graphics` has line, arc, rect, circle and poly only (`footprint_graphics.rs:107-138`). Live already carries `fp_text user` (`library_footprint.rs:171-178`) |
+| G9a | Footprint text items | Done in P5. Was open | `create_footprint` writes only reference and value text (`library.rs:727-736`); `set_footprint_graphics` has line, arc, rect, circle and poly only (`footprint_graphics.rs:107-138`). Live already carries `fp_text user` (`library_footprint.rs:171-178`) |
 | G9b | Footprint keepout / rule area | Open | No writer. Live refuses a footprint `zone` child by name (`library_footprint.rs:162-164`); closed-board file placement keeps it |
 | G10 | `create_footprint` always draws silk; back-side pads get no `B.CrtYd` | Done in P4. Was partial: a two-call workaround existed | Unconditional `F.SilkS` rect (`library.rs:677-681`) and hard-coded `F.CrtYd` (`library.rs:672-676`). Afterwards, `set_footprint_graphics` (`91e99866`) can delete `F.SilkS` items (which also removes the pin-1 dot) and append `B.CrtYd` primitives |
 
@@ -136,6 +136,10 @@ that only appear in Konnect-authored test text do not count.
 | A chamfered pad's `roundrect_rratio` | Always written; an absent one becomes 0.25. Konnect writes 0 unless the call gives one | P3 (measured) |
 | Zero `solder_mask_margin`, `solder_paste_margin`, `solder_paste_margin_ratio` | Dropped from a footprint with no version or one up to 20240201; kept from 20240202 | P3 (measured) |
 | `solder_mask_margin`, `solder_paste_margin`, `solder_paste_margin_ratio` | Kept, negative too, in the child order above. Paste ratio -2 and 1000 are kept; the Gerber paste opening is gone from -0.5 down | P3 (measured) |
+| `(fp_text user "…" (at X Y R) (layer "L") (effects (font (size H W) (thickness T))))` | Kept with its quotes, backslashes, line break and `${REFERENCE}`, on every layer tried; `R` comes back in [0, 360) | P5 (measured) |
+| `(layer "L" knockout)`, `(justify mirror)` | Kept. `pcb drc` gives `nonmirrored_text_on_back_layer` for plain text on `B.SilkS`, `B.Cu`, `B.Mask` and `B.Fab`, and nothing once mirrored | P5 (measured) |
+| `(hide yes)` or `hide` on `fp_text user` | Rewritten as a hidden custom field, `(property "Field4" "…")`, from formats 20221018, 20240108 and 20260206. Not written; `hide` is refused | P5 (measured) |
+| Text size outside 0.001 to 250 mm | Clamped to that range | P5 (measured) |
 | Pin `(hide yes)` after `(length …)` | Observed in a KiCad 10 schematic's embedded symbol (`rotate_fields_kicad10.kicad_sch:503-506`); not yet in a `.kicad_sym` | S1 |
 | Footprint keepout `zone` layout | Observed in stock `ESP32-WROOM-32.kicad_mod` (all-copper form); single-layer form unverified | P6 |
 
@@ -556,6 +560,14 @@ their own worktree. Sizes count production and test lines together.
   value.
 - **Acceptance.** Upgrade round trip keeps every text item; live placement of
   the footprint keeps the text (existing #14 validator).
+- **Decided in P5.**
+  - No `hide`, because KiCad does not keep hidden user text (token table).
+  - Text on a `B.*` layer is written mirrored.
+  - `replace` swaps only the kinds the call lists, so calls with shapes keep
+    the layer's text as they do today. `delete` still removes shapes only, so
+    no call removes a layer's last text.
+  - Live placement refuses knockout, mirrored and non-square text by name.
+  - `get_footprint_info` lists user text among the graphics.
 
 ### P6. Footprint keepouts (M, about 450 lines)
 
@@ -797,6 +809,8 @@ in its slice:
   corners sets the default ratio.
 - P4: the courtyard of a footprint with SMD pads on the back moves to, or is
   repeated on, `B.CrtYd`, and the response has one more key.
+- P5: `get_footprint_info` lists user text among the graphics, and the
+  `create_footprint` response has one more key.
 - S1: non-string `value` or `datasheet` and non-boolean pin-visibility flags
   sent directly to the handler are refused instead of defaulted.
 - S2/S3: one or two new tools in the `library` toolset (17 of 20 today);
