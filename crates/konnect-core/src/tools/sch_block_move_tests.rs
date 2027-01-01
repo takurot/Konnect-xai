@@ -611,6 +611,25 @@ async fn a_pin_ends_where_kicad_loads_it() {
 }
 
 #[tokio::test]
+async fn a_symbol_that_leaves_its_pins_in_doubt_blocks_the_move() {
+    for selector in ["(unit bad)", "(unit 1.5)", "(unit 1) (body_style bad)"] {
+        let odd = placed("Device:R", "R30", 203.2, 110.49).replace("(unit 1)", selector);
+        let reasons = blocked(&with_items(&odd), BLOCK, 0.0, 50.8).await;
+        assert_reason(&reasons, &["u-R30", "unit"]);
+    }
+    // A pin line of unknown length, and an offset KiCad would clamp on load.
+    for pin in ["(at 0 0 0) (length bad)", "(at 160000 0 0) (length 1)"] {
+        let definition = format!(
+            "(symbol \"X:ODD\" (symbol \"ODD_1_1\" (pin passive line {pin} \
+             (name \"~\") (number \"1\"))))"
+        );
+        let source = with_symbol(&definition, &placed("X:ODD", "U30", -10_000.0, 110.49));
+        let reasons = blocked(&source, BLOCK, 0.0, 50.8).await;
+        assert_reason(&reasons, &["U30", "pin geometry"]);
+    }
+}
+
+#[tokio::test]
 async fn a_circle_that_just_fits_the_box_moves() {
     let source = with_items("(circle (center 0.1 0.1) (radius 0.2) (uuid \"u-circle\"))");
     let (response, _) = moved(&source, [-0.1, -0.1, 0.3, 0.3], 2.54, 2.54).await;

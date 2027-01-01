@@ -375,12 +375,11 @@ impl SheetItem {
 
     /// A point KiCad would load somewhere else, because it clamps at its limit.
     pub(super) fn out_of_range(&self) -> Option<Point> {
-        let limit = SCHEMATIC_COORD_LIMIT_MM;
         self.positions
             .iter()
             .chain(&self.connections)
-            .find(|(x, y)| x.abs() > limit || y.abs() > limit)
             .copied()
+            .find(|&point| is_past_limit(point))
     }
 
     pub(super) fn side(&self, area: &Extent) -> Side {
@@ -462,6 +461,10 @@ fn is_on_line(point: (i64, i64), (from, to): (Point, Point)) -> bool {
     cross * cross <= reach * reach * (dx * dx + dy * dy)
         && (x1.min(x2) - reach..=x1.max(x2) + reach).contains(&x)
         && (y1.min(y2) - reach..=y1.max(y2) + reach).contains(&y)
+}
+
+fn is_past_limit((x, y): Point) -> bool {
+    x.abs() > SCHEMATIC_COORD_LIMIT_MM || y.abs() > SCHEMATIC_COORD_LIMIT_MM
 }
 
 /// A length as KiCad loads it, in whole 0.0001 mm units.
@@ -581,6 +584,16 @@ impl PlacedSymbol {
         // The extractor reads an unreadable angle as 0, which moves the pins.
         let turned = node.find("at").and_then(|at| at.get(3));
         let angle = turned.map_or(Some(0.0), |angle| angle.as_str()?.parse().ok());
+        // It also falls back to unit 1, whose pins may be other ones.
+        let readable = |tag: &str| {
+            node.find(tag).is_none_or(|selector| {
+                let number = selector.get(1).and_then(SexpNode::as_str);
+                number.is_some_and(|number| number.parse::<u32>().is_ok())
+            })
+        };
+        if !["unit", "body_style", "convert"].into_iter().all(readable) {
+            return Err("its unit or body style cannot be read".to_owned());
+        }
         let instance = extract_symbol_instance(node)
             .filter(|_| angle.is_some_and(f64::is_finite))
             .ok_or("it has no library id, position or angle that can be read")?;
@@ -595,7 +608,7 @@ impl PlacedSymbol {
         // An `extends` stub holds no pins of its own, which is not the same as
         // a symbol without pins.
         let stub = definition.find("extends").is_some() && pins.is_empty();
-        if stub || pins.iter().any(|pin| own_pair(pin, "at").is_none()) {
+        if stub || !pins.iter().all(|pin| is_readable_pin(pin)) {
             return Err(unresolved());
         }
         let transform = instance.pin_transform();
@@ -617,6 +630,12 @@ impl PlacedSymbol {
             },
         })
     }
+}
+
+/// Whether the file says where a library pin is, in a place KiCad keeps it.
+fn is_readable_pin(pin: &SexpNode) -> bool {
+    let length = pin.find("length").map_or(Some(0.0), |node| node.get_f64(1));
+    length.is_some_and(f64::is_finite) && own_pair(pin, "at").is_some_and(|at| !is_past_limit(at))
 }
 
 /// The definition's nodes with this tag, in it or in any of its units.
