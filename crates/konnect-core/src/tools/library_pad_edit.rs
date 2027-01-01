@@ -26,7 +26,7 @@ pub(super) fn set_pad_zone_connect(
 
 /// Byte ranges of the direct items (atoms, strings and lists) of the list
 /// that starts at `block[0]`, or `None` if it is not one balanced list.
-fn item_ranges(block: &str) -> Option<Vec<(usize, usize)>> {
+pub(super) fn item_ranges(block: &str) -> Option<Vec<(usize, usize)>> {
     let bytes = block.as_bytes();
     if bytes.first() != Some(&b'(') {
         return None;
@@ -66,7 +66,7 @@ fn item_ranges(block: &str) -> Option<Vec<(usize, usize)>> {
 }
 
 /// The `index`-th direct item of `block` when it is an atom or a string.
-fn item(block: &str, index: usize) -> Option<&str> {
+pub(super) fn item(block: &str, index: usize) -> Option<&str> {
     let (start, end) = *item_ranges(block)?.get(index)?;
     (!block[start..].starts_with('(')).then_some(&block[start..end])
 }
@@ -74,7 +74,7 @@ fn item(block: &str, index: usize) -> Option<&str> {
 /// `block` with its `index`-th direct atom replaced by `value`. A bare value
 /// that would touch a neighbouring token (`"1"2` becoming `32`) is kept
 /// apart from it with a space.
-fn replace_item(block: &str, index: usize, value: &str) -> Option<String> {
+pub(super) fn replace_item(block: &str, index: usize, value: &str) -> Option<String> {
     let (start, end) = *item_ranges(block)?.get(index)?;
     if block[start..].starts_with('(') {
         return None;
@@ -147,7 +147,7 @@ fn editable_child<'a>(
 
 /// Whitespace immediately before `index`, so a child can be added or removed
 /// with the indentation and line endings its siblings already use.
-fn leading_whitespace_start(source: &str, index: usize) -> usize {
+pub(super) fn leading_whitespace_start(source: &str, index: usize) -> usize {
     source[..index]
         .trim_end_matches(|c: char| c.is_ascii_whitespace())
         .len()

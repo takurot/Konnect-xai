@@ -386,12 +386,46 @@ pub(super) fn plan_field_edits(
     request: &FieldEditRequest,
     operation: &str,
 ) -> anyhow::Result<Result<FieldEditPlan, CallToolResult>> {
+    let CollectedFieldEdits {
+        plan,
+        mut blocked,
+        missing,
+    } = collect_field_edits(content, reference, blocks, request)?;
+    if let Some((old, new)) = missing.first() {
+        return Ok(Err(invalid_arg(
+            RENAME,
+            &format!("'{reference}' has neither a '{old}' nor a '{new}' field"),
+        )));
+    }
+    if !blocked.is_empty() {
+        blocked.sort();
+        blocked.dedup();
+        return Ok(Err(plan_blocked(operation, blocked)));
+    }
+    Ok(Ok(plan))
+}
+
+/// What a request amounts to, before deciding whether to refuse it.
+pub(super) struct CollectedFieldEdits {
+    pub(super) plan: FieldEditPlan,
+    pub(super) blocked: Vec<String>,
+    /// Renames where neither the old nor the new field exists.
+    pub(super) missing: Vec<(String, String)>,
+}
+
+pub(super) fn collect_field_edits(
+    content: &str,
+    reference: &str,
+    blocks: &[(usize, usize)],
+    request: &FieldEditRequest,
+) -> anyhow::Result<CollectedFieldEdits> {
     let units = blocks
         .iter()
         .map(|&block| read_unit(content, block))
         .collect::<anyhow::Result<Vec<_>>>()?;
     let mut plan = FieldEditPlan::default();
     let mut blocked = Vec::new();
+    let mut missing = Vec::new();
 
     for name in &request.removes {
         let holders: Vec<&UnitFields> = units
@@ -421,15 +455,10 @@ pub(super) fn plan_field_edits(
                 Some(existing) => {
                     plan.already_renamed
                         .push((old.clone(), new.clone(), existing.value.clone()));
-                    continue;
                 }
-                None => {
-                    return Ok(Err(invalid_arg(
-                        RENAME,
-                        &format!("'{reference}' has neither a '{old}' nor a '{new}' field"),
-                    )))
-                }
+                None => missing.push((old.clone(), new.clone())),
             }
+            continue;
         }
         for unit in &units {
             for property in &unit.properties {
@@ -456,12 +485,11 @@ pub(super) fn plan_field_edits(
         plan.renamed.push((old.clone(), new.clone(), holders.len()));
     }
 
-    if !blocked.is_empty() {
-        blocked.sort();
-        blocked.dedup();
-        return Ok(Err(plan_blocked(operation, blocked)));
-    }
-    Ok(Ok(plan))
+    Ok(CollectedFieldEdits {
+        plan,
+        blocked,
+        missing,
+    })
 }
 
 /// Quoted strings in `content` that name a removed or renamed field as a

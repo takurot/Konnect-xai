@@ -533,24 +533,25 @@ fn rounded(node: &SexpNode) -> SexpNode {
     }
 }
 
-/// Every property by name and every pin by unit and number.
-fn clauses(source: &str) -> std::collections::BTreeMap<String, SexpNode> {
+/// Every property by symbol and name, and every pin by unit and number.
+pub(super) fn clauses(source: &str) -> std::collections::BTreeMap<String, SexpNode> {
     let root = parse_sexp(source).unwrap();
-    let symbol = root.find("symbol").unwrap();
-    let properties = symbol.find_all("property").into_iter().map(|property| {
-        let name = property.get(1).unwrap().as_str().unwrap();
-        (format!("property {name}"), rounded(property))
-    });
-    let units = symbol.find_all("symbol").into_iter();
-    let pins = units.flat_map(|unit| {
-        let name = unit.get(1).unwrap().as_str().unwrap();
-        let pins = unit.find_all("pin").into_iter();
-        pins.map(move |pin| {
-            let number = pin.find_str("number").unwrap();
-            (format!("pin {name} {number}"), rounded(pin))
-        })
-    });
-    properties.chain(pins).collect()
+    let text = |node: &SexpNode| node.get(1).unwrap().as_str().unwrap().to_string();
+    let mut clauses = std::collections::BTreeMap::new();
+    for symbol in root.find_all("symbol") {
+        for property in symbol.find_all("property") {
+            let key = format!("{} property {}", text(symbol), text(property));
+            assert!(clauses.insert(key, rounded(property)).is_none());
+        }
+        for unit in symbol.find_all("symbol") {
+            for pin in unit.find_all("pin") {
+                let number = pin.find_str("number").unwrap();
+                let key = format!("pin {} {number}", text(unit));
+                assert!(clauses.insert(key, rounded(pin)).is_none());
+            }
+        }
+    }
+    clauses
 }
 
 #[tokio::test]

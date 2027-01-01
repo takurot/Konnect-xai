@@ -1,0 +1,98 @@
+{
+    "$schema": "https://schemas.kicad.org/erc.v1.json",
+    "coordinate_units": "mm",
+    "date": "2027-01-02T02:37:27",
+    "ignored_checks": [
+        {
+            "description": "Global label only appears once in the schematic",
+            "key": "single_global_label"
+        },
+        {
+            "description": "Four connection points are joined together",
+            "key": "four_way_junction"
+        },
+        {
+            "description": "SPICE model issue",
+            "key": "simulation_model_issue"
+        },
+        {
+            "description": "Assigned footprint doesn't match footprint filters",
+            "key": "footprint_filter"
+        }
+    ],
+    "included_severities": [
+        "error",
+        "warning",
+        "exclusion"
+    ],
+    "kicad_version": "10.0.8",
+    "sheets": [
+        {
+            "path": "/",
+            "uuid_path": "/577b4d5d-2f53-4b11-828f-4fe8e8485b4c",
+            "violations": [
+                {
+                    "description": "Pin not connected",
+                    "items": [
+                        {
+                            "description": "Symbol U1 ピン 1 [A, パッシブ, ライン]",
+                            "pos": {
+                                "x": 43.18,
+                                "y": 50.8
+                            },
+                            "uuid": "e1b1978b-700e-47b6-8e75-26f900183b1b"
+                        }
+                    ],
+                    "severity": "error",
+                    "type": "pin_not_connected"
+                },
+                {
+                    "description": "Pin not connected",
+                    "items": [
+                        {
+                            "description": "Symbol U2 ピン 1 [A, パッシブ, ライン]",
+                            "pos": {
+                                "x": 93.98,
+                                "y": 50.8
+                            },
+                            "uuid": "facc3d58-7cc0-49b2-b0ef-c6ebfd453a0d"
+                        }
+                    ],
+                    "severity": "error",
+                    "type": "pin_not_connected"
+                },
+                {
+                    "description": "現在の構成にはフットプリント ライブラリ 'Package_DIP' が含まれていません",
+                    "items": [
+                        {
+                            "description": "シンボル U1 [Base]",
+                            "pos": {
+                                "x": 50.8,
+                                "y": 50.8
+                            },
+                            "uuid": "cd4f2535-4f4d-45d8-a8a6-80a47ed2be0e"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                },
+                {
+                    "description": "現在の構成にはフットプリント ライブラリ 'Package_DIP' が含まれていません",
+                    "items": [
+                        {
+                            "description": "シンボル U2 [Derived]",
+                            "pos": {
+                                "x": 101.6,
+                                "y": 50.8
+                            },
+                            "uuid": "b748dfa6-86ca-4b43-a6db-9eb8f4479382"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "footprint_link_issues"
+                }
+            ]
+        }
+    ],
+    "source": "p.kicad_sch"
+}

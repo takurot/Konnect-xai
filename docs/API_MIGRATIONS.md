@@ -3,6 +3,35 @@
 Konnect's tool schemas are public API. This file records intentional argument
 removals and the supported replacement workflow.
 
+## Unreleased: edit a library symbol's properties (#30)
+
+New tool `edit_library_symbol` in `library`. It takes `library_path` and
+`symbol_name`, and at least one of:
+
+- `properties`, an object with any of `footprint`, `datasheet`, `description`,
+  `keywords`, `fp_filters` and `fields`, as in `create_symbol`. Omitted ones stay
+  as they are, and an empty value clears one.
+- `remove_fields`, a list of user fields to delete.
+- `rename_fields`, user fields to rename as `{old: new}`.
+
+Field names follow the rules of `edit_schematic_component`. Every operation is
+checked before anything is written, and `plan_blocked` lists every reason. A
+repeated call writes nothing and returns `changed: false`.
+
+On a symbol that extends another:
+
+- Only the named symbol changes. Removing or renaming a field it only inherits is
+  refused, with a reason that starts with `not_own_field`. That includes repeating
+  a call that removed the symbol's own copy of a field its parent also has.
+- KiCad shows the parent's value where a derived symbol has no user field of that
+  name, or an empty footprint, datasheet, description, keywords or filters.
+  `inherited_fields` lists the edited properties that now show a parent's value.
+- `derived_symbols` lists the symbols that extend the edited one and keep their own
+  copy of an edited property.
+
+Parts already on a schematic do not change. `update_symbols_from_library` refreshes
+their definition, and `edit_schematic_component` sets their fields.
+
 ## Unreleased: set or clear a footprint lock (#37)
 
 `edit_component` takes an optional boolean `locked`: `true` locks the footprint, `false`

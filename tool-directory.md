@@ -13,7 +13,7 @@ Compatibility notes for removed or narrowed arguments are recorded in
 ## Overview
 
 - **21 toolsets** organized into 10 categories
-- **241 registered tools** + **7 always-visible meta-tools** = **248 total**
+- **242 registered tools** + **7 always-visible meta-tools** = **249 total**
 - **Discovery pattern**: the server pre-loads only the **starter kit** (`project`, `config`) so baseline `tools/list` costs ~2K tokens instead of ~23K. The LLM reads `list_toolboxes` → calls `load_toolset(name)` to expose additional tools on demand; `unload_toolset(name)` prunes them. `tools/list_changed` is notified on every mutation. If the LLM calls a tool whose toolset isn't loaded, the error names the owning toolset so recovery is a single `load_toolset` hop. `load_toolset` also accepts an array of names to load several toolsets with a single `tools/list` refresh.
 - **Live-only tools**: every tool registered with `BoardAccess::LiveOnly` serves a description that starts with "Requires KiCad running with the board open; there is no saved-file fallback." The server adds the sentence from `board_access` (`ToolDef::served_description`), so the tool sources do not repeat it.
 - **Observability**: every `tools/call` is recorded — ring buffer of the last 100 calls + per-tool counters + JSONL at `<konnect dir>/logs/calls.jsonl`. The LLM self-diagnoses via `get_recent_calls` and `server_stats`.
@@ -354,8 +354,8 @@ and Windows servers do not.
 
 ## Library
 
-### `library` · 17 tools
-**Purpose:** Search, register, and author symbol and footprint libraries — create symbols and footprints, edit pads, graphics, metadata and 3D models.
+### `library` · 18 tools
+**Purpose:** Search, register, and author symbol and footprint libraries — create symbols and footprints, edit symbol properties, pads, graphics, metadata and 3D models.
 **Source:** [`crates/konnect-core/src/tools/library.rs`](crates/konnect-core/src/tools/library.rs)
 
 | Tool | Description |
@@ -368,6 +368,7 @@ and Windows servers do not.
 | `register_footprint_library` | Register an existing `.pretty` directory (absolute path) in the KiCAD global or project library table; `project` is the `.kicad_pro` or its directory. Reports `inserted`/`unchanged`/`updated`; a nickname bound to another URI fails with `state: "conflict"` and the table's `uri`. Set `replace_existing` to update a stale URI in place while preserving entry metadata. |
 | `list_footprint_libraries` | List all registered footprint libraries (global and/or project). |
 | `create_symbol` | Create a new KiCAD schematic symbol and append it to a `.kicad_sym` library, with its footprint, description, keywords, footprint filters, user fields and hidden pins. |
+| `edit_library_symbol` | Set, remove or rename the footprint, datasheet, description, keywords, footprint filters and user fields of one symbol in a `.kicad_sym` library. One call is written whole or refused whole, and a repeat writes nothing. On a symbol that `extends` another, removing or renaming a field it only inherits is refused (`not_own_field`); `inherited_fields` lists what now shows the parent's value, and `derived_symbols` who kept their own copy of an edited parent's property. Placed parts do not change. |
 | `delete_symbol` | Delete a symbol definition from a `.kicad_sym` library. |
 | `list_symbols_in_library` | List all symbol names defined in a `.kicad_sym` library file. |
 | `register_symbol_library` | Register an existing `.kicad_sym` file (absolute path) in the KiCAD global or project symbol table; `project` is the `.kicad_pro` or its directory. Reports `inserted`/`unchanged`/`updated`; a nickname bound to another URI fails with `state: "conflict"` and the table's `uri`. Set `replace_existing` to update a stale URI in place while preserving entry metadata. |
