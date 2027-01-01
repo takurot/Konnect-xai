@@ -17,8 +17,13 @@ request. The batch tool now applies the same check to each pin.
 - The label type counts. A `global_label` `SDA` on a net with only a local
   label `SDA` is refused, and so is a local label on a net named by a power
   symbol of the same name.
-- `allow_join: true` writes the second name, as before.
-- A route that touches an unselected net still refuses the complete batch.
+- `allow_join: true` writes the second name, as before. A global label is now
+  also written where a local label of the same name sits, and a local label
+  where a global one sits. Before, the item was reported as `deduplicated` and
+  nothing was written.
+- A route that touches an unselected net still refuses the complete batch,
+  also when the pin itself has another name. A net with the same name but
+  another label type or a power symbol now counts as unselected.
 
 `connect_to_net`'s refusal message now also gives the existing names.
 

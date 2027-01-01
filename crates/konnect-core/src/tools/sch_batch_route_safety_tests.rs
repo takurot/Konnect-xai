@@ -276,3 +276,46 @@ async fn a_named_pin_whose_stub_crosses_a_foreign_pin_refuses_the_whole_batch() 
         .unwrap();
     assert_refused_unchanged(&path, &before, result);
 }
+
+/// R1 bare at the origin and R2 at (5, 0) with a local label `SDA` on it.
+fn bare_pin_beside_a_local_sda() -> (tempfile::TempDir, PathBuf, String) {
+    let (directory, path, content) = fixture(&[("R1", 0., 0.), ("R2", 5., 0.)]);
+    let content = format!(
+        "{}(label \"SDA\" (at 5 0 0) (uuid \"l-sda\")))",
+        content.strip_suffix(')').unwrap()
+    );
+    std::fs::write(&path, &content).unwrap();
+    (directory, path, content)
+}
+
+#[tokio::test]
+async fn a_global_stub_over_a_local_net_of_that_name_refuses_the_whole_batch() {
+    for order in [["R1", "R2"], ["R2", "R1"]] {
+        let (_directory, path, before) = bare_pin_beside_a_local_sda();
+        let pins = order.map(|reference| json!({"reference": reference, "pin_number": "1"}));
+        let args = json!({"schematic": path, "net_name": "SDA", "label_type": "global_label",
+            "stub_length": 10., "direction": "right", "pins": pins});
+        let result = handle_batch_connect_to_net(&args, &context())
+            .await
+            .unwrap();
+        assert_refused_unchanged(&path, &before, result);
+    }
+}
+
+#[tokio::test]
+async fn allow_join_writes_a_global_label_over_a_local_one_of_that_name() {
+    let (_directory, path, _) = bare_pin_beside_a_local_sda();
+    let args = json!({"schematic": path, "net_name": "SDA", "label_type": "global_label",
+        "allow_join": true, "pins": [{"reference": "R2", "pin_number": "1"}]});
+    let result = handle_batch_connect_to_net(&args, &context())
+        .await
+        .unwrap();
+    assert!(!result.is_error, "{result:?}");
+    let root = konnect_sexp::parse_sexp(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert!(
+        extract_all_net_labels(&root)
+            .iter()
+            .any(|l| l.kind == LabelKind::GlobalLabel && (l.x, l.y) == (5., 0.)),
+        "{result:?}"
+    );
+}

@@ -27,7 +27,9 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use super::sch_connectivity::{ConnectivityIndex, COINCIDENT_TOLERANCE};
-use super::sch_route_safety::{allow_join, check_endpoint_name, check_route, select_route};
+use super::sch_route_safety::{
+    allow_join, check_batch_stub, check_route, select_route, BatchStubRefusal,
+};
 // Re-use the single-item component placer and pin-to-pin router.
 use super::sch_annotate::opt_string;
 use super::sch_components::{
@@ -554,11 +556,11 @@ async fn handle_batch_connect_to_net(
     let mut added: Vec<serde_json::Value> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
     let mut result = BatchOutcome::new(pins.len());
-    // Label positions already carrying this net, so a second never lands on
+    // Label positions already carrying this label, so a second never lands on
     // the first. Seeded from the file, extended as we go.
     let mut labelled: Vec<(f64, f64)> = extract_labels(&tree)
         .iter()
-        .filter(|l| l.net == net_name)
+        .filter(|l| l.kind == label_kind && l.net == net_name)
         .map(|l| (l.x, l.y))
         .collect();
 
@@ -603,22 +605,23 @@ async fn handle_batch_connect_to_net(
             None => crate::tools::sch_wiring::insert_before_close(&content, &inserts)?,
         };
         let staged_tree = konnect_sexp::parse_sexp(&staged_source)?;
-        if let Err(refusal) = check_route(
+        match check_batch_stub(
             &staged_tree,
-            &[((px, py), (lx, ly))],
-            &[(px, py)],
-            Some(&net_name),
+            ((px, py), (lx, ly)),
+            &net_name,
+            label_kind,
             allow,
         ) {
-            return Ok(result.refuse(&refusal, Some(index), &sch_path));
-        }
-        if let Err(refusal) =
-            check_endpoint_name(&staged_tree, (px, py), &net_name, label_kind, allow)
-        {
-            let failure = ItemFailure::from_result(index, &refusal);
-            errors.push(failure.message.clone());
-            result.failures.push(failure);
-            continue;
+            Ok(()) => {}
+            Err(BatchStubRefusal::Route(refusal)) => {
+                return Ok(result.refuse(&refusal, Some(index), &sch_path));
+            }
+            Err(BatchStubRefusal::Name(refusal)) => {
+                let failure = ItemFailure::from_result(index, &refusal);
+                errors.push(failure.message.clone());
+                result.failures.push(failure);
+                continue;
+            }
         }
 
         // Symbols stack several pins on one endpoint; a label each renders as
