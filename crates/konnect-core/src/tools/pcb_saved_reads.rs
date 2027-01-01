@@ -210,7 +210,7 @@ pub(crate) fn saved_nets(content: &str) -> Result<Vec<(String, Option<i64>)>, St
         .collect())
 }
 
-fn collect_net_names(node: &SexpNode, names: &mut BTreeSet<String>) {
+pub(super) fn collect_net_names(node: &SexpNode, names: &mut BTreeSet<String>) {
     let Some(children) = node.children() else {
         return;
     };

@@ -1269,3 +1269,154 @@ fn pad_nets_round_trip_on_the_open_board() {
     assert!(footprints == items(&["footprint"]), "a footprint changed");
     assert_eq!(std::fs::read(&board).unwrap(), before_file);
 }
+
+/// Add, re-net and delete copper on the open board, and ask for a net that
+/// KiCad does not accept on a pad. The board must come back to what it was.
+#[test]
+#[ignore = "requires KiCad's PCB Editor holding KONNECT_LIVE_KICAD_BOARD"]
+fn bulk_track_and_via_edits_are_one_step_in_kicad() {
+    let board = std::path::PathBuf::from(
+        std::env::var("KONNECT_LIVE_KICAD_BOARD")
+            .expect("KONNECT_LIVE_KICAD_BOARD must name the open board"),
+    );
+    let socket = std::env::var("KICAD_API_SOCKET").expect("KICAD_API_SOCKET is required");
+    let before_file = std::fs::read(&board).unwrap();
+    // KiCad orders the items itself, and builds teardrops anew. They are zones.
+    let items = || -> Vec<String> {
+        let text = KiCadIpcClient::new(&socket)
+            .save_document_to_string()
+            .unwrap();
+        let board = parse_sexp(&text).unwrap();
+        let items = board.children().unwrap().iter();
+        let mut items: Vec<String> = items
+            .filter(|item| item.head() != Some("zone"))
+            .map(|item| format!("{item:?}"))
+            .collect();
+        items.sort_unstable();
+        items
+    };
+    let mut mcp = McpProcess::spawn(&socket);
+    mcp.tool("load_toolset", json!({"name": "pcb_routing"}));
+    let mut call = |tool: &str, mut args: Value| -> Value {
+        args["board"] = json!(board);
+        let response = mcp.request("tools/call", json!({"name": tool, "arguments": args}));
+        let text = response["result"]["content"][0]["text"].as_str().unwrap();
+        serde_json::from_str(text).unwrap_or_else(|_| panic!("{tool}: {text}"))
+    };
+    let mut edit = |mut args: Value| -> Value {
+        let listed = call("list_tracks_and_vias", json!({"limit": 1}));
+        assert_eq!(listed["source"], "ipc", "{listed}");
+        args["expected_routing_revision"] = listed["routing_revision"].clone();
+        call("edit_tracks_and_vias", args)
+    };
+
+    let before = items();
+    let text = KiCadIpcClient::new(&socket)
+        .save_document_to_string()
+        .unwrap();
+    let tree = parse_sexp(&text).unwrap();
+    let net_of = |item: &SexpNode| item.find_str("net").map(str::to_string);
+    let point = |item: &SexpNode, tag: &str| -> Option<(f64, f64)> {
+        let point = item.find(tag)?;
+        Some((point.get_f64(1)?, point.get_f64(2)?))
+    };
+    let segments = tree.find_all("segment");
+    let net = net_of(segments[0]).unwrap();
+    let other = segments
+        .iter()
+        .filter_map(|item| net_of(item))
+        .find(|name| *name != net)
+        .expect("two routed nets");
+
+    // New copper away from the board: add, move to another net, delete.
+    let added = edit(json!({
+        "add_tracks": [{"net_name": net, "layer": "F.Cu", "width": 0.25, "x1": 5, "y1": 5, "x2": 9.5, "y2": 5}],
+        "add_vias": [{"net_name": net, "x": 9.5, "y": 5, "pad_size": 0.6, "drill": 0.3}]
+    }));
+    assert_eq!(added["changed"], true, "{added}");
+    let new = [
+        added["added_tracks"][0]["uuid"].clone(),
+        added["added_vias"][0]["uuid"].clone(),
+    ];
+    let moved = edit(json!({"set_net": [{"net_name": other, "uuids": new}]}));
+    assert_eq!(moved["net_changed_count"], 2, "{moved}");
+    let deleted = edit(json!({"delete": new}));
+    assert_eq!(deleted["deleted_count"], 2, "{deleted}");
+    assert!(before == items(), "the board is not as before");
+
+    // Copper that ends on a pad keeps the net of the pad.
+    let pads: Vec<(f64, f64)> = tree
+        .find_all("footprint")
+        .into_iter()
+        .filter(|footprint| {
+            let at = footprint.find("at").unwrap();
+            at.get_f64(3).unwrap_or(0.0) == 0.0
+        })
+        .flat_map(|footprint| {
+            let (x, y) = point(footprint, "at").unwrap();
+            let pads = footprint.find_all("pad").into_iter();
+            pads.filter(|pad| pad.find("net").is_some())
+                .filter_map(|pad| point(pad, "at"))
+                .map(move |(dx, dy)| (x + dx, y + dy))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let touches_a_pad = |item: &&&SexpNode| {
+        ["start", "end"].iter().any(|tag| {
+            let end = point(item, tag).unwrap();
+            let same =
+                |pad: &(f64, f64)| (pad.0 - end.0).abs() < 1e-6 && (pad.1 - end.1).abs() < 1e-6;
+            pads.iter().any(same)
+        })
+    };
+    let on_pad = segments
+        .iter()
+        .filter(|item| item.find("locked").is_none())
+        .find(touches_a_pad)
+        .expect("a segment that ends on a pad");
+    let wrong = [&net, &other]
+        .into_iter()
+        .find(|name| net_of(on_pad).as_ref() != Some(*name))
+        .unwrap();
+    let on_pad = on_pad.find_str("uuid").unwrap();
+    let grouped = |uuid: &str| {
+        ["group", "generated"].iter().any(|head| {
+            let groups = tree.find_all(head).into_iter();
+            groups
+                .filter_map(|group| group.find("members"))
+                .any(|members| format!("{members:?}").contains(uuid))
+        })
+    };
+    let free = |item: &&&SexpNode| {
+        let uuid = item.find_str("uuid").unwrap();
+        uuid != on_pad && !grouped(uuid) && item.find("locked").is_none()
+    };
+    let unrelated = segments.iter().rev().find(free).unwrap();
+    let unrelated = unrelated.find_str("uuid").unwrap();
+    for delete in [json!([]), json!([unrelated])] {
+        let refused = edit(json!({
+            "delete": delete,
+            "set_net": [{"net_name": wrong, "uuids": [on_pad]}]
+        }));
+        println!("LIVE_ROUTING_REVERSED {}", refused["message"]);
+        assert_eq!(refused["error"]["kind"], "plan_blocked", "{refused}");
+        let message = refused["message"].as_str().unwrap();
+        assert!(message.contains("published and then reversed"), "{message}");
+        assert!(before == items(), "the reversal left a difference");
+    }
+
+    // A group loses its deleted member. This one stays deleted.
+    let member = segments.iter().find(|item| {
+        let uuid = item.find_str("uuid").unwrap();
+        grouped(uuid) && item.find("locked").is_none()
+    });
+    if let Some(member) = member {
+        let result = edit(json!({"delete": [member.find_str("uuid").unwrap()]}));
+        println!("LIVE_ROUTING_GROUP {result}");
+        if result["error"]["kind"] != "plan_blocked" {
+            assert_eq!(result["deleted_count"], 1, "{result}");
+            assert_eq!(result["removed_from_groups"].as_array().unwrap().len(), 1);
+        }
+    }
+    assert_eq!(std::fs::read(&board).unwrap(), before_file);
+}

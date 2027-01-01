@@ -313,7 +313,11 @@ fn has_field(message: &[u8], tag: u32) -> anyhow::Result<bool> {
 
 /// The protobuf `message` with its field `tag` replaced by the encoded
 /// `field`, or `field` added at the end. Every other byte is kept.
-pub(super) fn replace_field(message: &[u8], tag: u32, field: &[u8]) -> anyhow::Result<Vec<u8>> {
+pub(in crate::tools) fn replace_field(
+    message: &[u8],
+    tag: u32,
+    field: &[u8],
+) -> anyhow::Result<Vec<u8>> {
     let mut field = Some(field);
     let mut replaced = Vec::with_capacity(message.len());
     for (found, bytes) in fields(message)? {

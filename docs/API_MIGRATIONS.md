@@ -3,6 +3,29 @@
 Konnect's tool schemas are public API. This file records intentional argument
 removals and the supported replacement workflow.
 
+## Unreleased: edit many tracks and vias in one transaction (#37)
+
+Two new tools in `pcb_routing`. No existing tool changes.
+
+- `list_tracks_and_vias` lists segments, arcs and vias with their UUIDs, and the
+  `routing_revision` of the board.
+- `edit_tracks_and_vias` takes that revision as `expected_routing_revision`, and `add_tracks`,
+  `add_vias`, `delete` and `set_net` in any combination, at most 2000 items. All of it is done
+  or the call is an error. Use it to delete a via or an arc.
+
+Behaviour to know:
+
+- Any change of a track or via makes the revision stale, a repeated call too. A success returns
+  the next revision.
+- A locked item, a member of a locked group or tuning pattern, and a net that the board does
+  not have refuse the whole call.
+- On an open board it needs KiCad 10.0.8. KiCad puts copper that is connected to a pad, also
+  through other copper, on the net of that pad. The edit is then reversed and refused as
+  `plan_blocked`, which leaves two undo steps. If the result cannot be proved or reversed, it
+  is `mutation_outcome_uncertain`.
+- In the saved file the result is not seen by KiCad, so it warns about pads and teardrops.
+- Clearance is not checked. Refill the zones and run DRC.
+
 ## Unreleased: board outlines of any shape (#37)
 
 New tool `add_board_outline_path` in `pcb_board`. It takes `points`, 2 to 1000 corners

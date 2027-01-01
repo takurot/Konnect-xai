@@ -659,6 +659,8 @@ fn backticked_tool_names_in_prose_exist_in_the_registry() {
     const NOT_TOOLS: &[&str] = &[
         "copper_pour",
         "refill_needed",
+        "mutation_outcome_uncertain",
+        "routing_revision",
         "arc_through",
         "load_toolset",
         "unload_toolset",

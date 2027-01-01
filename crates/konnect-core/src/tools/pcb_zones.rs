@@ -426,7 +426,7 @@ impl<'a> BoardText<'a> {
         Ok((apply_edits(self.content.to_string(), vec![edit]), index + 1))
     }
 
-    fn with_head<'s>(
+    pub(super) fn with_head<'s>(
         &'s self,
         heads: &'s [&str],
     ) -> impl Iterator<Item = (usize, (usize, usize), &'s SexpNode)> {
@@ -436,8 +436,16 @@ impl<'a> BoardText<'a> {
             .filter(|(_, _, node)| node.head().is_some_and(|head| heads.contains(&head)))
     }
 
+    pub(super) fn content(&self) -> &'a str {
+        self.content
+    }
+
+    pub(super) fn revision_prefix(&self) -> &'static str {
+        self.revision_prefix
+    }
+
     /// Groups, and the generated items that hold members the same way.
-    fn groups(&self) -> impl Iterator<Item = (usize, (usize, usize), &SexpNode)> {
+    pub(super) fn groups(&self) -> impl Iterator<Item = (usize, (usize, usize), &SexpNode)> {
         self.with_head(&["group", "generated"])
     }
 
@@ -510,6 +518,25 @@ impl<'a> BoardText<'a> {
         false
     }
 
+    /// What happens to the groups when the items that `gone` accepts leave.
+    pub(super) fn groups_without(&self, gone: &dyn Fn(&str) -> bool) -> GroupsLeft {
+        let mut result = GroupsLeft::default();
+        for (index, (start, _), group) in self.groups() {
+            if !members(group).iter().filter_map(SexpNode::as_str).any(gone) {
+                continue;
+            }
+            let remaining = without_members(group, gone);
+            result.left.push(json!({
+                "name": group.get(1).and_then(SexpNode::as_str),
+                "uuid": identity(group),
+                "now_empty": members(&remaining).is_empty(),
+            }));
+            result.edits.extend(member_edits(self.content, start, gone));
+            result.replaced.insert(index, remaining);
+        }
+        result
+    }
+
     /// The board text without the `position`-th zone, and the groups it left.
     fn without_zone(&self, position: usize, uuid: &str) -> Result<(String, Vec<Value>), String> {
         let (zone_index, (start, _), _) = self
@@ -518,19 +545,12 @@ impl<'a> BoardText<'a> {
             .ok_or("the zone is not in the file")?;
         let (start, end) = find_block_with_leading_whitespace(self.content, start)
             .ok_or("the zone's end could not be found")?;
-        let mut edits = vec![SexpEdit::delete(start, end)];
-        let mut replaced = HashMap::new();
-        let mut left = Vec::new();
-        for (index, (start, _), group) in self.groups().filter(|(_, _, group)| holds(group, uuid)) {
-            edits.extend(member_edits(self.content, start, uuid));
-            let remaining = without_member(group, uuid);
-            left.push(json!({
-                "name": group.get(1).and_then(SexpNode::as_str),
-                "uuid": identity(group),
-                "now_empty": members(&remaining).is_empty(),
-            }));
-            replaced.insert(index, remaining);
-        }
+        let GroupsLeft {
+            mut edits,
+            replaced,
+            left,
+        } = self.groups_without(&|member| member == uuid);
+        edits.push(SexpEdit::delete(start, end));
 
         let updated = apply_edits(self.content.to_string(), edits);
         let expected = children(&self.tree)
@@ -545,12 +565,21 @@ impl<'a> BoardText<'a> {
     }
 }
 
+/// The groups that lose a member: the edits of the text, each group as it will
+/// be by its index among the root's children, and what the response says.
+#[derive(Default)]
+pub(super) struct GroupsLeft {
+    pub(super) edits: Vec<SexpEdit>,
+    pub(super) replaced: HashMap<usize, SexpNode>,
+    pub(super) left: Vec<Value>,
+}
+
 pub(super) fn children(node: &SexpNode) -> &[SexpNode] {
     node.children().unwrap_or(&[])
 }
 
 /// `uuid`, or the names older formats gave it.
-fn identity(node: &SexpNode) -> Option<&str> {
+pub(super) fn identity(node: &SexpNode) -> Option<&str> {
     ["uuid", "tstamp", "id"]
         .iter()
         .find_map(|tag| node.find_str(tag))
@@ -558,7 +587,7 @@ fn identity(node: &SexpNode) -> Option<&str> {
 
 /// Only an absent lock or `(locked no)` is unlocked. Older formats write a bare
 /// `locked`.
-fn is_locked(node: &SexpNode) -> bool {
+pub(super) fn is_locked(node: &SexpNode) -> bool {
     children(node).iter().any(|child| match child {
         SexpNode::Atom(word) => word == "locked",
         SexpNode::List(_) => {
@@ -568,7 +597,7 @@ fn is_locked(node: &SexpNode) -> bool {
     })
 }
 
-fn members(group: &SexpNode) -> &[SexpNode] {
+pub(super) fn members(group: &SexpNode) -> &[SexpNode] {
     group
         .find("members")
         .and_then(|members| children(members).get(1..))
@@ -581,7 +610,7 @@ fn holds(group: &SexpNode, uuid: &str) -> bool {
         .any(|member| member.as_str() == Some(uuid))
 }
 
-fn without_member(group: &SexpNode, uuid: &str) -> SexpNode {
+fn without_members(group: &SexpNode, gone: &dyn Fn(&str) -> bool) -> SexpNode {
     SexpNode::List(
         children(group)
             .iter()
@@ -589,7 +618,7 @@ fn without_member(group: &SexpNode, uuid: &str) -> SexpNode {
                 SexpNode::List(items) if child.head() == Some("members") => SexpNode::List(
                     items
                         .iter()
-                        .filter(|item| item.as_str() != Some(uuid))
+                        .filter(|item| !item.as_str().is_some_and(gone))
                         .cloned()
                         .collect(),
                 ),
@@ -599,9 +628,9 @@ fn without_member(group: &SexpNode, uuid: &str) -> SexpNode {
     )
 }
 
-/// Deletions of `uuid`, each with the whitespace before it, from the
-/// `(members …)` of the group that starts at `group`.
-fn member_edits(content: &str, group: usize, uuid: &str) -> Vec<SexpEdit> {
+/// Deletions of the members that `gone` accepts, each with the whitespace before
+/// it, from the `(members …)` of the group that starts at `group`.
+fn member_edits(content: &str, group: usize, gone: &dyn Fn(&str) -> bool) -> Vec<SexpEdit> {
     find_direct_child_blocks_at(content, group)
         .into_iter()
         .map(|(start, end)| (start, leading_tokens(&content[start..end], usize::MAX)))
@@ -614,7 +643,7 @@ fn member_edits(content: &str, group: usize, uuid: &str) -> Vec<SexpEdit> {
             tokens
                 .windows(2)
                 .filter(|pair| {
-                    content[start + pair[1].0..start + pair[1].1].trim_matches('"') == uuid
+                    gone(content[start + pair[1].0..start + pair[1].1].trim_matches('"'))
                 })
                 .map(|pair| SexpEdit::delete(start + pair[0].1, start + pair[1].1))
                 .collect::<Vec<_>>()

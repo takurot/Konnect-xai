@@ -67,6 +67,13 @@ mod placement_value_tests;
 pub mod project;
 #[cfg(test)]
 mod project_file_writer_tests;
+mod routing_edit;
+mod routing_edit_live;
+#[cfg(test)]
+mod routing_edit_live_tests;
+#[cfg(test)]
+mod routing_edit_tests;
+mod routing_items;
 #[cfg(test)]
 mod saved_reads_tests;
 pub mod sch_analysis;

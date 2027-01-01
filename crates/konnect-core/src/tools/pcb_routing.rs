@@ -239,6 +239,8 @@ pub fn tools() -> Vec<ToolDef> {
             |args, ctx| async move { handle_modify_trace(args, ctx).await }
         )
         .with_board_access(crate::tools::BoardAccess::LiveOnly),
+        super::routing_items::list_tool(),
+        super::routing_edit::edit_tool(),
         tool!(
             "create_netclass",
             "Create or update a netclass in the project's design rules. Writes \
