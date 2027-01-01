@@ -242,11 +242,13 @@ async fn the_same_call_twice_writes_nothing_the_second_time() {
     });
     library.edit("Base", args.clone()).await;
     let written = library.text();
-    // A read-only file shows that no write is attempted.
-    let mut permissions = std::fs::metadata(&library.path).unwrap().permissions();
-    permissions.set_readonly(true);
-    std::fs::set_permissions(&library.path, permissions).unwrap();
+    // An atomic replacement would leave a file with a new date.
+    let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+    let file = std::fs::File::options().write(true).open(&library.path);
+    file.unwrap().set_modified(old).unwrap();
     let response = library.edit("Base", args).await;
+    let modified = std::fs::metadata(&library.path).unwrap().modified();
+    assert_eq!(modified.unwrap(), old);
     assert_eq!(library.text(), written);
     assert_eq!(response["changed"], false, "{response}");
     assert_eq!(response["set_fields"], json!([]));
@@ -430,6 +432,12 @@ async fn a_description_kept_under_its_old_name_is_edited_there() {
     assert_eq!(response["properties"]["ki_description"], "New");
     assert_eq!(response["set_fields"], json!(["ki_description"]));
     assert!(response["properties"].get("Description").is_none());
+    // With both, KiCad takes the later one.
+    let both = LIB.replace("\"Vendor\" \"Acme\"", "\"ki_description\" \"old\"");
+    let reasons = Library::new(&both)
+        .blocked("Base", json!({"properties": {"description": "New"}}))
+        .await;
+    assert!(reasons[0].contains("'ki_description'"), "{reasons:?}");
 }
 
 #[tokio::test]
@@ -458,8 +466,14 @@ async fn malformed_arguments_are_refused_without_writing() {
         (json!({"properties": {}}), "properties"),
         (json!({"properties": {"fields": {}}}), "properties"),
         (json!({"properties": []}), "properties"),
-        (json!({"properties": {"value": "x"}}), "properties"),
-        (json!({"properties": {"Footprint": "A:B"}}), "properties"),
+        (
+            json!({"properties": {"description": "x", "value": "x"}}),
+            "properties",
+        ),
+        (
+            json!({"properties": {"description": "x", "Footprint": "A:B"}}),
+            "properties",
+        ),
         (json!({"properties": {"footprint": "SOIC"}}), "footprint"),
         (json!({"properties": {"footprint": null}}), "footprint"),
         (
