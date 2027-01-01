@@ -6,7 +6,7 @@
 //! drop an unreadable item or put it at (0, 0), and a block move must not pass
 //! over an item it cannot see.
 
-use super::sch_block_symbols::{PlacedSymbol, PlacedUnit, Texts};
+use super::sch_block_symbols::{PlacedSymbol, PlacedUnit, SharedSymbolData, Texts};
 use super::sch_connectivity::schematic_point;
 use super::sch_values::SCHEMATIC_COORD_LIMIT_MM;
 use konnect_sexp::geometry::{arc_bbox, round6};
@@ -219,10 +219,7 @@ pub(super) struct SheetItem {
 /// Every item on the sheet that has a position, or a reason per item that
 /// cannot be read.
 pub(super) fn read_items(tree: &SexpNode) -> Result<Vec<SheetItem>, Vec<String>> {
-    let library = tree
-        .find("lib_symbols")
-        .map(|node| node.find_all("symbol"))
-        .unwrap_or_default();
+    let shared = SharedSymbolData::of(tree);
     let nodes = tree
         .children()
         .unwrap_or_default()
@@ -231,7 +228,7 @@ pub(super) fn read_items(tree: &SexpNode) -> Result<Vec<SheetItem>, Vec<String>>
     let mut items = Vec::new();
     let mut unreadable = Vec::new();
     for (index, node) in nodes.enumerate() {
-        match read_item(index, node, &library) {
+        match read_item(index, node, &shared) {
             Ok(item) => items.extend(item),
             Err(reason) => unreadable.push(reason),
         }
@@ -246,7 +243,7 @@ pub(super) fn read_items(tree: &SexpNode) -> Result<Vec<SheetItem>, Vec<String>>
 fn read_item(
     index: usize,
     node: &SexpNode,
-    library: &[&SexpNode],
+    shared: &SharedSymbolData,
 ) -> Result<Option<SheetItem>, String> {
     let tag = node.head().unwrap_or_default();
     let uuid = own_uuid(node);
@@ -289,11 +286,11 @@ fn read_item(
         anchor,
         positions,
     };
-    let mut texts = Texts::of(node);
+    let mut texts = Texts::of(node, &shared.instance_paths(node));
     let mut pin_lines = None;
     match kind {
         "symbol" => {
-            let placed = PlacedSymbol::read(node, library)
+            let placed = PlacedSymbol::read(node, shared)
                 .map_err(|reason| format!("{}: {reason}", named()))?;
             item.extent = Extent::at(placed.origin);
             item.connections = placed.pins;
@@ -472,7 +469,7 @@ fn kicad_unit(mm: f64) -> f64 {
 // ─── Strict reading ───────────────────────────────────────────────────────────
 
 /// The item's own uuid. KiCad keeps a rule area's on its outline.
-fn own_uuid(node: &SexpNode) -> Option<String> {
+pub(super) fn own_uuid(node: &SexpNode) -> Option<String> {
     node.find_str("uuid")
         .or_else(|| node.find("polyline")?.find_str("uuid"))
         .map(str::to_owned)

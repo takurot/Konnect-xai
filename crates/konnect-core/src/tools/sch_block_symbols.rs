@@ -1,7 +1,7 @@
 //! What a block move reads from a placed symbol and from text: pins, body, and
 //! how far drawn text could reach (#37, `docs/plans/issue-37-move-region.md`).
 
-use super::sch_block_items::{angle_of, is_past_limit, join, own_pair, Extent, Point};
+use super::sch_block_items::{angle_of, is_past_limit, join, own_pair, own_uuid, Extent, Point};
 use super::UNRESOLVED_PIN_GEOMETRY;
 use konnect_sexp::geometry::transform_pin;
 use konnect_sexp::schematic::{
@@ -22,6 +22,46 @@ pub(super) struct PlacedUnit {
     pub(super) unit: u32,
 }
 
+/// What a sheet keeps about its symbols outside the symbols themselves.
+pub(super) struct SharedSymbolData<'a> {
+    library: Vec<&'a SexpNode>,
+    /// The paths of the root sheet's `symbol_instances`, where KiCad 6 keeps
+    /// what later versions keep in each symbol's `instances`.
+    table: Vec<&'a SexpNode>,
+}
+
+impl<'a> SharedSymbolData<'a> {
+    pub(super) fn of(tree: &'a SexpNode) -> Self {
+        let listed = |list: &str, tag: &str| {
+            tree.find(list)
+                .map(|node| node.find_all(tag))
+                .unwrap_or_default()
+        };
+        Self {
+            library: listed("lib_symbols", "symbol"),
+            table: listed("symbol_instances", "path"),
+        }
+    }
+
+    /// Every sheet instance of a symbol. KiCad shows the one of the project it
+    /// has open, and a sheet can keep the paths of several projects.
+    pub(super) fn instance_paths(&self, symbol: &'a SexpNode) -> Vec<&'a SexpNode> {
+        let uuid = own_uuid(symbol);
+        let in_table = self.table.iter().copied().filter(|path| {
+            let last = path.get(1).and_then(SexpNode::as_str);
+            let last = last.and_then(|path| path.rsplit('/').next());
+            uuid.is_some() && last == uuid.as_deref()
+        });
+        symbol
+            .find_all("instances")
+            .iter()
+            .flat_map(|instances| instances.find_all("project"))
+            .flat_map(|project| project.find_all("path"))
+            .chain(in_table)
+            .collect()
+    }
+}
+
 /// A placed symbol as far as a block move needs it.
 pub(super) struct PlacedSymbol {
     pub(super) unit: PlacedUnit,
@@ -34,7 +74,7 @@ pub(super) struct PlacedSymbol {
 }
 
 impl PlacedSymbol {
-    pub(super) fn read(node: &SexpNode, library: &[&SexpNode]) -> Result<Self, String> {
+    pub(super) fn read(node: &SexpNode, shared: &SharedSymbolData) -> Result<Self, String> {
         // The extractor reads an unreadable angle as 0, which moves the pins.
         // It also falls back to unit 1, whose pins may be other ones.
         if !["unit", "body_style", "convert"]
@@ -52,8 +92,9 @@ impl PlacedSymbol {
                 instance.reference, instance.lib_id
             )
         };
-        let definition = find_lib_symbol(library, &instance).ok_or_else(unresolved)?;
-        let units = shown_units(node, instance.unit).ok_or_else(unresolved)?;
+        let definition = find_lib_symbol(&shared.library, &instance).ok_or_else(unresolved)?;
+        let units =
+            shown_units(&shared.instance_paths(node), instance.unit).ok_or_else(unresolved)?;
         if !units.iter().all(|&unit| has_known_pins(definition, unit)) {
             return Err(unresolved());
         }
@@ -117,23 +158,12 @@ fn has_known_pins(definition: &SexpNode, unit: u32) -> bool {
         && pins.iter().all(|pin| is_readable_pin(pin))
 }
 
-/// The unit of the placement and of each of its sheet instances. KiCad shows
-/// the one of the project it has open, and a sheet can keep the paths of
-/// several projects.
-fn shown_units(node: &SexpNode, placed: u32) -> Option<BTreeSet<u32>> {
-    let mut units = BTreeSet::from([placed]);
-    for project in node
-        .find_all("instances")
-        .iter()
-        .flat_map(|instances| instances.find_all("project"))
-    {
-        for path in project.find_all("path") {
-            if let Some(unit) = path.find("unit") {
-                units.insert(unit.get(1)?.as_str()?.parse().ok()?);
-            }
-        }
-    }
-    Some(units)
+/// The unit of the placement and of each of its sheet instances.
+fn shown_units(paths: &[&SexpNode], placed: u32) -> Option<BTreeSet<u32>> {
+    let listed = paths.iter().filter_map(|path| path.find("unit"));
+    std::iter::once(Some(placed))
+        .chain(listed.map(|unit| unit.get(1)?.as_str()?.parse().ok()))
+        .collect()
 }
 
 /// Whether the file says where a library pin is, in a place KiCad keeps it.
@@ -174,8 +204,9 @@ pub(super) struct Texts {
 }
 
 impl Texts {
-    /// The visible fields of an item and, on a label, its name.
-    pub(super) fn of(node: &SexpNode) -> Self {
+    /// The visible fields of an item and, on a label, its name. A sheet
+    /// instance in `paths` can show another text than the saved field.
+    pub(super) fn of(node: &SexpNode, paths: &[&SexpNode]) -> Self {
         let mut texts = Self::default();
         if let Some(SexpNode::Str(name)) = node.get(1) {
             texts.add(name, own_pair(node, "at"), node);
@@ -194,15 +225,28 @@ impl Texts {
                 [name, value, ..] => (name, value),
                 _ => continue,
             };
-            if value.is_empty() || is_hidden(property) {
+            if is_hidden(property) {
                 continue;
             }
-            let shown = if property.find_str("show_name") == Some("yes") {
-                format!("{name}: {value}")
-            } else {
-                value.to_owned()
+            let per_instance = match name {
+                "Reference" => Some("reference"),
+                "Value" => Some("value"),
+                "Footprint" => Some("footprint"),
+                _ => None,
             };
-            texts.add(&shown, own_pair(property, "at"), property);
+            let values = paths
+                .iter()
+                .filter_map(|path| path.find_str(per_instance?))
+                .chain([value])
+                .filter(|value| !value.is_empty());
+            for value in values {
+                let shown = if property.find_str("show_name") == Some("yes") {
+                    format!("{name}: {value}")
+                } else {
+                    value.to_owned()
+                };
+                texts.add(&shown, own_pair(property, "at"), property);
+            }
         }
         texts
     }

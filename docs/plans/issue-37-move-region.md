@@ -84,6 +84,10 @@ of the project it has open), wire and bus
 ends, both ends of a bus entry, and the anchors of junctions, no-connects,
 labels, directive labels and sheet pins.
 
+Sheet instances are the paths in the symbol's `instances` and, for KiCad 6, the
+rows of the root sheet's `symbol_instances`. A KiCad 6 child sheet does not hold
+that table, so there only the saved unit and fields are known.
+
 The move keeps every contact inside the block and every contact outside it. If
 no block item touches an outside item before or after, the set of contacts on
 the sheet is the same. Names are not edited, so joins by name are the same too.

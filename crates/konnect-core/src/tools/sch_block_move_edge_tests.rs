@@ -251,6 +251,11 @@ async fn the_units_of_every_sheet_instance_count() {
     assert_reason(&reasons, &["detach", "U30", "(205, 100)"]);
     let source = with_symbol(&definition, &format!("{} {wire}", symbol([1, 1])));
     moved(&source, only, 0.0, 2.54).await;
+    // KiCad 6 keeps the units in one table on the root sheet.
+    let table = "(symbol_instances (path \"/a/u-U30\" (reference \"U30\") (unit 2)))";
+    let source = with_symbol(&definition, &format!("{} {wire} {table}", symbol([1, 1])));
+    let reasons = blocked(&source, only, 0.0, 2.54).await;
+    assert_reason(&reasons, &["detach", "U30", "(205, 100)"]);
     let source = with_symbol(&definition, &symbol([1, 3]));
     let reasons = blocked(&source, only, 0.0, 2.54).await;
     assert_reason(&reasons, &["U30", "pin geometry"]);
@@ -264,4 +269,24 @@ async fn text_in_a_custom_font_near_a_rule_area_blocks_the_move() {
     let source = with_items(&format!("{} {symbol}", area(195.58, 95.25, 200.66, 127.0)));
     let reasons = blocked(&source, [217.0, 100.0, 220.0, 120.0], 0.0, 2.54).await;
     assert_reason(&reasons, &["rule_area", "R30"]);
+}
+
+/// A reused sheet can show a longer reference than the saved field holds.
+#[tokio::test]
+async fn the_longest_reference_near_a_rule_area_counts() {
+    let symbol = |shown: &str| {
+        format!(
+            "{} (instances (project \"p\" (path \"/a\" (reference \"{shown}\") (unit 1)))))",
+            placed("Device:R", "R30", 218.44, 110.49)
+                .strip_suffix(')')
+                .unwrap()
+        )
+    };
+    let region = area(195.58, 95.25, 200.66, 127.0);
+    let only = [217.0, 100.0, 220.0, 120.0];
+    let source = with_items(&format!("{region} {}", symbol(&"R".repeat(30))));
+    let reasons = blocked(&source, only, 0.0, 2.54).await;
+    assert_reason(&reasons, &["rule_area", "R30"]);
+    let source = with_items(&format!("{region} {}", symbol("R31")));
+    moved(&source, only, 0.0, 2.54).await;
 }
