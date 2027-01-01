@@ -837,14 +837,15 @@ Slice B2, as built, differs from this section in these points:
 - **Files.** Rows, the bar and the obstacle test are in `sch_power_bar.rs`,
   and the arguments in `sch_power_rail_args.rs`.
 - **Uneven rows.** Pins within `COINCIDENT_TOLERANCE` of one depth are a row,
-  and each stub ends exactly on the bar, which starts at the first pin's
-  depth. Stubs of equal length would end beside the bar in KiCad's units.
+  and each stub ends exactly on the bar, which is measured from a pin on
+  the grid when the row has one. Stubs of equal length would end beside the bar in KiCad's units.
 - **Pins too close for two stubs.** Neighbours at most 0.01 mm apart across
   the row, but not on one point, get their own symbols.
 - **A flag gets no bar.** A `PWR_FLAG` names no net, so a bar would join nets
   the caller did not ask to join. Its pins get single symbols with a
   `not_joined_reason`.
-- **Obstacles.** Bus entries count too. A wire closer than 0.01 mm to a
+- **Obstacles.** Bus entries count too, and one whose ends cannot be read
+  keeps the call from drawing any bar. A wire closer than 0.01 mm to a
   planned one counts as touching it. Buses, bus entries and bars planned
   earlier in the call are never on a group's own net.
 - **Blame inside a bar.** `would_join_nets` blames only the pins of the bar

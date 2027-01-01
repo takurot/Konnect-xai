@@ -3,7 +3,7 @@
 //! being drawn (#37 slice B2, `docs/plans/issue-37-power-symbols.md`).
 
 use super::rail::RailPoint;
-use super::rail_args::Spacing;
+use super::rail_args::{Spacing, GRID};
 use crate::mcp::protocol::CallToolResult;
 use crate::tools::analysis_placed_pins_by_reference;
 use crate::tools::sch_connectivity::{NetRoot, COINCIDENT_TOLERANCE};
@@ -75,7 +75,8 @@ impl Axes {
     }
 }
 
-/// Sort `points` along the row that the first one faces out of.
+/// Sort `points` along the row that the first one faces out of, and points at
+/// one position along it by their sheet coordinate.
 pub(super) fn sort_across(points: &mut [RailPoint]) {
     let Some(first) = points.first() else { return };
     let axes = Axes::facing(first.outward());
@@ -83,7 +84,8 @@ pub(super) fn sort_across(points: &mut [RailPoint]) {
         let (a, b) = (a.at(), b.at());
         axes.across(a)
             .total_cmp(&axes.across(b))
-            .then(axes.depth(a).total_cmp(&axes.depth(b)))
+            .then(a.0.total_cmp(&b.0))
+            .then(a.1.total_cmp(&b.1))
     });
 }
 
@@ -144,10 +146,16 @@ pub(super) struct Bar {
 
 impl Bar {
     /// `row` is sorted and has at least two points. Every stub ends exactly
-    /// on the bar, so a pin within tolerance of the row still connects.
+    /// on the bar, so a pin within tolerance of the row still connects. The
+    /// bar is measured from a pin on the grid when the row has one.
     fn across(row: &[RailPoint], stub_length: f64) -> Self {
         let axes = Axes::facing(row[0].outward());
-        let depth = axes.depth(row[0].at()) + stub_length;
+        let on_grid = |depth: &f64| (depth / GRID - (depth / GRID).round()).abs() < 1e-6;
+        let mut depths = row.iter().map(|point| axes.depth(point.at()));
+        let depth = depths
+            .find(on_grid)
+            .unwrap_or_else(|| axes.depth(row[0].at()))
+            + stub_length;
         let stubs: Vec<Segment> = row
             .iter()
             .map(|point| {
@@ -196,11 +204,19 @@ struct Obstacle {
 }
 
 /// Everything connectable on the sheet, and the bars planned so far.
-struct Obstacles(Vec<Obstacle>);
+struct Obstacles {
+    found: Vec<Obstacle>,
+    /// The sheet has a bus entry whose ends are not known, so no place is
+    /// known to be clear.
+    unknown_entry: bool,
+}
 
 impl Obstacles {
     fn of(tree: &SexpNode, nets: &mut SheetNets) -> Self {
-        let mut all = Self(Vec::new());
+        let mut all = Self {
+            found: Vec::new(),
+            unknown_entry: false,
+        };
         for label in extract_labels(tree) {
             all.point(format!("label '{}'", label.net), (label.x, label.y), nets);
         }
@@ -229,8 +245,9 @@ impl Obstacles {
             all.push("a bus".to_owned(), ends(&bus), None);
         }
         for entry in extract_bus_entries(tree) {
-            if let Some(segment) = entry.endpoints() {
-                all.push("a bus entry".to_owned(), segment, None);
+            match entry.endpoints() {
+                Some(segment) => all.push("a bus entry".to_owned(), segment, None),
+                None => all.unknown_entry = true,
             }
         }
         for at in extract_junctions(tree) {
@@ -240,7 +257,7 @@ impl Obstacles {
     }
 
     fn push(&mut self, name: String, segment: Segment, root: Option<NetRoot>) {
-        self.0.push(Obstacle {
+        self.found.push(Obstacle {
             name,
             segment,
             root,
@@ -256,7 +273,10 @@ impl Obstacles {
     /// something on a net of its `own` pins joins nothing new, but no wire
     /// runs along another, which could not be read.
     fn blocking(&self, bar: &Bar, own: &BTreeSet<NetRoot>) -> Option<String> {
-        self.0.iter().find_map(|obstacle| {
+        if self.unknown_entry {
+            return Some("the sheet has a bus entry whose ends cannot be read".to_owned());
+        }
+        self.found.iter().find_map(|obstacle| {
             let is_own = obstacle.root.is_some_and(|root| own.contains(&root));
             let ((x, y), verb) = bar.segments().find_map(|segment| {
                 let at = contact(segment, obstacle.segment)?;

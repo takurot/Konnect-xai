@@ -254,6 +254,16 @@ async fn a_pin_exactly_at_the_depth_tolerance_is_on_the_row() {
     assert_eq!(kinds(&body), ["bar"], "{body}");
 }
 
+/// The first pin is 0.005 mm off the grid that the others are on.
+#[tokio::test]
+async fn an_off_grid_pin_does_not_pull_the_bar_off_grid() {
+    let mut items = row(3, 7.62);
+    items[0] = resistor("R1", 101.6, 101.605);
+    let (_dir, path) = fixture(&sheet(&items));
+    wrote(&path, rail("GND", &LOWER[..3])).await;
+    assert_eq!(points(&path, "power:GND"), [(109.22, 107.95)]);
+}
+
 #[tokio::test]
 async fn stub_length_moves_the_bar() {
     let (_dir, path) = fixture(&sheet(&row(2, 7.62)));
@@ -370,6 +380,11 @@ async fn every_kind_of_obstacle_is_named() {
             "bus entry",
             "bus entry",
             node("(bus_entry (at 104.14 107.95) (size 2.54 2.54) (uuid \"e-1\"))"),
+        ),
+        (
+            "bus entry of unknown size",
+            "bus entry whose ends cannot be read",
+            node("(bus_entry (at 200 150) (uuid \"e-1\"))"),
         ),
         (
             "crossing wire",
@@ -565,6 +580,23 @@ async fn a_bar_without_its_symbol_gets_only_the_symbol_back() {
     assert_eq!((wires(&path), junctions(&path)), (drawn, dots));
     assert_eq!(kinds(&body), ["single"], "{body}");
     assert_eq!(body["groups"][0]["not_joined_reason"], Value::Null);
+}
+
+/// R1 faces up above R2, which faces down, on one wire. The order of the
+/// call does not move the symbol.
+#[tokio::test]
+async fn the_order_of_the_call_does_not_move_the_symbol() {
+    let items = [
+        resistor("R1", 101.6, 101.6),
+        wire(101.6, 97.79, 96.52, 97.79, "w-1"),
+        wire(96.52, 97.79, 96.52, 105.41, "w-2"),
+        wire(96.52, 105.41, 101.6, 105.41, "w-3"),
+    ];
+    for pins in [[("R1", "1"), ("R1", "2")], [("R1", "2"), ("R1", "1")]] {
+        let (_dir, path) = fixture(&sheet(&items));
+        wrote(&path, rail("GND", &pins)).await;
+        assert_eq!(points(&path, "power:GND"), [(101.6, 97.79)], "{pins:?}");
+    }
 }
 
 /// Pins that wiring already joins never take part in a new bar, whatever is

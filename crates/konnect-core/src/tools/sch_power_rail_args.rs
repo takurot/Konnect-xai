@@ -13,7 +13,7 @@ pub(super) const ITEM_KEYS: [&str; 2] = ["reference", "pin_number"];
 pub(super) const DEFAULT_MAX_GAP: f64 = 10.16;
 pub(super) const DEFAULT_STUB_LENGTH: f64 = 2.54;
 /// The schematic grid, in mm.
-const GRID: f64 = 1.27;
+pub(super) const GRID: f64 = 1.27;
 
 /// One item of `pins`.
 pub(super) struct RailPin {
