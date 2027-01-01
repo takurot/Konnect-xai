@@ -27,6 +27,31 @@ Changed results, for every footprint with a zone, such as KiCad's own
   does not repair it. Update it from its library in KiCad, or delete and place it
   again.
 
+## Unreleased: add a rule area (#37)
+
+New tool `add_rule_area` in `pcb_board`. It takes `board`, `layers`, `points` and
+`disallow`, all required, and an optional `name`. `disallow` lists one or more of
+`tracks`, `vias`, `pads`, `copper_pour` and `footprints`. There is no default.
+
+- It works on the board open in KiCad, and edits the saved file only when no live
+  KiCad holds the board.
+- `footprints` needs `F.Cu` or `B.Cu` in `layers`, because KiCad checks a footprint
+  only against an area on the footprint's own side.
+- A call that repeats an existing area writes nothing and returns its UUID with
+  `already_present: true`.
+- Pours are not refilled. `refill_needed: true` means that old copper may still cover
+  the area. Refill before DRC or export.
+- `mutation_outcome_uncertain` means KiCad may have added an area. List the live zones
+  before you retry.
+
+Changed results:
+
+- `list_zones` and `delete_zone` add `disallowed` to each zone: what a rule area
+  forbids, or null.
+- `add_zone` and `add_copper_pour` now refuse a missing `points` or an outline with
+  fewer than 3 vertices as `invalid_argument`, with new wording. Before, the error had
+  no kind.
+
 ## Unreleased: symbol properties and hidden pins (#30)
 
 `create_symbol` takes these new arguments:

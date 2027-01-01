@@ -62,7 +62,7 @@ load_toolset('pcb_routing')      # traces, vias, differential pairs
 load_toolset('sch_export')       # update PCB from the saved schematic hierarchy
 ```
 
-Zones (`pcb_board`: add_zone, list_zones, delete_zone; `pcb_routing`: add_copper_pour), component/net queries (`pcb_components`: find_component, get_component_list; `pcb_board`: get_board_info), and bulk placement (`pcb_components`: place_component_array, align_components, duplicate_component) are already covered by the toolsets loaded above.
+Zones (`pcb_board`: add_zone, add_rule_area, list_zones, delete_zone; `pcb_routing`: add_copper_pour), component/net queries (`pcb_components`: find_component, get_component_list; `pcb_board`: get_board_info), and bulk placement (`pcb_components`: place_component_array, align_components, duplicate_component) are already covered by the toolsets loaded above.
 
 Load additional toolsets as needed:
 
@@ -372,6 +372,20 @@ add_zone(board, net_name, layer, points, clearance?, min_width?,
   numeric `x`/`y`, and a self-intersecting or zero-area outline. In file mode
   on a KiCad 10 board the net must already be carried by a pad, track or via;
   a name only another zone uses is refused too.
+
+### add_rule_area
+
+```
+add_rule_area(board, layers, points, disallow, name?)
+```
+
+- A keepout. `disallow` is one or more of `tracks`, `vias`, `pads`, `copper_pour`,
+  `footprints`. List every copper layer that must stay clear.
+- `footprints` works only on `F.Cu` and `B.Cu`, each for its own side.
+- KiCad enforces it through DRC, so run DRC afterwards to find items already inside.
+- When the result says `refill_needed`, call `refill_zones` before DRC. Until then old
+  copper may still cover the area.
+- To change a rule area, delete it with `delete_zone` and add a new one.
 
 ### list_zones, delete_zone
 

@@ -43,6 +43,9 @@ pub mod pcb_components;
 pub mod pcb_export;
 pub(crate) mod pcb_footprint_update;
 pub mod pcb_routing;
+mod pcb_rule_areas;
+#[cfg(test)]
+mod pcb_rule_areas_tests;
 mod pcb_saved_reads;
 pub(crate) mod pcb_sync;
 mod pcb_zone_nets;

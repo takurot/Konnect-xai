@@ -12,35 +12,40 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-const FIXTURE: &str = include_str!("../../tests/fixtures/zones_kicad10.kicad_pcb");
+pub(super) const FIXTURE: &str = include_str!("../../tests/fixtures/zones_kicad10.kicad_pcb");
 
-fn id(n: u32) -> String {
+pub(super) fn id(n: u32) -> String {
     format!("37000000-0000-4000-8000-{n:012}")
 }
 
-fn board(content: &str) -> (tempfile::TempDir, PathBuf) {
+pub(super) fn board(content: &str) -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("zones.kicad_pcb");
     std::fs::write(&path, content).unwrap();
     (dir, path)
 }
 
-fn read(path: &Path) -> String {
+pub(super) fn read(path: &Path) -> String {
     std::fs::read_to_string(path).unwrap()
 }
 
-fn offline() -> Arc<ToolContext> {
+pub(super) fn offline() -> Arc<ToolContext> {
     Arc::new(ctx_talking_to(String::new()))
 }
 
-fn definition(tool: &str) -> ToolDef {
+pub(super) fn definition(tool: &str) -> ToolDef {
     pcb_board::tools()
         .into_iter()
         .find(|definition| definition.name == tool)
         .unwrap_or_else(|| panic!("{tool} is registered"))
 }
 
-async fn call(tool: &str, path: &Path, mut args: Value, ctx: &Arc<ToolContext>) -> CallToolResult {
+pub(super) async fn call(
+    tool: &str,
+    path: &Path,
+    mut args: Value,
+    ctx: &Arc<ToolContext>,
+) -> CallToolResult {
     args["board"] = json!(path);
     match (definition(tool).handler)(&args, ctx.clone()).await {
         Ok(result) => result,
@@ -48,7 +53,7 @@ async fn call(tool: &str, path: &Path, mut args: Value, ctx: &Arc<ToolContext>) 
     }
 }
 
-fn body(result: &CallToolResult) -> Value {
+pub(super) fn body(result: &CallToolResult) -> Value {
     match result.content.first() {
         Some(ToolContent::Text { text }) => {
             serde_json::from_str(text).unwrap_or_else(|_| json!({ "text": text }))
@@ -57,16 +62,16 @@ fn body(result: &CallToolResult) -> Value {
     }
 }
 
-fn ok(result: CallToolResult) -> Value {
+pub(super) fn ok(result: CallToolResult) -> Value {
     assert!(!result.is_error, "{}", body(&result));
     body(&result)
 }
 
-async fn list(path: &Path, ctx: &Arc<ToolContext>) -> Value {
+pub(super) async fn list(path: &Path, ctx: &Arc<ToolContext>) -> Value {
     ok(call("list_zones", path, json!({}), ctx).await)
 }
 
-fn zone(listed: &Value, uuid: &str) -> Value {
+pub(super) fn zone(listed: &Value, uuid: &str) -> Value {
     listed["zones"]
         .as_array()
         .expect("zones")
@@ -76,7 +81,7 @@ fn zone(listed: &Value, uuid: &str) -> Value {
         .clone()
 }
 
-async fn delete(
+pub(super) async fn delete(
     path: &Path,
     uuid: &str,
     revision: &Value,
@@ -98,7 +103,7 @@ async fn list_then_delete(path: &Path, uuid: &str) -> CallToolResult {
 }
 
 #[track_caller]
-fn assert_kind(result: &CallToolResult, kind: &str) {
+pub(super) fn assert_kind(result: &CallToolResult, kind: &str) {
     assert!(result.is_error, "{}", body(result));
     assert_eq!(
         extract_error_kind(result).as_deref(),
@@ -474,7 +479,7 @@ struct Live {
     _server: MockIpcServer,
 }
 
-fn kiid(value: &str) -> Option<kiapi::common::types::Kiid> {
+pub(super) fn kiid(value: &str) -> Option<kiapi::common::types::Kiid> {
     Some(kiapi::common::types::Kiid {
         value: value.to_string(),
     })

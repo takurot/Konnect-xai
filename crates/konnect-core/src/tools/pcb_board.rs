@@ -588,16 +588,31 @@ fn positive_mm(args: &serde_json::Value, key: &str, default: f64) -> Result<f64,
 /// The zone outline, refused unless every vertex is numeric and the closed
 /// polygon is simple. KiCad fills a bow-tie outline unpredictably.
 fn zone_outline(args: &serde_json::Value) -> Result<Vec<(f64, f64)>, CallToolResult> {
+    simple_outline(outline_vertices(args)?)
+}
+
+/// The `points` argument as numbers.
+pub(super) fn outline_vertices(
+    args: &serde_json::Value,
+) -> Result<Vec<(f64, f64)>, CallToolResult> {
     let Some(raw) = args["points"].as_array() else {
-        return Err(CallToolResult::error("Missing 'points' array"));
+        return Err(crate::tools::invalid_arg(
+            "points",
+            "must be a list of {x, y} vertices",
+        ));
     };
-    let mut points = raw
-        .iter()
+    raw.iter()
         .map(|p| Some((p["x"].as_f64()?, p["y"].as_f64()?)))
         .collect::<Option<Vec<_>>>()
         .ok_or_else(|| {
             crate::tools::invalid_arg("points", "every vertex needs numeric 'x' and 'y'")
-        })?;
+        })
+}
+
+/// `points` without repeated vertices, provided they form a simple polygon.
+pub(super) fn simple_outline(
+    mut points: Vec<(f64, f64)>,
+) -> Result<Vec<(f64, f64)>, CallToolResult> {
     // Repeated vertices, including one that closes the outline by repeating
     // the first, describe the same polygon.
     points.dedup();
@@ -605,7 +620,10 @@ fn zone_outline(args: &serde_json::Value) -> Result<Vec<(f64, f64)>, CallToolRes
         points.pop();
     }
     if points.len() < 3 {
-        return Err(CallToolResult::error("Zone requires at least 3 points"));
+        return Err(crate::tools::invalid_arg(
+            "points",
+            "an outline requires at least 3 points",
+        ));
     }
     if !is_simple_polygon(&points) {
         return Err(crate::tools::invalid_arg(
@@ -1483,6 +1501,7 @@ pub fn tools() -> Vec<ToolDef> {
             |args, ctx| async move { handle_add_zone(args, ctx).await }
         )
         .with_board_access(crate::tools::BoardAccess::LivePreferredWithFallback),
+        super::pcb_rule_areas::add_tool(),
         super::pcb_zones::list_tool(),
         super::pcb_zones::delete_tool(),
         tool!(
