@@ -603,6 +603,92 @@ fn usb_c_slots_survive_kicad_upgrade_and_drc() {
     );
 }
 
+/// KiCad keeps the two sides' courtyards apart: back-only parts collide with
+/// each other, and a back-only part fits under a front-only one.
+#[test]
+#[ignore = "requires kicad-cli; run via e2e workflow"]
+fn back_side_courtyards_collide_only_on_the_back() {
+    let kicad_cli = find_kicad_cli().expect("kicad-cli not found; set KICAD_CLI or install KiCad");
+    let area = tempfile::tempdir().unwrap();
+    let project = area.path().join("sides");
+    let board = empty_board_project(&project);
+    let mut mcp = Mcp::spawn_with_home(&kicad_cli, Some(&area.path().join("home")));
+    mcp.load("library");
+    mcp.load("pcb_components");
+    for (name, side) in [("Front", "F"), ("Back", "B")] {
+        let layers = ["Cu", "Paste", "Mask"].map(|layer| format!("{side}.{layer}"));
+        let created = body(&mcp.tool(
+            "create_footprint",
+            json!({
+                "output": project.join(format!("Conn.pretty/{name}.kicad_mod")),
+                "name": name,
+                "silkscreen": "none",
+                "pads": [{
+                    "number": "1", "type": "smd", "shape": "rect",
+                    "x": 0, "y": 0, "width": 1, "height": 1, "layers": layers
+                }]
+            }),
+        ));
+        assert_eq!(
+            created["courtyard_layers"],
+            json!([format!("{side}.CrtYd")])
+        );
+    }
+    // Courtyards are 1.5 mm wide and pads 1 mm, so U1 and U2 share courtyard
+    // area without touching copper.
+    for (reference, footprint, x, y) in [
+        ("U1", "Back", 8.0, 8.0),
+        ("U2", "Back", 9.3, 8.0),
+        ("U3", "Front", 20.0, 20.0),
+        ("U4", "Back", 20.0, 20.0),
+    ] {
+        mcp.tool(
+            "place_component",
+            json!({"board": board, "footprint": format!("Conn:{footprint}"), "reference": reference, "x": x, "y": y}),
+        );
+    }
+    let path = project.join("drc.json");
+    let result = Command::new(&kicad_cli)
+        .args(["pcb", "drc", "--format", "json", "--severity-all", "-o"])
+        .arg(&path)
+        .arg(&board)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let report: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let back_pair = vec!["8,8".to_string(), "9.3,8".to_string()];
+    assert_eq!(
+        drc_places(&report),
+        [("courtyards_overlap".to_string(), back_pair)]
+    );
+    let fixtures =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../konnect-core/tests/fixtures");
+    let frozen = std::fs::read(fixtures.join("courtyard_sides_drc_kicad10.json")).unwrap();
+    let frozen: Value = serde_json::from_slice(&frozen).unwrap();
+    assert_eq!(drc_places(&report), drc_places(&frozen));
+}
+
+/// Each violation's rule and where its items are. KiCad translates the item
+/// descriptions, so those cannot name the parts.
+fn drc_places(report: &Value) -> Vec<(String, Vec<String>)> {
+    let violations = report["violations"].as_array().unwrap();
+    let mut places: Vec<_> = violations
+        .iter()
+        .map(|violation| {
+            let items = violation["items"].as_array().unwrap();
+            let at = |item: &Value, axis: &str| item["pos"][axis].as_f64().unwrap();
+            let mut positions: Vec<_> = items
+                .iter()
+                .map(|item| format!("{},{}", at(item, "x"), at(item, "y")))
+                .collect();
+            positions.sort_unstable();
+            (violation["type"].as_str().unwrap().to_string(), positions)
+        })
+        .collect();
+    places.sort();
+    places
+}
+
 #[test]
 #[ignore = "requires kicad-cli; run via e2e workflow"]
 fn placement_courtyards_agree_with_real_kicad_on_rotated_demo_board() {
