@@ -813,7 +813,10 @@ Slice B1, as built, differs from this section in these points:
   joins it by name and all of them are blamed.
 - **A flag joins nothing.** A junction that joins two requested pins is part
   of the request for a rail, and is refused for a `PWR_FLAG`, which names no
-  net.
+  net. Only the flags whose own junction joins two nets are blamed.
+- **A join is described once.** A join that blames several pins is described
+  in the message, and each of their failures refers to it, so a refusal does
+  not grow with the square of the call.
 - **Plan check.** The candidate without the new symbols and junctions is
   compared with the model's own rewrite of the sheet with the definition
   embedded, not with the original text. The shared writer normalises numbers,
@@ -823,7 +826,9 @@ Slice B1, as built, differs from this section in these points:
   no-op. The call is `plan_blocked` when the rewrite moved a pin or a wire by
   one of KiCad's internal units and broke that (the gap of
   https://github.com/takurot/Konnect-xai/issues/305, item 1, which
-  `add_power_symbol` still has).
+  `add_power_symbol` still has). A rewrite that splits any other net of the
+  sheet is refused the same way, with the net named in the message, and
+  `allow_join` does not allow it.
 - **Missing library symbol.** The shared `lib_symbol_not_found_error` has no
   kind of its own, so the batch envelope reports `batch_failed`.
 

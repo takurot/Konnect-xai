@@ -263,8 +263,9 @@ one power rail in one write, where `add_power_symbol` takes one call per pin.
 - A rail without a `power:<name>` library symbol is refused as `batch_failed`,
   and the message names the symbol.
 - A sheet with positions of more than four decimals can be refused as
-  `plan_blocked`, when writing it would leave a named pin off the rail. Save
-  the sheet in KiCad first.
+  `plan_blocked`, when writing it would leave a named pin off the rail or
+  split any other net. `allow_join` does not allow either. Save the sheet in
+  KiCad first.
 - A failed read after the write is `mutation_outcome_uncertain`; inspect the
   file before retrying.
 
