@@ -7,6 +7,7 @@
 use crate::mcp::protocol::CallToolResult;
 use crate::tool;
 use crate::tools::board_source::{self, BoardSource};
+use crate::tools::footprint_zones::{carry_zones, Anchor, LIBRARY_ORIGIN};
 use crate::tools::library::{footprint_lib_nickname_for_dir, is_lib_id, resolve_footprint_path};
 use crate::tools::pad_spec::{ipc_pad_definitions, saved_pad_info};
 use crate::tools::pcb_board::{attempt_ipc_write, BoardWrite};
@@ -564,6 +565,8 @@ fn board_footprint_sexp(
     ));
     out.push_str(&content[name_span.end..]);
 
+    let anchor = Anchor { x, y, rotation };
+    out = carry_zones(&out, LIBRARY_ORIGIN, anchor).map_err(|error| format!("{error:#}"))?;
     if rotation != 0.0 {
         validate_child_rotation(&out, rotation).map_err(|error| error.to_string())?;
         out = apply_rotation_to_children(&out, rotation);
@@ -1283,6 +1286,12 @@ fn update_footprint_placement(
             apply_rotation_to_children(&updated, rotation - old_rotation)
         }
     };
+    let from = Anchor {
+        x: old_x,
+        y: old_y,
+        rotation: old_rotation,
+    };
+    let updated = carry_zones(&updated, from, Anchor { x, y, rotation })?;
     let parsed = konnect_sexp::parse_sexp(&updated)?;
     if parsed.head() != Some("footprint") {
         anyhow::bail!("placement update changed the footprint root");
@@ -4205,6 +4214,10 @@ async fn handle_get_board_2d_view(
 }
 
 #[cfg(test)]
+#[path = "footprint_zone_tests.rs"]
+mod footprint_zone_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -6199,14 +6212,25 @@ mod tests {
             .unwrap();
             assert!(!result.is_error, "{}", result_text(&result));
             let written = std::fs::read_to_string(board).unwrap();
-            assert!(written.contains(clause), "{lib_id}: {clause}");
+            // KiCad reads a footprint zone's vertices as board positions.
+            let stored = clause.replace(
+                "(xy -9 -9) (xy 9 -9) (xy 9 -6) (xy -9 -6)",
+                "(xy 1 11) (xy 19 11) (xy 19 14) (xy 1 14)",
+            );
+            assert!(written.contains(&stored), "{lib_id}: {stored}");
             if lib_id == "RF_Module:ESP32-WROOM-32" {
                 let board = konnect_sexp::parse_sexp(&written).unwrap();
                 let zone = board.find("footprint").unwrap().find("zone").unwrap();
                 let library = konnect_sexp::parse_sexp(&source).unwrap();
                 let original_zone = library.find("zone").unwrap();
                 assert_eq!(zone.find("keepout"), original_zone.find("keepout"));
-                assert_eq!(zone.find("polygon"), original_zone.find("polygon"));
+                let corner = |zone: &konnect_sexp::SexpNode| {
+                    let pts = zone.find("polygon").unwrap().find("pts").unwrap();
+                    let xy = pts.find("xy").unwrap();
+                    (xy.get_f64(1).unwrap(), xy.get_f64(2).unwrap())
+                };
+                let (x, y) = corner(original_zone);
+                assert_eq!(corner(zone), (x + 10.0, y + 20.0));
             }
         }
     }

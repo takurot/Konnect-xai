@@ -21,6 +21,7 @@ mod footprint_graphics;
 mod footprint_metadata;
 mod footprint_models;
 mod footprint_text;
+mod footprint_zones;
 pub mod integration;
 mod jlcpcb_midpoints;
 mod lcsc_packages;
