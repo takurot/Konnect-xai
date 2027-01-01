@@ -231,11 +231,12 @@ async fn courtyard_and_silk_enclose_copper_the_offset_moves() {
         one_pad(pad)
     };
     let flat = created(with_offset(0.0)).await;
-    assert_eq!(rect(&flat, "F.CrtYd"), [[-0.1, -0.85], [2.1, 1.35]]);
-    assert_eq!(rect(&flat, "F.SilkS"), [[0.25, -0.5], [1.75, 1.0]]);
-    // The offset is in the pad's own frame, so a quarter turn moves it.
+    assert_eq!(rect(&flat, "F.CrtYd"), [[-0.8, -0.85], [2.1, 1.35]]);
+    assert_eq!(rect(&flat, "F.SilkS"), [[-0.45, -0.5], [1.75, 1.0]]);
+    // The box covers the 0.6 mm hole at (0, 0) as well as the copper. The
+    // offset is in the pad's own frame, so a quarter turn moves it.
     let turned = created(with_offset(90.0)).await;
-    assert_eq!(rect(&turned, "F.CrtYd"), [[-0.85, -2.1], [1.35, 0.1]]);
+    assert_eq!(rect(&turned, "F.CrtYd"), [[-0.85, -2.1], [1.35, 0.8]]);
 
     let mut long = slot(json!(0.6));
     long["width"] = json!(4);
@@ -346,6 +347,11 @@ async fn a_refused_drill_edit_names_the_field_and_leaves_the_file_alone() {
         // The offset to keep cannot be read.
         (
             th("(drill 0.8 (offset x 0))"),
+            json!({"drill": oval}),
+            "drill",
+        ),
+        (
+            th("(drill 0.8 (offset 3000 0))"),
             json!({"drill": oval}),
             "drill",
         ),

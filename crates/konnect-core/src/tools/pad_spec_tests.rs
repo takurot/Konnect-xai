@@ -389,6 +389,18 @@ fn a_kicad_saved_drill_offset_and_oval_hole_read_in_nanometres() {
     );
 }
 
+/// KiCad 10.0.8 drops the hole of an smd or connect pad on load, and keeps
+/// its offset.
+#[test]
+fn a_hole_on_a_pad_type_without_one_is_not_read() {
+    for kind in ["smd", "connect"] {
+        let drill = |clause: &str| read(&pad(&format!("{kind} rect {FULL} {clause}"))).drill;
+        assert_eq!(drill("(drill 0.8)"), None);
+        let offset = drill("(drill 0.8 (offset 0.1 0))").unwrap();
+        assert_eq!((offset.hole, offset.offset_nm), (None, Some((100_000, 0))));
+    }
+}
+
 #[test]
 fn an_equal_drill_pair_reads_as_a_round_hole() {
     use super::pad_spec::Hole::Round;
@@ -450,6 +462,9 @@ fn malformed_or_repeated_modelled_clauses_are_refused_by_name() {
         ("thru_hole circle (at 0 0) (size 1 1) (drill 1 2) (layers \"*.Cu\")", "drill"),
         ("thru_hole circle (at 0 0) (size 1 1) (drill 1 2 (offset 0 0)) (layers \"*.Cu\")", "drill"),
         ("thru_hole circle (at 0 0) (size 1 1) (drill 0) (layers \"*.Cu\")", "drill"),
+        ("thru_hole circle (at 0 0) (size 1 1) (drill (offset 1 0)) (layers \"*.Cu\")", "drill"),
+        ("np_thru_hole circle (at 0 0) (size 1 1) (drill (offset 1 0)) (layers \"*.Cu\")", "drill"),
+        ("thru_hole circle (at 0 0) (size 1 1) (drill 1 (offset 0 3000)) (layers \"*.Cu\")", "drill"),
         ("thru_hole circle (at 0 0) (size 1 1) (drill 1 (offset 0 0) (offset 1 1)) (layers \"*.Cu\")", "drill"),
         ("thru_hole circle (at 0 0) (size 1 1) (drill 1 (offset x 0)) (layers \"*.Cu\")", "drill"),
         ("thru_hole circle (at 0 0) (size 1 1) (drill 1) (layers \"*.Cu\") (remove_unused_layers maybe)", "remove_unused_layers"),

@@ -2,8 +2,8 @@
 //! the clause that holds it.
 
 use super::{
-    by_token, Chamfer, Drill, Hole, PadAt, PadFabProperty, PadRefusal, PadShape, PadZoneConnect,
-    CHAMFER_CORNERS, PAD_FAB_PROPERTIES,
+    by_token, Chamfer, Drill, Hole, PadAt, PadFabProperty, PadKind, PadRefusal, PadShape,
+    PadZoneConnect, CHAMFER_CORNERS, PAD_FAB_PROPERTIES,
 };
 use konnect_ipc::builders::mm_to_nm;
 use konnect_ipc::IpcChamferCorners;
@@ -237,10 +237,17 @@ pub(crate) fn read_drill(clause: &SexpNode) -> Result<Drill, PadRefusal> {
                 ))
             }
             (Some("offset"), _) if offset_nm.is_none() => {
-                offset_nm = Some((
+                let offset = (
                     length_nm(item, 1, "drill", "pad drill offset is invalid")?,
                     length_nm(item, 2, "drill", "pad drill offset is invalid")?,
-                ));
+                );
+                if i32::try_from(offset.0).is_err() || i32::try_from(offset.1).is_err() {
+                    return Err(PadRefusal::new(
+                        "drill",
+                        "pad drill offset is outside KiCad's board range",
+                    ));
+                }
+                offset_nm = Some(offset);
             }
             (Some(nested), _) => {
                 return Err(PadRefusal::new(
@@ -284,6 +291,25 @@ pub(crate) fn read_drill(clause: &SexpNode) -> Result<Drill, PadRefusal> {
         ));
     }
     Ok(Drill { hole, offset_nm })
+}
+
+/// The drill KiCad 10.0.8 keeps on a pad of `kind`: an smd or connect pad
+/// loses its hole on load, and only such a pad may have an offset alone.
+pub(super) fn read_pad_drill(
+    clause: &SexpNode,
+    kind: PadKind,
+) -> Result<Option<Drill>, PadRefusal> {
+    let drill = read_drill(clause)?;
+    if kind.has_hole() {
+        return match drill.hole {
+            Some(_) => Ok(Some(drill)),
+            None => Err(PadRefusal::new("drill", "pad drill is invalid")),
+        };
+    }
+    Ok(drill.offset_nm.map(|_| Drill {
+        hole: None,
+        ..drill
+    }))
 }
 
 pub(super) fn read_fab_property(clause: &SexpNode) -> Result<PadFabProperty, PadRefusal> {

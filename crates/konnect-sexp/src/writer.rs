@@ -252,8 +252,14 @@ fn validate_coordinate_nodes(node: &crate::SexpNode, parent: &str) -> Result<(),
         // for a pad whose copper is offset without a hole.
         "drill" => {
             let oval = node.get(1).and_then(crate::SexpNode::as_str) == Some("oval");
-            for index in if oval { 2 } else { 1 }..node.children().unwrap_or_default().len() {
-                if node.get(index).and_then(crate::SexpNode::head) != Some("offset") {
+            let first = if oval { 2 } else { 1 };
+            let is_offset =
+                |index| node.get(index).and_then(crate::SexpNode::head) == Some("offset");
+            if oval || !is_offset(first) {
+                check(first, Millimetres)?;
+            }
+            for index in first + 1..node.children().unwrap_or_default().len() {
+                if !is_offset(index) {
                     check(index, Millimetres)?;
                 }
             }
@@ -1112,6 +1118,9 @@ mod tests {
                 "(drill oval 1 inf)",
                 "(drill 1 (offset inf 0))",
                 "(drill oval inf)",
+                "(drill)",
+                "(drill oval)",
+                "(drill oval (offset 0 1))",
                 "(drill (offset 0 inf))",
                 "(model x (offset (xyz 0 inf 0)))",
             ] {

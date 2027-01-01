@@ -330,7 +330,10 @@ impl PadPatch {
             drill.hole != Some(wanted.hole()) || offset_differs
         });
         [
-            ("new_number", differs(&self.number, spec.number.clone())),
+            (
+                "new_number",
+                differs(&self.number.as_deref(), spec.number.as_str()),
+            ),
             ("shape", differs(&self.shape, spec.shape.token())),
             ("x", differs(&self.x_nm, spec.at.x_nm)),
             ("y", differs(&self.y_nm, spec.at.y_nm)),
@@ -374,7 +377,7 @@ impl PadPatch {
             let values: Vec<_> = pads.iter().map(read).collect();
             match values.as_slice() {
                 [first, rest @ ..] if rest.iter().all(|value| value == first) => first.clone(),
-                _ => serde_json::json!(values),
+                _ => serde_json::Value::Array(values),
             }
         };
         let mut report = Vec::new();

@@ -28,7 +28,8 @@ hole, in the pad's own frame, and the pad's `x` and `y` stay the hole centre.
 
 - `drill` on an `smd` pad, and `roundrect_rratio` on a pad that is not
   `roundrect`. Before, both were written and KiCad dropped them on load.
-- a `rotation` that is not a number. Before, it was written as 0.
+- a `rotation` that is not a number. Before, it was written as 0. `null` still
+  means the default.
 
 It also writes `drill` before `layers`, the order KiCad uses.
 
@@ -37,7 +38,7 @@ the pad below the hole, and any length beyond KiCad's board range of
 2147.48 mm.
 
 The silk and courtyard `create_footprint` derives from its pads now follow each
-pad's rotation and offset. Before, a 4 x 1 mm pad turned 90 degrees was
+pad's rotation and offset, and enclose its hole. Before, a 4 x 1 mm pad turned 90 degrees was
 enclosed as if it lay flat.
 
 Live placement (`place_component`, `duplicate_component`, `place_array`,
@@ -46,8 +47,10 @@ Live placement (`place_component`, `duplicate_component`, `place_array`,
 pad. Placement reads the offsets back; one that differs is
 `ipc_outcome_unknown` with `retry_safe: false`, naming the footprint, its KIID
 and each pad's sent and read offset. Inspect the board before retrying, since
-the footprint may already be there. A hole on an `smd` or `connect` pad is no
-longer sent live, as KiCad drops it when it loads the file.
+the footprint may already be there.
+
+A hole on an `smd` or `connect` pad is no longer reported by the saved pad
+readers or sent live, as KiCad drops it when it loads the file.
 
 A pad with an offset and no hole, `(drill (offset X Y))`, which KiCad's own
 libraries contain, is now read and placed. Writing any document that held one,

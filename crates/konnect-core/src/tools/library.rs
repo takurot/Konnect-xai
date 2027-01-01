@@ -6,7 +6,9 @@
 use crate::mcp::error::ToolErrorKind;
 use crate::mcp::protocol::CallToolResult;
 use crate::tool;
-use crate::tools::pad_spec::{drill_schema, pad_item_schema, PadShape, PadSpec, AUTHORED_SHAPES};
+use crate::tools::pad_spec::{
+    drill_schema, pad_item_schema, Hole, PadShape, PadSpec, AUTHORED_SHAPES,
+};
 use crate::tools::{get_path, require_array, require_str, ToolContext, ToolDef};
 use konnect_ipc::builders::nm_to_mm;
 use konnect_schematic_editor::types::fmt_f64;
@@ -453,6 +455,8 @@ struct PadGeom {
     h: f64,
     /// Copper centre relative to `(x, y)`, turned with the pad.
     offset: (f64, f64),
+    /// Half the width and height of the box round the turned hole at `(x, y)`.
+    hole: (f64, f64),
 }
 
 impl PadGeom {
@@ -462,12 +466,24 @@ impl PadGeom {
             .drill
             .and_then(|drill| drill.offset_nm)
             .unwrap_or((0, 0));
-        let (half_w, half_h) = konnect_sexp::geometry::pad_half_extents(
-            nm_to_mm(pad.size_nm.0),
-            nm_to_mm(pad.size_nm.1),
-            matches!(pad.shape, PadShape::Circle | PadShape::Oval),
-            pad.at.rotation_deg,
-        );
+        let half_extents = |(w_nm, h_nm): (i64, i64), round| {
+            konnect_sexp::geometry::pad_half_extents(
+                nm_to_mm(w_nm),
+                nm_to_mm(h_nm),
+                round,
+                pad.at.rotation_deg,
+            )
+        };
+        let round = matches!(pad.shape, PadShape::Circle | PadShape::Oval);
+        let (half_w, half_h) = half_extents(pad.size_nm, round);
+        let hole_nm = match pad.drill.and_then(|drill| drill.hole) {
+            None => (0, 0),
+            Some(Hole::Round { diameter_nm }) => (diameter_nm, diameter_nm),
+            Some(Hole::Oval {
+                width_nm,
+                height_nm,
+            }) => (width_nm, height_nm),
+        };
         Self {
             number: pad.number.clone(),
             pad_type: pad.kind.token().to_string(),
@@ -482,11 +498,13 @@ impl PadGeom {
                 0.0,
                 pad.at.rotation_deg,
             ),
+            hole: half_extents(hole_nm, true),
         }
     }
 }
 
-/// Axis-aligned bounding box `(min_x, min_y, max_x, max_y)` over pad extents.
+/// Axis-aligned bounding box `(min_x, min_y, max_x, max_y)` over the pads'
+/// copper and holes.
 fn pads_bbox(pads: &[PadGeom]) -> (f64, f64, f64, f64) {
     let mut min_x = f64::INFINITY;
     let mut min_y = f64::INFINITY;
@@ -494,10 +512,10 @@ fn pads_bbox(pads: &[PadGeom]) -> (f64, f64, f64, f64) {
     let mut max_y = f64::NEG_INFINITY;
     for p in pads {
         let (x, y) = (p.x + p.offset.0, p.y + p.offset.1);
-        min_x = min_x.min(x - p.w / 2.0);
-        min_y = min_y.min(y - p.h / 2.0);
-        max_x = max_x.max(x + p.w / 2.0);
-        max_y = max_y.max(y + p.h / 2.0);
+        min_x = min_x.min(x - p.w / 2.0).min(p.x - p.hole.0);
+        min_y = min_y.min(y - p.h / 2.0).min(p.y - p.hole.1);
+        max_x = max_x.max(x + p.w / 2.0).max(p.x + p.hole.0);
+        max_y = max_y.max(y + p.h / 2.0).max(p.y + p.hole.1);
     }
     (min_x, min_y, max_x, max_y)
 }
@@ -6916,6 +6934,7 @@ mod tests {
             w,
             h,
             offset: (0.0, 0.0),
+            hole: (0.0, 0.0),
         }
     }
 
@@ -11084,6 +11103,7 @@ mod generated_geometry_contract_tests {
             w: 1.0,
             h: 1.0,
             offset: (0.0, 0.0),
+            hole: (0.0, 0.0),
         }
     }
 
