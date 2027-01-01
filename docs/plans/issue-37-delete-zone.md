@@ -27,8 +27,11 @@ zone … Must be revision-bound". The upstream issue and PR (mixelpixx/Konnect#4
 | `list_zones` | read, `board_source` auto/live/saved | `board`, `board_source?` |
 | `delete_zone` | live first, guarded closed-file fallback | `board`, `uuid`, `expected_zone_revision` (all required) |
 
-One module, `tools/pcb_zones.rs`, owns both. Data shape: both sources are parsed
-into one `ZoneRecord`, and one function, given all records and an index, decides
+One module, `tools/pcb_zones.rs`, owns both. Both sources are read as board text
+and parsed by one reader: the saved file, or the text KiCad gives for the board it
+holds (`SaveDocumentToString`). KiCad's `Zone` message cannot be used: in the
+repository's captures from a real KiCad 10 the `locked` field is absent, so a live
+lock would be unknown. Data shape: one `ZoneRecord`, and one function that, given all records and an index, decides
 whether that zone may be deleted. Both tools use it.
 
 `ZoneRecord`: `uuid` (`uuid`, else the older `tstamp`; null when absent), `kind` (`copper`, `rule_area`,
@@ -41,17 +44,15 @@ vertices in mm, null when unreadable), `revision`.
 itself cannot be deleted (locked, no UUID, a shared UUID, unknown type). It does
 not cover editor state (KiCad open, a lock file), which `delete_zone` checks.
 
-One strict live reader serves the list, the check before deletion and the
-readback. A reply without a payload, an item of another type or an undecodable
-zone is an error, never an empty board.
+The same reader serves the list, the check before deletion and the readback. A
+live reply without text, or text that does not parse as a board, is an error, never
+an empty board.
 
 ### Revision
 
-SHA-256 of the one zone, prefixed with its source (`live:` or `saved:`):
-
-- saved file: the exact bytes of its `(zone …)` block;
-- live: the re-encoded `Zone` message without `filled` and `filled_polygons`,
-  because KiCad refills in the background and a refill is not an edit.
+SHA-256 of the text of the one `(zone …)` block, prefixed with its source (`live:`
+or `saved:`). The `filled_polygon` blocks and the `yes` of `(fill yes` are left
+out, because KiCad refills in the background and a refill is not an edit.
 
 It covers the zone, not the board, so deleting several zones from one list works
 and an unrelated edit does not force a new list. The file is still protected as
@@ -68,17 +69,17 @@ the other. On such a mismatch the error names the source that was used and the
 | no board-level zone has the UUID (also a second identical call, and a zone inside a footprint) | `stale_target` |
 | the revision differs | `stale_target`, asks for a new `list_zones` |
 | more than one zone has the UUID | `ambiguous_target` |
-| locked zone, or a closed-file zone in a locked group at any level. Only an absent lock or `(locked no)` counts as unlocked; `(locked yes)`, `(locked)` and a bare `locked` are locked | `plan_blocked`: unlock it in KiCad |
+| locked zone, or a zone in a locked group at any level. Only an absent lock or `(locked no)` counts as unlocked; `(locked yes)`, `(locked)` and a bare `locked` are locked | `plan_blocked`: unlock it in KiCad |
 | teardrop | `plan_blocked`: KiCad generates it; change the teardrop settings |
-| unknown live zone type or lock state | `plan_blocked` |
+| a zone that names no layer (unknown kind) or has no UUID | `plan_blocked` |
 | KiCad answered but refused, was lost after it held the board, or a KiCad lock file exists | the existing `attempt_ipc_write` refusals; the file is not touched |
 
 ### Live path
 
 Inside one `attempt_ipc_write` call, bound to the document `find_open_board`
 returns: read zones, find the one record, check, `DeleteItems` with that UUID,
-wait for KiCad to stop answering busy (`wait_for_board_ready`, bounded), read
-zones again. Success needs the UUID absent.
+read zones again. The second read repeats only while KiCad answers `AS_BUSY`, for
+at most 30 s. Success needs the UUID absent.
 
 The closure returns `Ok(Deleted | Refused(kind) | Uncertain(reason))`, because a
 plain error is reported as "the board file was not modified". An error stays an
@@ -88,8 +89,6 @@ request without an answer already has its own class. Anything else after
 `DeleteItems` is `Uncertain` and becomes `mutation_outcome_uncertain`.
 
 KiCad owns group membership there, and the deletion is one KiCad undo step.
-Limit: the API has no lock field on groups. Whether a zone in a locked group is
-reported as locked is not verified, and the tool description says so.
 
 ### Closed-file path
 
@@ -134,7 +133,7 @@ footprints, and deleting teardrops.
 3. Live mock: success with readback, stale revision, refill between list and
    delete still matches, readback that still shows the zone, failed readback,
    KiCad rejection leaves the file alone, saved revision used live and the
-   reverse, a reply without a payload, a busy readback that then succeeds.
+   reverse, a reply without text, a busy readback that then succeeds.
 4. Arguments: schema and direct handler.
 5. Ignored live test in `live_kicad_tools.rs`.
 
@@ -152,6 +151,10 @@ a removed pour may also leave unconnected items.
 
 One round by a separate architect agent. It returned nine findings, and all are in
 the text above: how uncertain outcomes leave the live call, the strict reader,
-older lock and identity syntax, the live locked-group limit, the source in the
+older lock and identity syntax, live group locks, the source in the
 revision, the scope of `delete_blocked`, waiting out a busy KiCad, the fill note
 and emptied groups.
+
+The first implementation read live zones from the `Zone` message. Its tests, which
+use captures from a real KiCad, showed that the lock is missing there. Live reads
+then moved to the board text, which also answers the locked-group question.

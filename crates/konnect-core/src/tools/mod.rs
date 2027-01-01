@@ -41,6 +41,9 @@ pub mod pcb_routing;
 mod pcb_saved_reads;
 pub(crate) mod pcb_sync;
 mod pcb_zone_nets;
+mod pcb_zones;
+#[cfg(test)]
+mod pcb_zones_tests;
 mod placed_footprint_models;
 pub mod placement;
 mod placement_value;

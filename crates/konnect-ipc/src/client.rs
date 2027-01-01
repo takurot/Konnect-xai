@@ -1368,7 +1368,7 @@ impl KiCadIpcClient {
             self.get_board_document()? == document,
             "recovery target changed before batch"
         );
-        let contents = self.recovery_snapshot_in(document.clone())?;
+        let contents = self.document_text_in(document.clone())?;
         let scoped = Self {
             socket_path: self.socket_path.clone(),
             kicad_token: self.kicad_token.clone(),
@@ -1408,13 +1408,14 @@ impl KiCadIpcClient {
             self.get_board_document()? == document,
             "recovery target changed after drop"
         );
-        let observed = self.recovery_snapshot_in(document)?;
+        let observed = self.document_text_in(document)?;
         self.recovery_remaining()?;
         anyhow::ensure!(observed == contents, "live snapshot differs after rollback");
         Ok(())
     }
 
-    fn recovery_snapshot_in(
+    /// The open document as KiCad would save it now, unsaved edits included.
+    pub fn document_text_in(
         &self,
         document: kiapi::common::types::DocumentSpecifier,
     ) -> Result<String> {
@@ -1433,7 +1434,7 @@ impl KiCadIpcClient {
         );
         anyhow::ensure!(
             !response.contents.is_empty(),
-            "KiCad returned an empty recovery snapshot"
+            "KiCad returned an empty document"
         );
         Ok(response.contents)
     }
@@ -6115,7 +6116,7 @@ mod recovery_tests {
         let client = KiCadIpcClient::new(address);
         let outcome = (|| -> Result<()> {
             let document = client.find_open_board(&board)?;
-            let before = client.recovery_snapshot_in(document.clone())?;
+            let before = client.document_text_in(document.clone())?;
             let track =
                 crate::builders::build_track("", 0, "F.Cu", 0.25, 5.0, 5.0, 6.0, 5.0).unwrap();
             let result = client.run_commit_recovering_with_limits(
@@ -6140,7 +6141,7 @@ mod recovery_tests {
                 "{error:#}"
             );
             anyhow::ensure!(
-                client.recovery_snapshot_in(document)? == before,
+                client.document_text_in(document)? == before,
                 "live board was not restored"
             );
             Ok(())

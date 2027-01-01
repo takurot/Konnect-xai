@@ -937,3 +937,84 @@ fn board_extents_live_and_saved_agree_on_an_unedited_board() {
         }
     }
 }
+
+/// #37: a zone deleted through the tool is gone from the live board, an edited
+/// zone is refused, and a locked one stays. The open board must hold at least
+/// one unlocked rule area; `KONNECT_LIVE_KICAD_LOCKED_ZONES` may name zones
+/// (comma-separated UUIDs) that are locked themselves or through a group.
+#[test]
+#[ignore = "requires a running KiCad GUI, API socket, and a disposable open board"]
+fn a_zone_is_listed_and_deleted_on_the_live_board() {
+    let board = std::path::PathBuf::from(
+        std::env::var("KONNECT_LIVE_KICAD_BOARD")
+            .expect("KONNECT_LIVE_KICAD_BOARD must name the open board"),
+    );
+    let socket = std::env::var("KICAD_API_SOCKET").expect("KICAD_API_SOCKET is required");
+    let before_file = std::fs::read(&board).unwrap();
+    let mut mcp = McpProcess::spawn(&socket);
+    mcp.tool("load_toolset", json!({"name": "pcb_board"}));
+    let body = |result: &Value| -> Value {
+        serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+    let list = |mcp: &mut McpProcess| {
+        body(&mcp.tool(
+            "list_zones",
+            json!({"board": board, "board_source": "live"}),
+        ))
+    };
+    let find = |listed: &Value, uuid: &str| {
+        listed["zones"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|zone| zone["uuid"] == uuid)
+            .cloned()
+    };
+    let delete = |mcp: &mut McpProcess, uuid: &str, revision: &Value| {
+        mcp.request(
+            "tools/call",
+            json!({"name": "delete_zone", "arguments": {
+                "board": board, "uuid": uuid, "expected_zone_revision": revision
+            }}),
+        )["result"]
+            .clone()
+    };
+
+    let listed = list(&mut mcp);
+    println!("LIVE_ZONES {listed}");
+    assert_eq!(listed["source"], "ipc");
+    let target = listed["zones"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|zone| zone["kind"] == "rule_area" && zone["delete_blocked"].is_null())
+        .expect("an unlocked rule area")
+        .clone();
+    let uuid = target["uuid"].as_str().unwrap();
+
+    for locked in std::env::var("KONNECT_LIVE_KICAD_LOCKED_ZONES")
+        .unwrap_or_default()
+        .split(',')
+        .filter(|uuid| !uuid.is_empty())
+    {
+        let zone = find(&listed, locked).expect("the locked zone is listed");
+        assert_eq!(zone["locked"], true, "{zone}");
+        let refused = body(&delete(&mut mcp, locked, &zone["revision"]));
+        assert_eq!(refused["error"]["kind"], "plan_blocked", "{refused}");
+    }
+    let stale = body(&delete(&mut mcp, uuid, &json!("live:stale")));
+    assert_eq!(stale["error"]["kind"], "stale_target", "{stale}");
+    assert_eq!(list(&mut mcp), listed, "a refusal changed the live board");
+
+    let deleted = body(&delete(&mut mcp, uuid, &target["revision"]));
+    println!("LIVE_DELETED {deleted}");
+    assert_eq!(deleted["deleted_uuid"], uuid, "{deleted}");
+    assert_eq!(deleted["source"], "ipc");
+    let after = list(&mut mcp);
+    assert!(find(&after, uuid).is_none());
+    assert_eq!(
+        after["count"].as_u64().unwrap() + 1,
+        listed["count"].as_u64().unwrap()
+    );
+    assert_eq!(std::fs::read(&board).unwrap(), before_file);
+}

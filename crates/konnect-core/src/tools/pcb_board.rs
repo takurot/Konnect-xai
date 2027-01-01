@@ -1483,6 +1483,8 @@ pub fn tools() -> Vec<ToolDef> {
             |args, ctx| async move { handle_add_zone(args, ctx).await }
         )
         .with_board_access(crate::tools::BoardAccess::LivePreferredWithFallback),
+        super::pcb_zones::list_tool(),
+        super::pcb_zones::delete_tool(),
         tool!(
             "import_svg_logo",
             "Import an SVG file as filled silkscreen or copper artwork (a logo, icon, or other \
