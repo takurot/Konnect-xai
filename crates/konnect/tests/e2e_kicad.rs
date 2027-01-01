@@ -420,8 +420,9 @@ fn upgraded_footprint(
     kicad_text(&upgraded.join(file))
 }
 
+/// A file KiCad wrote, with the CRLF endings it uses on Windows read as LF.
 fn kicad_text(path: &std::path::Path) -> String {
-    std::fs::read_to_string(path).unwrap()
+    std::fs::read_to_string(path).unwrap().replace("\r\n", "\n")
 }
 
 #[test]
