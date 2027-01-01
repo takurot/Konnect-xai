@@ -165,8 +165,7 @@ pub(crate) fn validate_supported_children(root: &konnect_sexp::SexpNode) -> Resu
         }
         match tag {
             "pad" => {
-                let (spec, unmodelled) = super::pad_spec::PadSpec::from_sexp(child)?;
-                spec.to_ipc(&unmodelled)?;
+                super::pad_spec::ipc_pad_definition(child)?;
             }
             "fp_line" | "fp_rect" | "fp_circle" | "fp_arc" | "fp_poly" => {
                 validate_graphic(child, tag)?

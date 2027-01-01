@@ -1,18 +1,33 @@
 //! The JSON side of the pad model: what `create_footprint` and
 //! `edit_footprint_pad` accept for a pad, and the KiCad text written for it.
 
-use super::{by_token, Drill, Hole, PadAt, PadKind, PadMargins, PadShape, PadSpec, PadZoneConnect};
+use super::{
+    by_token, Chamfer, Drill, Hole, PadAt, PadFabProperty, PadKind, PadMargins, PadShape, PadSpec,
+    PadZoneConnect, CHAMFER_CORNERS, PAD_FAB_PROPERTIES,
+};
 use crate::mcp::protocol::CallToolResult;
 use crate::tools::{checked_board_mm, invalid_arg};
 use konnect_ipc::builders::{mm_to_nm, nm_to_mm};
+use konnect_ipc::IpcChamferCorners;
 use konnect_sexp::geometry::{fmt_mm, round6};
 use konnect_sexp::quoted;
 use serde_json::{json, Value};
 
 /// Pad types `create_footprint` writes, a subset of `PAD_KINDS`.
 pub(crate) const AUTHORED_KINDS: &[&str] = &["smd", "thru_hole", "np_thru_hole"];
-/// Pad shapes both tools write, a subset of `PAD_SHAPES`.
-pub(crate) const AUTHORED_SHAPES: &[&str] = &["circle", "rect", "oval", "roundrect"];
+/// Pad shapes both tools write, a subset of `PAD_SHAPES` by
+/// `PadShape::json_name`.
+pub(crate) const AUTHORED_SHAPES: &[&str] =
+    &["circle", "rect", "oval", "roundrect", "chamfered_rect"];
+/// KiCad keeps any chamfer ratio. Past half the shorter side two corners
+/// overlap, and 0 cuts nothing.
+const MAX_CHAMFER_RATIO: f64 = 0.5;
+/// KiCad keeps any paste ratio. At -0.5 no paste is left, and its dialogs show
+/// percent, so the bound is what refuses `-10` meant as -10 %.
+const MAX_PASTE_RATIO: f64 = 1.0;
+/// Footprint format from which KiCad 10.0.8 keeps a zero margin; in an older
+/// file it reads zero as no override.
+const ZERO_MARGIN_FORMAT: f64 = 20240202.0;
 const AUTHORED_LAYERS: &[&str] = &[
     "F.Cu", "B.Cu", "F.Paste", "B.Paste", "F.Mask", "B.Mask", "*.Cu", "*.Mask",
 ];
@@ -55,6 +70,76 @@ pub(crate) fn drill_schema(description: &str, clearable: bool) -> Value {
     json!({ "description": description, "anyOf": forms })
 }
 
+pub(crate) fn round_ratio_schema() -> Value {
+    json!({
+        "type": "number",
+        "minimum": 0,
+        "maximum": 0.5,
+        "description": "Corner radius over the pad's shorter side (0..0.5); roundrect and chamfered_rect pads only. A chamfered_rect pad has square corners (0) unless it is given."
+    })
+}
+
+pub(crate) fn chamfer_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "Cut corners of a chamfered_rect pad, in the pad's own frame.",
+        "properties": {
+            "ratio": {
+                "type": "number",
+                "exclusiveMinimum": 0,
+                "maximum": MAX_CHAMFER_RATIO,
+                "description": "Cut length over the pad's shorter side"
+            },
+            "corners": {
+                "type": "array",
+                "items": { "type": "string", "enum": CHAMFER_CORNERS },
+                "minItems": 1,
+                "uniqueItems": true
+            }
+        },
+        "required": ["ratio", "corners"],
+        "additionalProperties": false
+    })
+}
+
+/// `schema`, also taking the `null` that removes the clause from a saved pad.
+fn clearable_schema(mut schema: Value, clearable: bool) -> Value {
+    if clearable {
+        schema["type"] = json!([schema["type"], "null"]);
+        if let Some(names) = schema.get_mut("enum").and_then(Value::as_array_mut) {
+            names.push(Value::Null);
+        }
+    }
+    schema
+}
+
+pub(crate) fn fab_property_schema(clearable: bool) -> Value {
+    let names: Vec<_> = PAD_FAB_PROPERTIES.iter().map(|(_, name, _)| name).collect();
+    let schema = json!({
+        "type": "string",
+        "enum": names,
+        "description": "Fabrication property. KiCad's DRC expects bga on smd pads, castellated, mechanical and press_fit on thru_hole pads, and none on np_thru_hole pads; it warns otherwise."
+    });
+    clearable_schema(schema, clearable)
+}
+
+pub(crate) fn margin_schema(description: &str, clearable: bool) -> Value {
+    clearable_schema(
+        json!({ "type": "number", "description": description }),
+        clearable,
+    )
+}
+
+pub(crate) fn paste_ratio_schema(clearable: bool) -> Value {
+    let schema = json!({
+        "type": "number",
+        "minimum": -MAX_PASTE_RATIO,
+        "maximum": MAX_PASTE_RATIO,
+        "description": "Solder paste margin per side as a fraction of the pad's width and height, added to solder_paste_margin: -0.1 leaves 80% of each. A fraction, not a percentage."
+    });
+    clearable_schema(schema, clearable)
+}
+
 pub(crate) fn pad_item_schema() -> Value {
     json!({
         "type": "object",
@@ -79,12 +164,12 @@ pub(crate) fn pad_item_schema() -> Value {
                 "type": "number",
                 "description": "Pad rotation in degrees (default 0)"
             },
-            "roundrect_rratio": {
-                "type": "number",
-                "minimum": 0,
-                "maximum": 0.5,
-                "description": "Rounded-rectangle corner radius ratio (0..0.5); roundrect pads only"
-            }
+            "roundrect_rratio": round_ratio_schema(),
+            "chamfer": chamfer_schema(),
+            "fab_property": fab_property_schema(false),
+            "solder_mask_margin": margin_schema("Solder mask opening past the copper edge in mm, overriding the footprint's and the board's; negative shrinks it, and 0 is refused (KiCad drops it from a new footprint)", false),
+            "solder_paste_margin": margin_schema("Solder paste opening past the copper edge in mm, overriding the footprint's and the board's; negative shrinks it, and 0 is refused (KiCad drops it from a new footprint)", false),
+            "solder_paste_ratio": paste_ratio_schema(false)
         },
         "required": ["number", "type", "shape", "x", "y", "width", "height"]
     })
@@ -202,6 +287,200 @@ fn offset_arg(value: &Value, field: &str) -> Result<(i64, i64), CallToolResult> 
     ))
 }
 
+/// A present chamfer, whole: an edit replaces both the ratio and the corners.
+pub(crate) fn chamfer_arg(value: &Value, field: &str) -> Result<Chamfer, CallToolResult> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| invalid_arg(field, "must be an object {ratio, corners}"))?;
+    let at = |key: &str| format!("{field}.{key}");
+    if let Some(key) = object
+        .keys()
+        .find(|key| !["ratio", "corners"].contains(&key.as_str()))
+    {
+        return Err(invalid_arg(
+            &at(key),
+            "is not part of a chamfer, which takes ratio and corners",
+        ));
+    }
+    let ratio = value["ratio"]
+        .as_f64()
+        .filter(|ratio| *ratio > 0.0 && *ratio <= MAX_CHAMFER_RATIO)
+        .ok_or_else(|| {
+            invalid_arg(
+                &at("ratio"),
+                &format!("must be a number above 0, up to {MAX_CHAMFER_RATIO}"),
+            )
+        })?;
+    let names = value["corners"]
+        .as_array()
+        .filter(|names| !names.is_empty())
+        .ok_or_else(|| {
+            invalid_arg(
+                &at("corners"),
+                &format!("must list one or more of {}", CHAMFER_CORNERS.join(", ")),
+            )
+        })?;
+    let mut cut = [false; 4];
+    for (index, name) in names.iter().enumerate() {
+        let corner = CHAMFER_CORNERS
+            .iter()
+            .position(|corner| name.as_str() == Some(corner));
+        let reason = match corner {
+            None => format!("must be one of {}", CHAMFER_CORNERS.join(", ")),
+            Some(corner) if cut[corner] => "names a corner more than once".to_string(),
+            Some(corner) => {
+                cut[corner] = true;
+                continue;
+            }
+        };
+        return Err(invalid_arg(&format!("{field}.corners[{index}]"), &reason));
+    }
+    let [top_left, top_right, bottom_left, bottom_right] = cut;
+    Ok(Chamfer {
+        ratio: Some(ratio),
+        corners: Some(IpcChamferCorners {
+            top_left,
+            top_right,
+            bottom_left,
+            bottom_right,
+        }),
+    })
+}
+
+pub(crate) fn fab_property_arg(
+    value: &Value,
+    field: &str,
+) -> Result<PadFabProperty, CallToolResult> {
+    PAD_FAB_PROPERTIES
+        .iter()
+        .find(|(_, name, _)| value.as_str() == Some(name))
+        .map(|(property, _, _)| *property)
+        .ok_or_else(|| {
+            let names: Vec<_> = PAD_FAB_PROPERTIES
+                .iter()
+                .map(|(_, name, _)| *name)
+                .collect();
+            invalid_arg(field, &format!("must be one of {}", names.join(", ")))
+        })
+}
+
+pub(crate) fn paste_ratio_arg(value: &Value, field: &str) -> Result<f64, CallToolResult> {
+    value
+        .as_f64()
+        .filter(|ratio| ratio.abs() <= MAX_PASTE_RATIO)
+        .ok_or_else(|| {
+            invalid_arg(
+                field,
+                "must be a number from -1 to 1: a fraction of the pad size, not a percentage",
+            )
+        })
+}
+
+/// A present `roundrect_rratio`.
+pub(crate) fn round_ratio_arg(value: &Value, field: &str) -> Result<f64, CallToolResult> {
+    let ratio = value
+        .as_f64()
+        .ok_or_else(|| invalid_arg(field, "must be a number"))?;
+    if !(0.0..=0.5).contains(&ratio) {
+        return Err(invalid_arg(
+            field,
+            "roundrect_rratio must be between 0 and 0.5",
+        ));
+    }
+    Ok(ratio)
+}
+
+/// `(head ratio)`; adding zero keeps a `-0` out of the file.
+pub(crate) fn ratio_clause(head: &str, ratio: f64) -> String {
+    format!("({head} {})", ratio + 0.0)
+}
+
+impl Chamfer {
+    fn corner_names(&self) -> Vec<&'static str> {
+        let corners = self.corners.clone().unwrap_or_default();
+        let cut = [
+            corners.top_left,
+            corners.top_right,
+            corners.bottom_left,
+            corners.bottom_right,
+        ];
+        let named = CHAMFER_CORNERS.iter().zip(cut);
+        named
+            .filter_map(|(name, cut)| cut.then_some(*name))
+            .collect()
+    }
+
+    /// The `(chamfer …)` clause, its corners in the order KiCad writes them.
+    pub(crate) fn corners_clause(&self) -> String {
+        format!("(chamfer {})", self.corner_names().join(" "))
+    }
+
+    pub(crate) fn to_json(&self) -> Value {
+        json!({ "ratio": self.ratio, "corners": self.corner_names() })
+    }
+}
+
+impl PadFabProperty {
+    pub(crate) fn clause(self) -> String {
+        format!("(property {})", self.token())
+    }
+}
+
+impl PadMargins {
+    /// The modelled clauses in KiCad's child order, each with the argument
+    /// that sets it.
+    pub(crate) fn clauses(&self) -> [(&'static str, &'static str, Option<String>); 3] {
+        let length =
+            |head, nm: Option<i64>| nm.map(|nm| format!("({head} {})", fmt_mm(nm_to_mm(nm))));
+        [
+            (
+                "solder_mask_margin",
+                "solder_mask_margin",
+                length("solder_mask_margin", self.solder_mask_nm),
+            ),
+            (
+                "solder_paste_margin",
+                "solder_paste_margin",
+                length("solder_paste_margin", self.solder_paste_nm),
+            ),
+            (
+                "solder_paste_margin_ratio",
+                "solder_paste_ratio",
+                self.solder_paste_ratio
+                    .map(|ratio| ratio_clause("solder_paste_margin_ratio", ratio)),
+            ),
+        ]
+    }
+
+    /// Refuse a zero KiCad would drop from a footprint of `format` (its
+    /// `(version …)`), naming its argument.
+    pub(crate) fn refuse_dropped_zero(
+        &self,
+        format: Option<f64>,
+        at: impl Fn(&str) -> String,
+    ) -> Result<(), CallToolResult> {
+        if format.is_some_and(|format| format >= ZERO_MARGIN_FORMAT) {
+            return Ok(());
+        }
+        let zero = [
+            (self.solder_mask_nm == Some(0), "solder_mask_margin"),
+            (self.solder_paste_nm == Some(0), "solder_paste_margin"),
+            (self.solder_paste_ratio == Some(0.0), "solder_paste_ratio"),
+        ]
+        .into_iter()
+        .find_map(|(zero, field)| zero.then_some(field));
+        match zero {
+            None => Ok(()),
+            Some(field) => Err(invalid_arg(
+                &at(field),
+                "KiCad reads zero in this footprint's file format as no override and drops it. \
+                 To override with zero, save the footprint with KiCad 10 \
+                 (kicad-cli fp upgrade) and set it with edit_footprint_pad",
+            )),
+        }
+    }
+}
+
 impl Drill {
     /// The clause as KiCad 10 writes it: one number for a round hole and for
     /// an oval hole of one size, and no zero offset.
@@ -317,24 +596,20 @@ impl PadSpec {
             dimension_arg(&pad["height"], &at("height"))?,
         );
         let layers = layers_arg(&pad["layers"], &at("layers"), kind)?;
-        let round_ratio = round_ratio_arg(&pad["roundrect_rratio"], &at("roundrect_rratio"))?;
-        let shape = match shape {
-            "roundrect" => PadShape::RoundRect {
-                round_ratio,
-                chamfer: None,
-            },
-            other if round_ratio.is_some() => {
-                return Err(invalid_arg(
-                    &at("roundrect_rratio"),
-                    &format!(
-                    "a {other} pad has no corner ratio, and KiCad drops it; use shape roundrect"
-                ),
-                ))
-            }
-            "circle" => PadShape::Circle,
-            "rect" => PadShape::Rect,
-            _ => PadShape::Oval,
+        let shape = shape_args(pad, shape, at)?;
+        let margin = |key: &str| {
+            let value = pad.get(key);
+            value.map(|value| length_arg(value, &at(key))).transpose()
         };
+        let margins = PadMargins {
+            solder_mask_nm: margin("solder_mask_margin")?,
+            solder_paste_nm: margin("solder_paste_margin")?,
+            solder_paste_ratio: pad
+                .get("solder_paste_ratio")
+                .map(|value| paste_ratio_arg(value, &at("solder_paste_ratio")))
+                .transpose()?,
+        };
+        margins.refuse_dropped_zero(None, at)?;
         let spec = Self {
             number,
             kind,
@@ -343,9 +618,12 @@ impl PadSpec {
             size_nm,
             layers,
             drill: created_drill(pad.get("drill"), &at("drill"), kind)?,
-            fab_property: None,
+            fab_property: pad
+                .get("fab_property")
+                .map(|value| fab_property_arg(value, &at("fab_property")))
+                .transpose()?,
             remove_unused_layers: false,
-            margins: PadMargins::default(),
+            margins,
             zone_connect: PadZoneConnect::Inherited,
         };
         if let Some(axis) = spec.oval_hole_overflow().first() {
@@ -367,10 +645,7 @@ impl PadSpec {
             degrees => format!(" {}", fmt_mm(degrees)),
         };
         let layers: Vec<_> = self.layers.iter().map(|layer| quoted(layer)).collect();
-        let round_ratio = match self.shape {
-            PadShape::RoundRect { round_ratio, .. } => round_ratio,
-            _ => None,
-        };
+        let (round_ratio, chamfer) = self.shape.corner_cuts();
         let clauses = [
             Some(format!(
                 "(at {} {}{rotation})",
@@ -383,15 +658,22 @@ impl PadSpec {
                 mm(self.size_nm.1)
             )),
             self.drill.map(|drill| drill.clause()),
+            self.fab_property.map(PadFabProperty::clause),
             Some(format!("(layers {})", layers.join(" "))),
-            round_ratio.map(|ratio| format!("(roundrect_rratio {ratio})")),
-        ];
+            round_ratio.map(|ratio| ratio_clause("roundrect_rratio", ratio)),
+            chamfer
+                .and_then(|chamfer| chamfer.ratio)
+                .map(|ratio| ratio_clause("chamfer_ratio", ratio)),
+            chamfer.map(Chamfer::corners_clause),
+        ]
+        .into_iter()
+        .chain(self.margins.clauses().map(|(_, _, clause)| clause));
         format!(
             "(pad {} {} {} {})",
             quoted(&self.number),
             self.kind.token(),
             self.shape.token(),
-            clauses.into_iter().flatten().collect::<Vec<_>>().join(" ")
+            clauses.flatten().collect::<Vec<_>>().join(" ")
         )
     }
 }
@@ -466,18 +748,52 @@ fn layers_arg(value: &Value, field: &str, kind: PadKind) -> Result<Vec<String>, 
         .collect()
 }
 
-fn round_ratio_arg(value: &Value, field: &str) -> Result<Option<f64>, CallToolResult> {
-    if value.is_null() {
-        return Ok(None);
-    }
-    let ratio = value
-        .as_f64()
-        .ok_or_else(|| invalid_arg(field, "must be a number"))?;
-    if !(0.0..=0.5).contains(&ratio) {
-        return Err(invalid_arg(
-            field,
-            "roundrect_rratio must be between 0 and 0.5",
-        ));
-    }
-    Ok(Some(ratio))
+/// A new pad's shape, one of `AUTHORED_SHAPES`, with its corner arguments.
+fn shape_args(
+    pad: &Value,
+    shape: &str,
+    at: impl Fn(&str) -> String,
+) -> Result<PadShape, CallToolResult> {
+    let round_ratio = Some(&pad["roundrect_rratio"])
+        .filter(|value| !value.is_null())
+        .map(|value| round_ratio_arg(value, &at("roundrect_rratio")))
+        .transpose()?;
+    let chamfer = pad
+        .get("chamfer")
+        .map(|value| chamfer_arg(value, &at("chamfer")))
+        .transpose()?;
+    Ok(match (shape, chamfer) {
+        ("chamfered_rect", None) => {
+            return Err(invalid_arg(
+                &at("chamfer"),
+                "a chamfered_rect pad needs {ratio, corners}",
+            ))
+        }
+        ("chamfered_rect", chamfer) => PadShape::RoundRect {
+            // KiCad reads an absent ratio as 0.25.
+            round_ratio: Some(round_ratio.unwrap_or(0.0)),
+            chamfer,
+        },
+        (other, Some(_)) => {
+            return Err(invalid_arg(
+                &at("chamfer"),
+                &format!("a {other} pad has no chamfer; use shape chamfered_rect"),
+            ))
+        }
+        ("roundrect", None) => PadShape::RoundRect {
+            round_ratio,
+            chamfer: None,
+        },
+        (other, None) if round_ratio.is_some() => {
+            return Err(invalid_arg(
+                &at("roundrect_rratio"),
+                &format!(
+                    "a {other} pad has no corner ratio, and KiCad drops it; use shape roundrect"
+                ),
+            ))
+        }
+        ("circle", None) => PadShape::Circle,
+        ("rect", None) => PadShape::Rect,
+        (_, None) => PadShape::Oval,
+    })
 }

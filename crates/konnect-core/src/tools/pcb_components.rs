@@ -3717,7 +3717,7 @@ async fn handle_get_component_pads(
                 )))
             }
         };
-        let mut value = serde_json::to_value(pad_info)?;
+        let mut value = serde_json::to_value(pad_info.geometry)?;
         // Preserve the established three-state net contract.  The shared
         // typed pad uses a string for known/unconnected values; malformed
         // saved net nodes remain an explicit JSON null here.
@@ -6380,6 +6380,13 @@ mod tests {
                 .to_string();
             for expected in ["R1", lib_id, tag.as_str(), "closed"] {
                 assert!(text.contains(expected), "{clause}: {text}");
+            }
+            let clause_node = konnect_sexp::parse_sexp(clause).unwrap();
+            let library = konnect_sexp::parse_sexp(&source).unwrap();
+            let pads = library.find_all("pad");
+            if let Some(pad) = pads.iter().find(|pad| pad.find(&tag) == Some(&clause_node)) {
+                let named = format!("pad '{}'", pad.get(1).unwrap().as_str().unwrap());
+                assert!(text.contains(&named), "{clause}: {text}");
             }
             assert_eq!(creates.load(Ordering::SeqCst), 0);
             assert_eq!(std::fs::read_to_string(board).unwrap(), before);

@@ -3,6 +3,45 @@
 Konnect's tool schemas are public API. This file records intentional argument
 removals and the supported replacement workflow.
 
+## Unreleased: chamfered pads, fabrication properties and solder margins (#30)
+
+`create_footprint` pads and `edit_footprint_pad` take these new arguments:
+
+- `shape: "chamfered_rect"` with `chamfer: {ratio, corners}`. `ratio` is the
+  cut over the pad's shorter side, above 0 and up to 0.5. `corners` lists
+  `top_left`, `top_right`, `bottom_left`, `bottom_right`, each once.
+  `roundrect_rratio` also rounds the other corners; without it they are square.
+  KiCad stores the pad as `roundrect`; the tools report it as
+  `chamfered_rect`.
+- `fab_property`: `bga`, `fiducial_global`, `fiducial_local`, `testpoint`,
+  `heatsink`, `castellated`, `mechanical` or `press_fit`. Any pad type takes
+  any of them, as in KiCad, whose DRC warns about an unusual pairing.
+- `solder_mask_margin` and `solder_paste_margin` in mm, and
+  `solder_paste_ratio`, a fraction of the pad size from -1 to 1. `-10` is
+  refused, since KiCad's dialogs show this value in percent.
+
+`edit_footprint_pad` also takes `roundrect_rratio`, on a rounded pad. `null`
+removes `fab_property` or a margin; an absent argument leaves the pad alone.
+
+KiCad reads a zero margin in a footprint older than file format 20240202 as no
+override, and drops it. `create_footprint` writes an older format, so it
+refuses a zero margin. `edit_footprint_pad` refuses it on such a file and takes
+it on a newer one.
+
+Changed results:
+
+- `edit_footprint_pad` with `shape: "roundrect"` on a chamfered pad whose
+  corner ratio is 0 now sets the default ratio of 0.25. Before, it kept 0, a
+  rectangle.
+- `get_footprint_info include_pads` adds `fab_property`, `solder_mask_margin`,
+  `solder_paste_margin` and `solder_paste_ratio` to each pad, `null` where the
+  pad has none. `get_component_pads` does not, because KiCad's API cannot
+  supply them for an open board.
+- A live placement, sync or repair refused over a pad now names the pad:
+  `pad '39': pad clause 'property' is not supported …`. Fabrication properties,
+  margins and `zone_connect` are still refused live. Close the PCB editor and
+  place from the file to keep them.
+
 ## Unreleased: oval drills and drill offsets, written and placed live (#30)
 
 `create_footprint` pads and `edit_footprint_pad` take `drill` as a number (a

@@ -713,6 +713,15 @@ fn backticked_tool_names_in_prose_exist_in_the_registry() {
         "match_all",
         "replace_existing",
         "roundrect_rratio",
+        // Pad argument values, not callable tools (#30).
+        "chamfered_rect",
+        "top_left",
+        "top_right",
+        "bottom_left",
+        "bottom_right",
+        "fiducial_global",
+        "fiducial_local",
+        "press_fit",
         // Structured MCP error discriminant, not a callable tool.
         "unsafe_file_fallback",
         "unsupported_capability",

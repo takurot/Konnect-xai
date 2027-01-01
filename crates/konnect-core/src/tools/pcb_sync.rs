@@ -7313,7 +7313,7 @@ mod tests {
                 {
                     "code": "unsupported_library_footprint",
                     "message": format!(
-                        "{TEXAS_VQFN} cannot be placed (needed by U1, U2): pad shape 'custom' is not supported by typed IPC footprint rebuild. \
+                        "{TEXAS_VQFN} cannot be placed (needed by U1, U2): pad '1': pad shape 'custom' is not supported by typed IPC footprint rebuild. \
                          Close the PCB editor and use closed-board file placement to preserve unsupported clauses"
                     ),
                     "reference": null,
@@ -7323,7 +7323,7 @@ mod tests {
                 {
                     "code": "unsupported_library_footprint",
                     "message": format!(
-                        "{GENERIC_VQFN} cannot be placed (needed by U3): pad shape 'custom' is not supported by typed IPC footprint rebuild. \
+                        "{GENERIC_VQFN} cannot be placed (needed by U3): pad '1': pad shape 'custom' is not supported by typed IPC footprint rebuild. \
                          Close the PCB editor and use closed-board file placement to preserve unsupported clauses"
                     ),
                     "reference": "U3",

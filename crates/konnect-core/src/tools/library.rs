@@ -7,7 +7,8 @@ use crate::mcp::error::ToolErrorKind;
 use crate::mcp::protocol::CallToolResult;
 use crate::tool;
 use crate::tools::pad_spec::{
-    drill_schema, pad_item_schema, Hole, PadShape, PadSpec, AUTHORED_SHAPES,
+    chamfer_schema, drill_schema, fab_property_schema, margin_schema, pad_item_schema,
+    paste_ratio_schema, round_ratio_schema, Hole, PadShape, PadSpec, AUTHORED_SHAPES,
 };
 use crate::tools::{get_path, require_array, require_str, ToolContext, ToolDef};
 use konnect_ipc::builders::nm_to_mm;
@@ -131,7 +132,7 @@ pub fn tools() -> Vec<ToolDef> {
         ),
         tool!(
             "edit_footprint_pad",
-            "Edit the size, shape, position, drill, or zone connection of a pad in an existing .kicad_mod footprint file.",
+            "Edit the size, shape, position, drill, fabrication property, mask and paste margins, or zone connection of a pad in an existing .kicad_mod footprint file.",
             json!({
                 "type": "object",
                 "properties": {
@@ -146,8 +147,14 @@ pub fn tools() -> Vec<ToolDef> {
                     "shape": {
                         "type": "string",
                         "enum": AUTHORED_SHAPES,
-                        "description": "New standard pad shape (optional). roundrect gets a valid default corner ratio when needed."
+                        "description": "New standard pad shape (optional). roundrect gets a valid default corner ratio when needed. chamfered_rect needs `chamfer` unless the pad already has one."
                     },
+                    "roundrect_rratio": round_ratio_schema(),
+                    "chamfer": chamfer_schema(),
+                    "fab_property": fab_property_schema(true),
+                    "solder_mask_margin": margin_schema("Solder mask opening past the copper edge in mm; negative shrinks it, null removes the pad's override", true),
+                    "solder_paste_margin": margin_schema("Solder paste opening past the copper edge in mm; negative shrinks it, null removes the pad's override", true),
+                    "solder_paste_ratio": paste_ratio_schema(true),
                     "drill": drill_schema(
                         "New hole in mm (optional). A number sets a round hole's diameter and is refused on a pad with an oval hole; the object form replaces the hole whatever its shape. Either keeps an existing copper offset unless the object's offset is given ({x, y}, or null to remove it). An oval hole must fit in the pad's width and height. An smd or connect pad has no hole and is refused.",
                         true,
@@ -923,11 +930,14 @@ async fn handle_edit_footprint_pad(
         },
     };
     let content = read_consistent(&path)?;
-    let (_, document_start) = match parse_library_document(&content, "footprint", "footprint_path")
-    {
-        Ok(document) => document,
-        Err(error) => return Ok(error),
-    };
+    let (footprint, document_start) =
+        match parse_library_document(&content, "footprint", "footprint_path") {
+            Ok(document) => document,
+            Err(error) => return Ok(error),
+        };
+    if let Err(error) = patch.refuse_dropped_by(&footprint) {
+        return Ok(error);
+    }
 
     let mut edits = Vec::new();
     let mut pads = Vec::new();
@@ -3881,6 +3891,10 @@ mod library_pad_edit_tests;
 mod library_drill_tests;
 
 #[cfg(test)]
+#[path = "library_fab_tests.rs"]
+mod library_fab_tests;
+
+#[cfg(test)]
 #[path = "library_validation_tests.rs"]
 mod library_validation_tests;
 
@@ -6692,7 +6706,7 @@ mod tests {
         assert_eq!(properties["match_all"]["default"], false);
         assert_eq!(
             properties["shape"]["enum"],
-            json!(["circle", "rect", "oval", "roundrect"])
+            json!(["circle", "rect", "oval", "roundrect", "chamfered_rect"])
         );
         assert_eq!(
             properties["zone_connect"]["enum"],
