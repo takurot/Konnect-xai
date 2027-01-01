@@ -1,14 +1,16 @@
 //! `batch_add_power_symbol`: put many pins on one rail in one write, with one
-//! power symbol per point or per net that existing wiring already joins (#37
-//! slice B1, `docs/plans/issue-37-power-symbols.md`).
+//! power symbol per row of pins, lone point, or net that existing wiring
+//! already joins (#37 slice B, `docs/plans/issue-37-power-symbols.md`).
 
 use super::anchor::{already_on_rail, only_pin, PinTarget, PlacedParts, Placing};
+use super::bar::{lay_out_points, middle, sort_across, Bar, Layout};
 use super::guard::{
     join_guard, plan_blocked, refuse_joins, unlisted_reason, Guard, Join, NewSymbol,
 };
+use super::rail_args::{RailPin, RailRequest, DEFAULT_MAX_GAP, DEFAULT_STUB_LENGTH, ITEM_KEYS};
 use super::{
-    pin_outside_range, placed_power_symbols, points_json, rail_name, read_back, PlacedPin,
-    PowerSymbolPlan, Stage,
+    pin_outside_range, placed_power_symbols, points_json, read_back, PlacedPin, PowerSymbolPlan,
+    Stage,
 };
 use crate::mcp::protocol::CallToolResult;
 use crate::outcome::{self, BatchOutcome, ItemFailure};
@@ -16,9 +18,8 @@ use crate::tool;
 use crate::tools::sch_components::ComponentTargetUnit;
 use crate::tools::sch_connectivity::{schematic_point, NetRoot};
 use crate::tools::sch_hier_labels::Failures;
-use crate::tools::sch_hier_labels_args::{required_text, ItemError, Refusal};
 use crate::tools::sch_label_rename_guard::{splits_between, SheetNets};
-use crate::tools::sch_route_safety::allow_join;
+use crate::tools::sch_route_safety::Segment;
 use crate::tools::{
     get_path, invalid_arg, mutation_outcome_uncertain, needs_junction, ToolContext, ToolDef,
 };
@@ -35,15 +36,21 @@ use std::path::Path;
 const OPERATION: &str = "batch_add_power_symbol";
 const SAVE_FIRST: &str = "a position on the sheet has more decimals than KiCad keeps, and \
                           rounding it moves it; save the sheet in KiCad first";
-const ITEM_KEYS: [&str; 2] = ["reference", "pin_number"];
 
 pub(in crate::tools) fn tool() -> ToolDef {
     tool!(
         "batch_add_power_symbol",
-        "Put many pins on one power rail in a single write. Each pin gets its own power symbol \
-         on its endpoint, unsnapped and turned away from the part, as add_power_symbol places it \
-         on a pin; pins stacked on one point, and pins that existing wiring already joins, share \
-         one symbol, which goes on the middle pin of the row. No wire is drawn. All-or-nothing, \
+        "Put many pins on one power rail in a single write. Pins in one row share one power \
+         symbol on a bar: pins that face the same way, end at the same depth and are at most \
+         max_gap from their neighbour, of one part or several. A stub of stub_length runs out \
+         from each pin, one wire joins the stub ends, with a junction at each inner one, and the \
+         symbol sits on the end of the middle stub. A bar that would touch a wire, pin, label or \
+         other connection of another net, or run along any wire, is not drawn: each pin then \
+         gets its own symbol and not_joined_reason names what is in the way. Symbol bodies are \
+         not checked, so a bar can cross a part placed close to the pins. A lone pin gets its \
+         symbol on its endpoint, unsnapped and turned away from the part, as add_power_symbol \
+         places it on a pin. Pins stacked on one point share one, and pins that existing wiring \
+         already joins get one on the middle pin of the row and no new wire. All-or-nothing, \
          unlike the per-item batch tools: any refused pin refuses the call, every refused pin is \
          listed in outcome.failures with its own kind, and nothing is written. A pin whose net \
          already has a symbol of this rail is skipped and listed in already_connected, so \
@@ -75,6 +82,10 @@ pub(in crate::tools) fn tool() -> ToolDef {
                         "required": ITEM_KEYS
                     }
                 },
+                "max_gap": { "type": "number", "minimum": 0, "default": DEFAULT_MAX_GAP,
+                    "description": "Largest gap in mm between neighbouring pins that share a bar, inclusive. 0 gives every pin its own symbol." },
+                "stub_length": { "type": "number", "exclusiveMinimum": 0, "default": DEFAULT_STUB_LENGTH,
+                    "description": "Length in mm of the stub from each pin to the bar; a multiple of 1.27" },
                 "allow_join": { "type": "boolean", "default": false,
                     "description": "Place symbols that join nets, and list each join in joins. Default false: refuse." }
             },
@@ -101,103 +112,32 @@ async fn handle_batch_add_power_symbol(
     add_rail(&path, &before, &request)
 }
 
-// ─── The request ──────────────────────────────────────────────────────────────
-
-struct RailPin {
-    index: usize,
-    reference: String,
-    pin_number: String,
-}
-
-impl RailPin {
-    fn parse(index: usize, value: &Value) -> Result<Self, ItemError> {
-        let at = format!("pins[{index}]");
-        let Value::Object(item) = value else {
-            return Err((at, "must be an object".to_owned()));
-        };
-        if let Some(key) = item.keys().find(|key| !ITEM_KEYS.contains(&key.as_str())) {
-            return Err((
-                format!("{at}.{key}"),
-                format!("unknown key '{key}'; accepted: {}", ITEM_KEYS.join(", ")),
-            ));
-        }
-        let text = |key: &str| required_text(item.get(key), &format!("{at}.{key}"));
-        Ok(Self {
-            index,
-            reference: text("reference")?,
-            pin_number: text("pin_number")?,
-        })
-    }
-
-    fn to_json(&self) -> Value {
-        json!({
-            "index": self.index,
-            "reference": self.reference,
-            "pin_number": self.pin_number,
-        })
-    }
-}
-
-pub(crate) struct RailRequest {
-    power_net: String,
-    pins: Vec<RailPin>,
-    allow_join: bool,
-}
-
-impl RailRequest {
-    pub(crate) fn parse(args: &Value) -> Result<Self, Refusal> {
-        let power_net = rail_name(args)?;
-        let allow_join = allow_join(args)?;
-        let items = match args.get("pins") {
-            Some(Value::Array(items)) if !items.is_empty() => items,
-            _ => {
-                return Err(invalid_arg(
-                    "pins",
-                    "required: a non-empty array of {reference, pin_number} items",
-                )
-                .into())
-            }
-        };
-        let mut pins = Vec::new();
-        let mut errors = Vec::new();
-        for (index, item) in items.iter().enumerate() {
-            match RailPin::parse(index, item) {
-                Ok(pin) => pins.push(pin),
-                Err(error) => errors.push((index, error)),
-            }
-        }
-        match Refusal::malformed(&errors, items.len()) {
-            Some(refusal) => Err(refusal),
-            None => Ok(Self {
-                power_net,
-                pins,
-                allow_join,
-            }),
-        }
-    }
-}
-
 // ─── Planning ─────────────────────────────────────────────────────────────────
 
 /// A requested pin as the sheet places it.
-struct Target<'a> {
+pub(super) struct Target<'a> {
     pin: &'a RailPin,
     placed: PinTarget,
 }
 
 /// The requested pins that end on one point. KiCad connects stacked pins, so
 /// one symbol serves them.
-struct RailPoint<'a> {
+pub(super) struct RailPoint<'a> {
     targets: Vec<Target<'a>>,
 }
 
 impl RailPoint<'_> {
-    fn at(&self) -> (f64, f64) {
+    pub(super) fn at(&self) -> (f64, f64) {
         self.targets[0].placed.at
     }
 
-    fn outward(&self) -> f64 {
+    pub(super) fn outward(&self) -> f64 {
         self.targets[0].placed.body
+    }
+
+    /// The first item of the call that names the point.
+    pub(super) fn first_index(&self) -> usize {
+        self.targets[0].pin.index
     }
 }
 
@@ -380,36 +320,27 @@ fn sort_points<'a>(
     sorted
 }
 
-/// The point of the middle pin across the row the first one faces out of,
-/// the first of two middles.
-fn middle<'b, 'a>(points: &'b [RailPoint<'a>]) -> &'b RailPoint<'a> {
-    let upright = matches!(points[0].outward() as i64, 90 | 270);
-    let across = |point: &RailPoint| {
-        let (x, y) = point.at();
-        if upright {
-            (x, y)
-        } else {
-            (y, x)
-        }
-    };
-    let mut row: Vec<&RailPoint> = points.iter().collect();
-    row.sort_by(|a, b| {
-        let (a, b) = (across(a), across(b));
-        a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1))
-    });
-    row[(row.len() - 1) / 2]
-}
-
-/// One new symbol and the points it connects.
-struct Single<'a> {
+/// One new symbol, the points it connects and how.
+struct Group<'a> {
     points: Vec<RailPoint<'a>>,
+    layout: Layout,
     symbol: PowerSymbolPlan,
     placement: ComponentTargetUnit,
     pins: Vec<PlacedPin>,
+    /// The uuids of the bar's wires, in the order of its segments.
+    wires: Vec<String>,
     junctions: Vec<(f64, f64)>,
 }
 
-impl Single<'_> {
+impl Group<'_> {
+    fn segments(&self) -> impl Iterator<Item = Segment> + '_ {
+        let bar = match &self.layout {
+            Layout::Bar(bar) => Some(bar),
+            Layout::Single { .. } => None,
+        };
+        bar.into_iter().flat_map(Bar::segments)
+    }
+
     fn to_json(&self, observed: &Value) -> Value {
         let pins: Vec<Value> = self
             .points
@@ -417,44 +348,69 @@ impl Single<'_> {
             .flat_map(|point| &point.targets)
             .map(|target| target.pin.to_json())
             .collect();
+        let wires: Vec<Value> = self
+            .segments()
+            .map(|((x1, y1), (x2, y2))| {
+                json!({
+                    "x1": round6(x1), "y1": round6(y1), "x2": round6(x2), "y2": round6(y2),
+                })
+            })
+            .collect();
+        let (kind, not_joined_reason) = match &self.layout {
+            Layout::Bar(_) => ("bar", None),
+            Layout::Single { not_joined_reason } => ("single", not_joined_reason.as_ref()),
+        };
         json!({
             "pins": pins,
-            "kind": "single",
+            "kind": kind,
             "reference": observed["reference"],
             "uuid": observed["uuid"],
             "x": observed["x"],
             "y": observed["y"],
             "rotation": observed["rotation"],
-            "wires": [],
+            "wires": wires,
             "junctions": points_json(&self.junctions),
-            "not_joined_reason": null,
+            "not_joined_reason": not_joined_reason,
         })
     }
 }
 
-/// Add one symbol per open net to `stage`, with the junction a pin that ends
-/// mid-wire needs.
-fn lay_out<'a>(
-    open: Vec<(NetRoot, Vec<RailPoint<'a>>)>,
+/// Add the symbol of each laid out group to `stage`, and the wires of its bar.
+/// Then add the junctions: at the inner stub ends, and under a symbol pin
+/// that ends mid-wire, one per point.
+fn place<'a>(
+    laid_out: Vec<(Vec<RailPoint<'a>>, Layout)>,
     stage: &mut Stage,
     power_net: &str,
     failures: &mut Failures,
-) -> anyhow::Result<Vec<Single<'a>>> {
-    let mut singles = Vec::new();
-    for (_, points) in open {
-        let target = middle(&points).targets[0].placed.clone();
+) -> anyhow::Result<Vec<Group<'a>>> {
+    let mut groups = Vec::new();
+    for (mut points, layout) in laid_out {
+        sort_across(&mut points);
+        let middle = &middle(&points).targets[0].placed;
+        let target = match &layout {
+            Layout::Single { .. } => middle.clone(),
+            Layout::Bar(bar) => middle.clone().moved_to(bar.symbol_at()),
+        };
         let placing = only_pin(&stage.lib_id, &stage.pins)
             .and_then(|pin| Placing::on_pin(&stage.lib_id, pin, target));
         match placing {
             Ok(placing) => {
                 let (symbol, placement) = stage.place(power_net, &placing);
-                singles.push(Single {
+                let mut group = Group {
                     points,
+                    layout,
                     symbol,
                     placement,
                     pins: Vec::new(),
+                    wires: Vec::new(),
                     junctions: Vec::new(),
-                });
+                };
+                group.wires = group
+                    .segments()
+                    .map(|((x1, y1), (x2, y2))| stage.sch.add_wire(x1, y1, x2, y2).uuid.clone())
+                    .collect();
+                groups.push(group);
             }
             Err(refusal) => blame(&points, &refusal, failures),
         }
@@ -463,24 +419,29 @@ fn lay_out<'a>(
     let mut placed = placed_power_symbols(&placed_tree);
     let wires = extract_wires(&placed_tree);
     let mut junctions = extract_junctions(&placed_tree);
-    for single in &mut singles {
+    for group in &mut groups {
         let position = placed
             .iter()
-            .position(|symbol| symbol.instance.uuid.as_deref() == Some(&single.symbol.uuid))
-            .ok_or_else(|| anyhow::anyhow!("{} is not on the sheet", single.symbol.reference))?;
-        single.pins = placed.swap_remove(position).pins;
-        if let Some(refusal) = pin_outside_range(&stage.lib_id, &single.pins) {
-            blame(&single.points, &refusal, failures);
+            .position(|symbol| symbol.instance.uuid.as_deref() == Some(&group.symbol.uuid))
+            .ok_or_else(|| anyhow::anyhow!("{} is not on the sheet", group.symbol.reference))?;
+        group.pins = placed.swap_remove(position).pins;
+        if let Some(refusal) = pin_outside_range(&stage.lib_id, &group.pins) {
+            blame(&group.points, &refusal, failures);
         }
-        for pin in &single.pins {
-            if needs_junction(pin.at, &wires, &junctions) {
-                junctions.push(pin.at);
-                single.junctions.push(pin.at);
-                stage.sch.add_junction(pin.at.0, pin.at.1);
+        let mut ends: Vec<(f64, f64)> = match &group.layout {
+            Layout::Bar(bar) => bar.inner_ends().collect(),
+            Layout::Single { .. } => Vec::new(),
+        };
+        ends.extend(group.pins.iter().map(|pin| pin.at));
+        for at in ends {
+            if needs_junction(at, &wires, &junctions) {
+                junctions.push(at);
+                group.junctions.push(at);
+                stage.sch.add_junction(at.0, at.1);
             }
         }
     }
-    Ok(singles)
+    Ok(groups)
 }
 
 fn blame(points: &[RailPoint], refusal: &CallToolResult, failures: &mut Failures) {
@@ -561,8 +522,11 @@ pub(crate) fn add_rail(
         kind: &kind,
     };
     let sorted = sort_points(points, &tree, &mut nets, &rail, &failures);
-    let singles = lay_out(sorted.open, &mut stage, &request.power_net, &mut failures)?;
-    if singles.is_empty() {
+    let open = sorted.open.into_iter().map(|(_, points)| points).collect();
+    let names_rail = kind == "power_in";
+    let laid_out = lay_out_points(open, &request.spacing, names_rail, &tree, &mut nets);
+    let groups = place(laid_out, &mut stage, &request.power_net, &mut failures)?;
+    if groups.is_empty() {
         return Ok(if failures.is_empty() {
             respond(path, request, Vec::new(), sorted.connected, None)
         } else {
@@ -572,11 +536,15 @@ pub(crate) fn add_rail(
 
     let candidate = stage.sch.to_source();
     let candidate_tree = parse_sexp(&candidate)?;
-    let symbols: Vec<NewSymbol> = singles
+    let symbols: Vec<NewSymbol> = groups
         .iter()
-        .map(|single| NewSymbol {
-            uuid: &single.symbol.uuid,
-            pins: &single.pins,
+        .map(|group| NewSymbol {
+            uuid: &group.symbol.uuid,
+            pins: &group.pins,
+            barred: match &group.layout {
+                Layout::Bar(_) => group.points.iter().map(RailPoint::at).collect(),
+                Layout::Single { .. } => Vec::new(),
+            },
         })
         .collect();
     let mut guard = match join_guard(
@@ -590,9 +558,14 @@ pub(crate) fn add_rail(
         Ok(guard) => guard,
         Err(reason) => return Ok(refuse(plan_blocked(OPERATION, vec![reason]), failures)),
     };
-    let targets = singles
+    let blamed: Vec<Vec<usize>> = guard
+        .joins
         .iter()
-        .flat_map(|single| &single.points)
+        .map(|join| join_indexes(join, &groups, &mut nets))
+        .collect();
+    let targets = groups
+        .iter()
+        .flat_map(|group| &group.points)
         .flat_map(|point| &point.targets)
         .chain(sorted.connected.iter().map(|connected| &connected.target));
     check_on_rail(
@@ -608,25 +581,25 @@ pub(crate) fn add_rail(
         .iter()
         .map(|split| format!("{}; {SAVE_FIRST}", split.reason_for("writing the file")))
         .collect();
-    if let Some(refusal) = refusal(&guard, splits, request, &symbols, &singles, &mut failures) {
+    if let Some(refusal) = refusal(&guard, &blamed, splits, request, &symbols, &mut failures) {
         return Ok(refuse(refusal, failures));
     }
-    check_plan(&stage.embedded, candidate_tree, &singles)?;
+    check_plan(&stage.embedded, candidate_tree, &groups)?;
 
     write_schematic_if_unchanged(path, before, &candidate)?;
-    let (placements, singles): (Vec<_>, Vec<_>) = singles
+    let (placements, groups): (Vec<_>, Vec<_>) = groups
         .into_iter()
-        .map(|single| (single.placement.clone(), single))
+        .map(|group| (group.placement.clone(), group))
         .unzip();
     match read_back(path, &candidate, &placements, &stage.context) {
         Ok(observed) => {
-            let groups = singles.iter().zip(&observed).collect();
+            let observed = groups.iter().zip(&observed).collect();
             Ok(respond(
                 path,
                 request,
-                groups,
+                observed,
                 sorted.connected,
-                Some(&guard),
+                Some((&guard, blamed)),
             ))
         }
         Err(reason) => {
@@ -641,17 +614,16 @@ pub(crate) fn add_rail(
 /// guard could not see.
 fn refusal(
     guard: &Guard,
+    blamed: &[Vec<usize>],
     splits: Vec<String>,
     request: &RailRequest,
     symbols: &[NewSymbol],
-    singles: &[Single],
     failures: &mut Failures,
 ) -> Option<CallToolResult> {
     let only_joins = failures.is_empty() && splits.is_empty();
     let mut reasons = splits;
     if !request.allow_join {
-        for join in &guard.joins {
-            let pins = join_indexes(join, singles);
+        for (join, pins) in guard.joins.iter().zip(blamed) {
             // One join can take in every pin of the call, so its reason goes
             // in the message once rather than in each failure.
             let reason = if pins.len() > 1 {
@@ -665,7 +637,7 @@ fn refusal(
             } else {
                 join.reason.clone()
             };
-            for index in pins {
+            for &index in pins {
                 failures.add(index, "would_join_nets", reason.clone());
             }
         }
@@ -681,28 +653,53 @@ fn refusal(
     (!all.is_empty()).then(|| plan_blocked(OPERATION, all))
 }
 
-fn join_indexes(join: &Join, singles: &[Single]) -> Vec<usize> {
-    join.symbols
-        .iter()
-        .flat_map(|&symbol| indexes(&singles[symbol].points))
-        .collect()
+/// The items at fault for `join`: in each group it blames, the pins that are
+/// on the joined nets themselves, or all when the group joins them another
+/// way.
+fn join_indexes(join: &Join, groups: &[Group], nets: &mut SheetNets) -> Vec<usize> {
+    let mut at_fault = Vec::new();
+    for &symbol in &join.symbols {
+        let points = &groups[symbol].points;
+        let on_joined: Vec<&RailPoint> = points
+            .iter()
+            .filter(|point| {
+                let (x, y) = point.at();
+                join.roots.contains(&nets.root_at(x, y))
+            })
+            .collect();
+        if on_joined.is_empty() {
+            at_fault.extend(indexes(points));
+        } else {
+            let pins = on_joined.iter().flat_map(|point| &point.targets);
+            at_fault.extend(pins.map(|target| target.pin.index));
+        }
+    }
+    at_fault
 }
 
-/// The candidate holds the sheet as read plus exactly the planned symbols and
-/// junctions. A failure is a bug in the plan, refused before writing.
-fn check_plan(embedded: &SexpNode, candidate: SexpNode, singles: &[Single]) -> anyhow::Result<()> {
+/// The candidate holds the sheet as read plus exactly the planned symbols,
+/// wires and junctions. A failure is a bug in the plan, refused before writing.
+fn check_plan(embedded: &SexpNode, candidate: SexpNode, groups: &[Group]) -> anyhow::Result<()> {
     let SexpNode::List(children) = candidate else {
         anyhow::bail!("the candidate is not a list");
     };
-    let junctions: Vec<(i64, i64)> = singles
+    let junctions: Vec<(i64, i64)> = groups
         .iter()
-        .flat_map(|single| &single.junctions)
+        .flat_map(|group| &group.junctions)
         .map(|&(x, y)| schematic_point(x, y))
         .collect();
+    let ends = |((x1, y1), (x2, y2)): Segment| (schematic_point(x1, y1), schematic_point(x2, y2));
+    let planned: BTreeSet<_> = groups
+        .iter()
+        .flat_map(|group| group.wires.iter().cloned().zip(group.segments().map(ends)))
+        .collect();
     let is_new = |node: &SexpNode| match node.get(0).and_then(SexpNode::as_str) {
-        Some("symbol") => singles
+        Some("symbol") => groups
             .iter()
-            .any(|single| node.find_str("uuid") == Some(single.symbol.uuid.as_str())),
+            .any(|group| node.find_str("uuid") == Some(group.symbol.uuid.as_str())),
+        Some("wire") => node
+            .find_str("uuid")
+            .is_some_and(|uuid| planned.iter().any(|(new, _)| new == uuid)),
         Some("junction") => konnect_sexp::schematic::parse_at(node)
             .is_some_and(|(x, y, _)| junctions.contains(&schematic_point(x, y))),
         _ => false,
@@ -711,13 +708,18 @@ fn check_plan(embedded: &SexpNode, candidate: SexpNode, singles: &[Single]) -> a
         children.into_iter().partition(|node| is_new(node));
     anyhow::ensure!(
         SexpNode::List(rest) == *embedded,
-        "the plan changed the sheet outside the new symbols and junctions"
+        "the plan changed the sheet outside the new symbols, wires and junctions"
     );
     let added = SexpNode::List(added);
+    let drawn: BTreeSet<_> = extract_wires(&added)
+        .into_iter()
+        .filter_map(|w| Some((w.uuid?, ends(((w.x1, w.y1), (w.x2, w.y2))))))
+        .collect();
     anyhow::ensure!(
-        added.find_all("symbol").len() == singles.len()
+        drawn == planned
+            && added.find_all("symbol").len() == groups.len()
             && extract_junctions(&added).len() == junctions.len(),
-        "the candidate does not hold every planned symbol and junction once"
+        "the candidate does not hold every planned symbol, wire and junction once"
     );
     Ok(())
 }
@@ -725,24 +727,22 @@ fn check_plan(embedded: &SexpNode, candidate: SexpNode, singles: &[Single]) -> a
 fn respond(
     path: &Path,
     request: &RailRequest,
-    groups: Vec<(&Single, &Value)>,
+    observed: Vec<(&Group, &Value)>,
     connected: Vec<Connected>,
-    guard: Option<&Guard>,
+    guard: Option<(&Guard, Vec<Vec<usize>>)>,
 ) -> CallToolResult {
     let mut outcome = BatchOutcome::new(request.pins.len());
     outcome.applied = (0..request.pins.len()).collect();
-    outcome.written = !groups.is_empty();
-    let singles: Vec<&Single> = groups.iter().map(|(single, _)| *single).collect();
+    outcome.written = !observed.is_empty();
+    let groups: Vec<&Group> = observed.iter().map(|(group, _)| *group).collect();
+    let (guard, blamed) = guard.unzip();
     let joins: Vec<Value> = guard
         .iter()
         .flat_map(|guard| &guard.joins)
-        .map(|join| {
+        .zip(blamed.into_iter().flatten())
+        .map(|(join, pins)| {
             let mut entry = join.summary.clone();
-            entry["pins"] = join
-                .symbols
-                .iter()
-                .flat_map(|&symbol| indexes(&singles[symbol].points))
-                .collect();
+            entry["pins"] = json!(pins);
             entry
         })
         .collect();
@@ -750,20 +750,20 @@ fn respond(
         "schematic": konnect_sexp::paths::display_path(path),
         "source": "file",
         "power_net": request.power_net,
-        "groups": groups
+        "groups": observed
             .iter()
-            .map(|(single, observed)| single.to_json(observed))
+            .map(|(group, observed)| group.to_json(observed))
             .collect::<Vec<_>>(),
         "already_connected": connected.iter().map(Connected::to_json).collect::<Vec<_>>(),
         "joins": joins,
-        "warnings": warnings(&singles, guard, &request.power_net),
+        "warnings": warnings(&groups, guard, &request.power_net),
     });
     outcome::batch_result(body, &outcome, path, outcome::SAVED_FILE)
 }
 
-fn warnings(singles: &[&Single], guard: Option<&Guard>, power_net: &str) -> Vec<String> {
+fn warnings(groups: &[&Group], guard: Option<&Guard>, power_net: &str) -> Vec<String> {
     let mut warnings = Vec::new();
-    for point in singles.iter().flat_map(|single| &single.points) {
+    for point in groups.iter().flat_map(|group| &group.points) {
         if point.targets.len() > 1 {
             let (x, y) = point.at();
             warnings.push(format!(

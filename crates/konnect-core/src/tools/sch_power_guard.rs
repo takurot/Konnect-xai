@@ -12,10 +12,12 @@ use konnect_sexp::SexpNode;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// A symbol the candidate adds: its uuid and where its pins land.
+/// A symbol the candidate adds: its uuid, where its pins land, and the pins
+/// of other parts that the wires added with it join to it.
 pub(super) struct NewSymbol<'a> {
     pub(super) uuid: &'a str,
     pub(super) pins: &'a [PlacedPin],
+    pub(super) barred: Vec<(f64, f64)>,
 }
 
 /// One join the new symbols would make.
@@ -25,6 +27,9 @@ pub(super) struct Join {
     pub(super) summary: Value,
     /// Positions of the new symbols that reach the joined nets.
     pub(super) symbols: Vec<usize>,
+    /// The joined nets those symbols reach directly, empty when they join
+    /// the nets by name.
+    pub(super) roots: BTreeSet<NetRoot>,
 }
 
 /// What the join guard found on the candidate.
@@ -83,7 +88,7 @@ pub(super) fn join_guard(
         if foreign.len() <= usize::from(requested.is_none()) {
             continue;
         }
-        let symbols = reach
+        let (symbols, roots) = reach
             .get_or_insert_with(|| Reach::of(before, before_tree, new))
             .at_fault(foreign, before, shared);
         joins.push(Join {
@@ -96,6 +101,7 @@ pub(super) fn join_guard(
                 .collect(),
             summary: merge.change.to_json(),
             symbols,
+            roots,
         });
     }
     // Symbols that name the rail are all on one net, which KiCad joins by
@@ -109,7 +115,7 @@ pub(super) fn join_guard(
         .collect();
     if !others.is_empty() {
         let origins = before.roots_named(&others);
-        let symbols = reach
+        let (symbols, roots) = reach
             .get_or_insert_with(|| Reach::of(before, before_tree, new))
             .at_fault(origins, before, shared);
         let reason = format!(
@@ -123,6 +129,7 @@ pub(super) fn join_guard(
             summary: json!({ "kind": "second_name", "nets": nets }),
             nets,
             symbols,
+            roots,
         });
     }
     let (pins, origins): (Vec<String>, Vec<NetRoot>) = after
@@ -131,7 +138,7 @@ pub(super) fn join_guard(
         .filter(|(name, _)| analysis_net_name(name) != rail)
         .unzip();
     if !pins.is_empty() {
-        let symbols = reach
+        let (symbols, roots) = reach
             .get_or_insert_with(|| Reach::of(before, before_tree, new))
             .at_fault(origins, before, shared);
         let reason = format!(
@@ -146,6 +153,7 @@ pub(super) fn join_guard(
             summary: json!({ "kind": "sheet_pin", "sheet_pins": pins, "nets": nets }),
             nets,
             symbols,
+            roots,
         });
     }
     Ok(Guard {
@@ -182,7 +190,9 @@ impl Reach {
         let wires = extract_wires(before_tree);
         let mut by_root: BTreeMap<NetRoot, Vec<usize>> = BTreeMap::new();
         for (index, symbol) in new.iter().enumerate() {
-            for root in touched_roots(before, &wires, symbol.pins) {
+            let mut roots = touched_roots(before, &wires, symbol.pins);
+            roots.extend(symbol.barred.iter().map(|&(x, y)| before.root_at(x, y)));
+            for root in roots {
                 by_root.entry(root).or_default().push(index);
             }
         }
@@ -192,7 +202,8 @@ impl Reach {
         }
     }
 
-    /// The new symbols that join the before groups `origins`. Symbols that
+    /// The new symbols that join the before groups `origins`, and those groups
+    /// that they reach directly. Symbols that
     /// share a name are on one net, so reaching one group is enough, and a
     /// group that already carries the `shared` name takes in all of them, as
     /// does one that no symbol reaches directly. Symbols that name nothing
@@ -203,19 +214,22 @@ impl Reach {
         origins: impl IntoIterator<Item = NetRoot>,
         before: &SheetNets,
         shared: Option<&str>,
-    ) -> Vec<usize> {
+    ) -> (Vec<usize>, BTreeSet<NetRoot>) {
+        let all = || ((0..self.symbols).collect(), BTreeSet::new());
         let needed = if shared.is_some() { 1 } else { 2 };
         let mut reached: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut roots = BTreeSet::new();
         for root in origins {
             let by_name = shared.is_some_and(|name| before.names_of_root(root).contains(name));
             match self.by_root.get(&root) {
                 Some(reaching) if !by_name => {
+                    roots.insert(root);
                     for &symbol in reaching {
                         *reached.entry(symbol).or_default() += 1;
                     }
                 }
                 None if shared.is_none() => {}
-                _ => return (0..self.symbols).collect(),
+                _ => return all(),
             }
         }
         let at_fault: Vec<usize> = reached
@@ -223,9 +237,9 @@ impl Reach {
             .filter_map(|(symbol, groups)| (groups >= needed).then_some(symbol))
             .collect();
         if at_fault.is_empty() {
-            return (0..self.symbols).collect();
+            return all();
         }
-        at_fault
+        (at_fault, roots)
     }
 }
 

@@ -51,6 +51,12 @@ mod anchor;
 #[path = "sch_power_guard.rs"]
 mod guard;
 
+#[path = "sch_power_bar.rs"]
+mod bar;
+
+#[path = "sch_power_rail_args.rs"]
+mod rail_args;
+
 #[path = "sch_power_rail.rs"]
 pub(super) mod rail;
 
@@ -61,6 +67,10 @@ mod anchor_tests;
 #[cfg(test)]
 #[path = "sch_power_rail_tests.rs"]
 mod rail_tests;
+
+#[cfg(test)]
+#[path = "sch_power_bar_tests.rs"]
+mod bar_tests;
 
 #[cfg(test)]
 #[path = "sch_power_rail_kicad_tests.rs"]
@@ -348,6 +358,7 @@ pub(crate) fn add_power_symbol(
     let symbols = [NewSymbol {
         uuid: &plan.uuid,
         pins: planned,
+        barred: Vec::new(),
     }];
     let guard = match join_guard(
         &mut before_nets,
