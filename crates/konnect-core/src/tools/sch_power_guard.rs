@@ -34,6 +34,8 @@ pub(super) struct Guard {
     /// write. A placement the new definition resolves counts: embedding it
     /// gives that placement pins, and so a net, the caller never named.
     pub(super) unlisted: Vec<String>,
+    /// The nets of the candidate.
+    pub(super) after: SheetNets,
 }
 
 /// Joins that `new` symbols of the rail `power_net` make on this sheet: a
@@ -58,6 +60,7 @@ pub(super) fn join_guard(
         .flat_map(|symbol| symbol.pins)
         .any(|pin| pin.kind == "power_in");
     let rail = analysis_net_name(power_net);
+    let shared = names_rail.then_some(rail.as_str());
     let wires = extract_wires(before_tree);
     let touched: Vec<BTreeSet<NetRoot>> = new
         .iter()
@@ -83,7 +86,7 @@ pub(super) fn join_guard(
         if foreign.len() <= usize::from(requested.is_none()) {
             continue;
         }
-        let symbols = reaching(&touched, |root| foreign.contains(&root));
+        let symbols = at_fault(foreign, &touched, before, shared);
         joins.push(Join {
             reason: merge
                 .change
@@ -106,9 +109,7 @@ pub(super) fn join_guard(
         .filter(|name| *name != rail)
         .collect();
     if !others.is_empty() {
-        let symbols = reaching(&touched, |root| {
-            before.names_of_root(root).iter().any(|name| *name != rail)
-        });
+        let symbols = at_fault(before.roots_named(&others), &touched, before, shared);
         let reason = format!(
             "the net at {} would carry '{rail}' and {}: two names on one net",
             at(new, &symbols),
@@ -122,16 +123,13 @@ pub(super) fn join_guard(
             symbols,
         });
     }
-    let other_pins = |pins: Vec<String>| -> Vec<String> {
-        pins.into_iter()
-            .filter(|name| analysis_net_name(name) != rail)
-            .collect()
-    };
-    let pins = other_pins(after.sheet_pins_on_label_net(uuid));
+    let (pins, origins): (Vec<String>, Vec<NetRoot>) = after
+        .sheet_pins_on_label_net(uuid, before)
+        .into_iter()
+        .filter(|(name, _)| analysis_net_name(name) != rail)
+        .unzip();
     if !pins.is_empty() {
-        let symbols = reaching(&touched, |root| {
-            !other_pins(before.sheet_pins_of_root(root)).is_empty()
-        });
+        let symbols = at_fault(origins, &touched, before, shared);
         let reason = format!(
             "the net at {} leaves this sheet through sheet pin {}, and '{rail}' would rename \
              it on both sheets",
@@ -149,6 +147,7 @@ pub(super) fn join_guard(
     Ok(Guard {
         joins,
         unlisted: unlisted.into_iter().collect(),
+        after,
     })
 }
 
@@ -168,17 +167,27 @@ fn touched_roots(before: &mut SheetNets, wires: &[Wire], pins: &[PlacedPin]) -> 
         .collect()
 }
 
-/// The new symbols that reach a group `at_fault` names, or all of them when
-/// the join comes only from the name they share.
-fn reaching(touched: &[BTreeSet<NetRoot>], at_fault: impl Fn(NetRoot) -> bool) -> Vec<usize> {
-    let symbols: Vec<usize> = (0..touched.len())
-        .filter(|&symbol| touched[symbol].iter().any(|&root| at_fault(root)))
-        .collect();
-    if symbols.is_empty() {
-        (0..touched.len()).collect()
-    } else {
-        symbols
+/// The new symbols that reach one of the before groups `origins`. A group
+/// that already carries the `shared` name of the new symbols takes in all of
+/// them by name, and so does one that no symbol reaches directly.
+fn at_fault(
+    origins: impl IntoIterator<Item = NetRoot>,
+    touched: &[BTreeSet<NetRoot>],
+    before: &SheetNets,
+    shared: Option<&str>,
+) -> Vec<usize> {
+    let mut symbols = BTreeSet::new();
+    for root in origins {
+        let reaching: Vec<usize> = (0..touched.len())
+            .filter(|&symbol| touched[symbol].contains(&root))
+            .collect();
+        let by_name = shared.is_some_and(|name| before.names_of_root(root).contains(name));
+        if by_name || reaching.is_empty() {
+            return (0..touched.len()).collect();
+        }
+        symbols.extend(reaching);
     }
+    symbols.into_iter().collect()
 }
 
 fn at(new: &[NewSymbol], symbols: &[usize]) -> String {

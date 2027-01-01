@@ -375,6 +375,46 @@ async fn a_pin_whose_net_leaves_through_another_sheet_pin_is_blamed() {
     assert!(body.to_string().contains("VCC_PIC"), "{body}");
 }
 
+/// The unnamed net of R1 and R2 is called `Net-(R1-Pad2)`, which is no name
+/// the rail conflicts with.
+#[tokio::test]
+async fn a_pin_on_an_unnamed_wired_net_is_not_blamed_for_another_name() {
+    let items = [
+        resistor("R1", 101.6, 101.6),
+        resistor("R2", 127.0, 101.6),
+        wire(101.6, 105.41, 127.0, 105.41, "w-12"),
+        resistor("R3", 152.4, 101.6),
+        label("SIG", 152.4, 105.41, "l-sig"),
+    ];
+    let (_dir, path) = fixture(&sheet(&items));
+    let pins = [("R1", "2"), ("R3", "2")];
+    let (body, failures) = refused(&path, rail("GND", &pins), "would_join_nets").await;
+    assert_eq!(failures, failing(&[(1, "would_join_nets")]), "{body}");
+}
+
+/// The sheet's GND net already leaves through sheet pin `RETURN`, so every
+/// new GND symbol joins it. R2 also reaches sheet pin `OUT`.
+#[tokio::test]
+async fn a_conflict_on_the_rail_itself_blames_every_pin() {
+    let items = [
+        label("GND", 101.6, 50.8, "l-gnd"),
+        wire(101.6, 50.8, 165.1, 50.8, "w-return"),
+        sheet_block("RETURN", 165.1, 50.8),
+        resistor("R1", 76.2, 101.6),
+        resistor("R2", 101.6, 101.6),
+        wire(101.6, 105.41, 165.1, 105.41, "w-out"),
+        sheet_block("OUT", 165.1, 105.41),
+    ];
+    let (_dir, path) = fixture(&sheet(&items));
+    let pins = [("R1", "2"), ("R2", "2")];
+    let (body, failures) = refused(&path, rail("GND", &pins), "would_join_nets").await;
+    assert_eq!(
+        failures,
+        failing(&[(0, "would_join_nets"), (1, "would_join_nets")]),
+        "{body}"
+    );
+}
+
 /// A flag names no net, so a junction that joins two requested pins is not
 /// what the call asked for.
 #[tokio::test]
@@ -429,6 +469,49 @@ async fn a_rewrite_that_moves_a_target_pin_is_refused() {
     let args = rail("GND", &[("R1", "2")]);
     let (body, failures) = refused(&path, args, "plan_blocked").await;
     assert_eq!(failures, failing(&[(0, "plan_blocked")]), "{body}");
+}
+
+/// The same move on a pin the call skips as already connected: placing R2's
+/// symbol would rewrite R1 off the GND symbol it is on.
+#[tokio::test]
+async fn a_rewrite_that_moves_a_connected_pin_is_refused() {
+    let items = [
+        resistor("R1", 100.0000499, 101.6),
+        part("power:GND", "#PWR01", "GND", 100.0, 105.41),
+        resistor("R2", 127.0, 101.6),
+    ];
+    let (_dir, path) = fixture(&sheet(&items));
+    let args = rail("GND", &[("R1", "2"), ("R2", "2")]);
+    let (body, failures) = refused(&path, args, "plan_blocked").await;
+    assert_eq!(failures, failing(&[(0, "plan_blocked")]), "{body}");
+}
+
+/// Neither pin moves here, but the wire's end does, past R2 pin 2, which is
+/// then mid-wire without a junction.
+#[tokio::test]
+async fn a_rewrite_that_moves_a_shared_wire_off_a_pin_is_refused() {
+    let items = [
+        resistor("R1", 90.0, 101.6),
+        resistor("R2", 100.0, 101.6),
+        wire(90.0, 105.41, 100.0000499, 105.41, "w-12"),
+    ];
+    let (_dir, path) = fixture(&sheet(&items));
+    let args = rail("GND", &[("R1", "2"), ("R2", "2")]);
+    let (body, failures) = refused(&path, args, "plan_blocked").await;
+    assert_eq!(failures, failing(&[(1, "plan_blocked")]), "{body}");
+}
+
+#[tokio::test]
+async fn a_pin_named_many_times_gets_one_reason_per_item() {
+    let (_dir, path) = fixture(&sheet(&[resistor("R1", 101.6, 101.6)]));
+    let args = rail("GND", &[("R1", "2"); 20]);
+    let (body, failures) = refused(&path, args, "plan_blocked").await;
+    assert_eq!(failures.len(), 20, "{body}");
+    assert_eq!(
+        body["error"]["reasons"].as_array().unwrap().len(),
+        20,
+        "{body}"
+    );
 }
 
 // ─── 7: the same call twice ──────────────────────────────────────────────────

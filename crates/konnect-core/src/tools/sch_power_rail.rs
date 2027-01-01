@@ -2,7 +2,7 @@
 //! power symbol per point or per net that existing wiring already joins (#37
 //! slice B1, `docs/plans/issue-37-power-symbols.md`).
 
-use super::anchor::{already_on_rail, only_pin, PinTarget, Placing};
+use super::anchor::{already_on_rail, only_pin, PinTarget, PlacedParts, Placing};
 use super::guard::{
     join_guard, plan_blocked, refuse_joins, unlisted_reason, Guard, Join, NewSymbol,
 };
@@ -27,7 +27,7 @@ use konnect_sexp::schematic::{
 use konnect_sexp::writer::read_consistent;
 use konnect_sexp::{parse_sexp, SexpNode};
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 const OPERATION: &str = "batch_add_power_symbol";
@@ -198,9 +198,10 @@ impl RailPoint<'_> {
 }
 
 fn resolve<'a>(pins: &'a [RailPin], tree: &SexpNode, failures: &mut Failures) -> Vec<Target<'a>> {
+    let parts = PlacedParts::of(tree);
     let mut targets = Vec::new();
     for pin in pins {
-        match PinTarget::resolve(tree, &pin.reference, &pin.pin_number, None) {
+        match PinTarget::resolve(&parts, &pin.reference, &pin.pin_number, None) {
             Ok(placed) => targets.push(Target { pin, placed }),
             Err(refusal) => {
                 // The single tool blames the argument; in a batch the item
@@ -241,16 +242,24 @@ fn fold_stacked<'a>(targets: Vec<Target<'a>>, failures: &mut Failures) -> Vec<Ra
 
 /// One pin named twice, and stacked pins that face different ways.
 fn check_stack(point: &RailPoint, failures: &mut Failures) {
-    for (n, a) in point.targets.iter().enumerate() {
-        for b in &point.targets[n + 1..] {
-            if a.placed.placement == b.placed.placement && a.pin.pin_number == b.pin.pin_number {
-                let reason = format!(
-                    "pins[{}] and pins[{}] both name {}",
-                    a.pin.index, b.pin.index, a.placed.name
-                );
-                failures.add(a.pin.index, "plan_blocked", reason.clone());
-                failures.add(b.pin.index, "plan_blocked", reason);
-            }
+    let mut named: BTreeMap<_, Vec<&Target>> = BTreeMap::new();
+    for target in &point.targets {
+        named
+            .entry((&target.placed.placement, &target.pin.pin_number))
+            .or_default()
+            .push(target);
+    }
+    for targets in named.values().filter(|targets| targets.len() > 1) {
+        let (first, second) = (targets[0].pin.index, targets[1].pin.index);
+        for target in targets {
+            let index = target.pin.index;
+            let other = if index == first { second } else { first };
+            let name = &target.placed.name;
+            failures.add(
+                index,
+                "plan_blocked",
+                format!("names {name}, which pins[{other}] names too"),
+            );
         }
     }
     let outward = point.outward();
@@ -261,9 +270,8 @@ fn check_stack(point: &RailPoint, failures: &mut Failures) {
                 target.pin.index,
                 "plan_blocked",
                 format!(
-                    "{} share the point ({}, {}) but face different ways, so one symbol has no \
+                    "the pins stacked at ({}, {}) face different ways, so one symbol has no \
                      direction; place it with add_power_symbol and a direction",
-                    names(std::slice::from_ref(point)),
                     round6(x),
                     round6(y)
                 ),
@@ -272,10 +280,10 @@ fn check_stack(point: &RailPoint, failures: &mut Failures) {
     }
 }
 
-fn names(points: &[RailPoint]) -> String {
-    let names: Vec<&str> = points
+fn names(point: &RailPoint) -> String {
+    let names: Vec<&str> = point
+        .targets
         .iter()
-        .flat_map(|point| &point.targets)
         .map(|target| target.placed.name.as_str())
         .collect();
     names.join(", ")
@@ -288,12 +296,36 @@ fn indexes<'a>(points: &'a [RailPoint]) -> impl Iterator<Item = usize> + 'a {
         .map(|target| target.pin.index)
 }
 
+/// What puts a pin on a rail: a symbol with the rail's name and scope, on a
+/// pin of this electrical type.
+struct Rail<'a> {
+    name: &'a str,
+    global: bool,
+    kind: &'a str,
+}
+
+/// A requested pin that is already on the rail.
+struct Connected<'a> {
+    target: Target<'a>,
+    reference: String,
+    uuid: Option<String>,
+}
+
+impl Connected<'_> {
+    fn to_json(&self) -> Value {
+        let mut entry = self.target.pin.to_json();
+        entry["existing_reference"] = json!(self.reference);
+        entry["existing_uuid"] = json!(self.uuid);
+        entry
+    }
+}
+
 /// The requested points by what they need.
 struct Sorted<'a> {
     /// The before group of every requested point.
     requested: BTreeSet<NetRoot>,
     /// Pins already on the rail, with the symbol that puts them there.
-    connected: Vec<(usize, Value)>,
+    connected: Vec<Connected<'a>>,
     /// Points to connect, one list per net that existing wiring joins.
     open: Vec<(NetRoot, Vec<RailPoint<'a>>)>,
 }
@@ -305,7 +337,7 @@ fn sort_points<'a>(
     points: Vec<RailPoint<'a>>,
     tree: &SexpNode,
     nets: &mut SheetNets,
-    (power_net, global, kind): (&str, bool, &str),
+    rail: &Rail,
     failures: &Failures,
 ) -> Sorted<'a> {
     let placed = placed_power_symbols(tree);
@@ -321,13 +353,16 @@ fn sort_points<'a>(
         if indexes(std::slice::from_ref(&point)).any(|index| failures.contains(index)) {
             continue;
         }
-        if let Some(existing) = already_on_rail(nets, &placed, power_net, global, kind, root) {
-            sorted.connected.extend(point.targets.iter().map(|target| {
-                let mut entry = target.pin.to_json();
-                entry["existing_reference"] = json!(existing.instance.reference);
-                entry["existing_uuid"] = json!(existing.instance.uuid);
-                (target.pin.index, entry)
-            }));
+        if let Some(existing) =
+            already_on_rail(nets, &placed, rail.name, rail.global, rail.kind, root)
+        {
+            sorted
+                .connected
+                .extend(point.targets.into_iter().map(|target| Connected {
+                    target,
+                    reference: existing.instance.reference.clone(),
+                    uuid: existing.instance.uuid.clone(),
+                }));
             continue;
         }
         match sorted.open.iter_mut().find(|(open, _)| *open == root) {
@@ -335,7 +370,9 @@ fn sort_points<'a>(
             None => sorted.open.push((root, vec![point])),
         }
     }
-    sorted.connected.sort_by_key(|(index, _)| *index);
+    sorted
+        .connected
+        .sort_by_key(|connected| connected.target.pin.index);
     sorted
 }
 
@@ -445,33 +482,33 @@ fn blame(points: &[RailPoint], refusal: &CallToolResult, failures: &mut Failures
     }
 }
 
-/// Refuse a target pin that the rewritten file would move. The model writer
-/// rounds every position to six decimals, and KiCad loads some of the rounded
-/// values one internal unit away, off the symbol placed on the pin.
-fn check_targets_stay(candidate: &SexpNode, singles: &[Single], failures: &mut Failures) {
-    for target in singles
-        .iter()
-        .flat_map(|single| &single.points)
-        .flat_map(|point| &point.targets)
-    {
-        let RailPin {
-            index,
-            reference,
-            pin_number,
-        } = target.pin;
-        let (x, y) = target.placed.at;
-        let stays = PinTarget::resolve(candidate, reference, pin_number, None)
-            .is_ok_and(|after| schematic_point(after.at.0, after.at.1) == schematic_point(x, y));
-        if !stays {
+/// Refuse a requested pin that the rewritten file would leave off the rail.
+/// The model writer rounds every position to six decimals, and KiCad loads
+/// some of the rounded values one internal unit away, which takes a pin off
+/// its symbol or a wire off a pin.
+fn check_on_rail<'a>(
+    targets: impl Iterator<Item = &'a Target<'a>>,
+    candidate: &SexpNode,
+    after: &mut SheetNets,
+    rail: &Rail,
+    failures: &mut Failures,
+) {
+    let parts = PlacedParts::of(candidate);
+    let placed = placed_power_symbols(candidate);
+    for Target { pin, placed: named } in targets {
+        let connected = PinTarget::resolve(&parts, &pin.reference, &pin.pin_number, None)
+            .is_ok_and(|now| {
+                let root = after.root_at(now.at.0, now.at.1);
+                already_on_rail(after, &placed, rail.name, rail.global, rail.kind, root).is_some()
+            });
+        if !connected {
             failures.add(
-                *index,
+                pin.index,
                 "plan_blocked",
                 format!(
-                    "writing the file would move {} off ({}, {}), because its part's position \
-                     has more decimals than KiCad keeps; save the sheet in KiCad first",
-                    target.placed.name,
-                    round6(x),
-                    round6(y)
+                    "writing the file would leave {} off {}, because a position on the sheet has \
+                     more decimals than KiCad keeps; save the sheet in KiCad first",
+                    named.name, rail.name
                 ),
             );
         }
@@ -511,8 +548,12 @@ pub(crate) fn add_rail(
         Ok(nets) => nets,
         Err(reason) => return Ok(refuse(plan_blocked(OPERATION, vec![reason]), failures)),
     };
-    let rail = (request.power_net.as_str(), stage.global, kind.as_str());
-    let sorted = sort_points(points, &tree, &mut nets, rail, &failures);
+    let rail = Rail {
+        name: &request.power_net,
+        global: stage.global,
+        kind: &kind,
+    };
+    let sorted = sort_points(points, &tree, &mut nets, &rail, &failures);
     let singles = lay_out(sorted.open, &mut stage, &request.power_net, &mut failures)?;
     if singles.is_empty() {
         return Ok(if failures.is_empty() {
@@ -524,7 +565,6 @@ pub(crate) fn add_rail(
 
     let candidate = stage.sch.to_source();
     let candidate_tree = parse_sexp(&candidate)?;
-    check_targets_stay(&candidate_tree, &singles, &mut failures);
     let symbols: Vec<NewSymbol> = singles
         .iter()
         .map(|single| NewSymbol {
@@ -532,7 +572,7 @@ pub(crate) fn add_rail(
             pins: &single.pins,
         })
         .collect();
-    let guard = match join_guard(
+    let mut guard = match join_guard(
         &mut nets,
         &tree,
         &candidate,
@@ -543,6 +583,18 @@ pub(crate) fn add_rail(
         Ok(guard) => guard,
         Err(reason) => return Ok(refuse(plan_blocked(OPERATION, vec![reason]), failures)),
     };
+    let targets = singles
+        .iter()
+        .flat_map(|single| &single.points)
+        .flat_map(|point| &point.targets)
+        .chain(sorted.connected.iter().map(|connected| &connected.target));
+    check_on_rail(
+        targets,
+        &candidate_tree,
+        &mut guard.after,
+        &rail,
+        &mut failures,
+    );
     if let Some(refusal) = refusal(&guard, request, &symbols, &singles, &mut failures) {
         return Ok(refuse(refusal, failures));
     }
@@ -644,7 +696,7 @@ fn respond(
     path: &Path,
     request: &RailRequest,
     groups: Vec<(&Single, &Value)>,
-    connected: Vec<(usize, Value)>,
+    connected: Vec<Connected>,
     guard: Option<&Guard>,
 ) -> CallToolResult {
     let mut outcome = BatchOutcome::new(request.pins.len());
@@ -672,7 +724,7 @@ fn respond(
             .iter()
             .map(|(single, observed)| single.to_json(observed))
             .collect::<Vec<_>>(),
-        "already_connected": connected.into_iter().map(|(_, entry)| entry).collect::<Vec<_>>(),
+        "already_connected": connected.iter().map(Connected::to_json).collect::<Vec<_>>(),
         "joins": joins,
         "warnings": warnings(&singles, guard, &request.power_net),
     });
@@ -686,7 +738,7 @@ fn warnings(singles: &[&Single], guard: Option<&Guard>, power_net: &str) -> Vec<
             let (x, y) = point.at();
             warnings.push(format!(
                 "{} end on one point, ({}, {}), and share one {power_net} symbol",
-                names(std::slice::from_ref(point)),
+                names(point),
                 round6(x),
                 round6(y)
             ));

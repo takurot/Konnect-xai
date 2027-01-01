@@ -669,26 +669,40 @@ impl SheetNets {
         self.graph.root_at(x, y)
     }
 
-    /// The names of the sheet pins on the net of the label with this uuid.
-    pub(crate) fn sheet_pins_on_label_net(&mut self, uuid: &str) -> Vec<String> {
-        match self.label_root(uuid) {
-            Some(root) => self.sheet_pins_of_root(root),
-            None => Vec::new(),
-        }
-    }
-
     /// Every name on the net at `root`, through `analysis_net_name`.
     pub(crate) fn names_of_root(&self, root: NetGraphRoot) -> BTreeSet<String> {
         self.graph.aliases_of_root(root)
     }
 
-    /// The names of the sheet pins on the net at `root`.
-    pub(crate) fn sheet_pins_of_root(&self, root: NetGraphRoot) -> Vec<String> {
+    /// The groups of the labels and power symbols that carry one of `names`.
+    pub(crate) fn roots_named(&mut self, names: &[String]) -> BTreeSet<NetGraphRoot> {
+        let points: Vec<(f64, f64)> = self
+            .labels
+            .iter()
+            .filter(|label| names.contains(&label.net))
+            .map(|label| (label.x, label.y))
+            .collect();
+        points
+            .into_iter()
+            .map(|(x, y)| self.graph.root_at(x, y))
+            .collect()
+    }
+
+    /// The sheet pins on the net of the label with this uuid: each one's name
+    /// and the group it is in on `before`.
+    pub(crate) fn sheet_pins_on_label_net(
+        &mut self,
+        uuid: &str,
+        before: &SheetNets,
+    ) -> Vec<(String, NetGraphRoot)> {
+        let Some(root) = self.label_root(uuid) else {
+            return Vec::new();
+        };
         self.roots
             .iter()
             .filter(|(_, item_root)| **item_root == root)
             .filter_map(|(item, _)| match item {
-                Item::SheetPin { name, .. } => Some(name.clone()),
+                Item::SheetPin { name, .. } => Some((name.clone(), *before.roots.get(item)?)),
                 _ => None,
             })
             .collect()

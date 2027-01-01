@@ -11,8 +11,8 @@ use crate::tools::sch_wiring::{ambiguous_reference_result, resolve_placed_pin};
 use crate::tools::{invalid_arg, require_str, schematic_rotation_arg};
 use konnect_sexp::geometry::{round6, snap_point, transform_direction, PinTransform};
 use konnect_sexp::schematic::{
-    extract_lib_pins_for_placement, extract_symbol_instance, extract_symbol_instances,
-    find_lib_symbol, pin_endpoint, pin_outward_direction, LibPin, SymbolInstance,
+    extract_lib_pins_for_placement, extract_symbol_instance, find_lib_symbol, pin_endpoint,
+    pin_outward_direction, LibPin, SymbolInstance,
 };
 use konnect_sexp::SexpNode;
 use serde_json::{json, Value};
@@ -121,7 +121,7 @@ impl PowerAnchor {
         Placing::on_pin(
             lib_id,
             pin,
-            PinTarget::resolve(tree, reference, pin_number, body)?,
+            PinTarget::resolve(&PlacedParts::of(tree), reference, pin_number, body)?,
         )
     }
 
@@ -209,6 +209,53 @@ impl Placing {
     }
 }
 
+/// The placed symbols of one sheet, read once for any number of pins.
+pub(super) struct PlacedParts<'a> {
+    instances: Vec<SymbolInstance>,
+    /// The node of each instance.
+    nodes: Vec<&'a SexpNode>,
+    library: Vec<&'a SexpNode>,
+}
+
+impl<'a> PlacedParts<'a> {
+    pub(super) fn of(tree: &'a SexpNode) -> Self {
+        let (instances, nodes) = tree
+            .find_all("symbol")
+            .into_iter()
+            .filter_map(|node| Some((extract_symbol_instance(node)?, node)))
+            .unzip();
+        Self {
+            instances,
+            nodes,
+            library: tree
+                .find("lib_symbols")
+                .map(|node| node.find_all("symbol"))
+                .unwrap_or_default(),
+        }
+    }
+
+    /// The pin numbered `pin_number` in the unit and body style a placement
+    /// of `reference` is drawn with, and that placement. Ambiguity and a
+    /// missing part are refused before this by `resolve_placed_pin`.
+    fn active_pin(&self, reference: &str, pin_number: &str) -> Option<(LibPin, &SymbolInstance)> {
+        self.instances
+            .iter()
+            .zip(&self.nodes)
+            .filter(|(instance, _)| is_named(instance, reference))
+            .find_map(|(instance, node)| {
+                let definition = find_lib_symbol(&self.library, instance)?;
+                extract_lib_pins_for_placement(definition, node, instance.unit)
+                    .into_iter()
+                    .find(|pin| pin.number == pin_number)
+                    .map(|pin| (pin, instance))
+            })
+    }
+}
+
+fn is_named(instance: &SymbolInstance, reference: &str) -> bool {
+    instance.reference == reference || instance.uuid.as_deref() == Some(reference)
+}
+
 /// The pin a pin anchor names, as the sheet places it.
 #[derive(Clone)]
 pub(super) struct PinTarget {
@@ -224,30 +271,24 @@ pub(super) struct PinTarget {
 
 impl PinTarget {
     pub(super) fn resolve(
-        tree: &SexpNode,
+        parts: &PlacedParts,
         reference: &str,
         pin_number: &str,
         body: Option<f64>,
     ) -> Result<Self, CallToolResult> {
-        let instances = extract_symbol_instances(tree);
-        let named = |instance: &&SymbolInstance| {
-            instance.reference == reference || instance.uuid.as_deref() == Some(reference)
-        };
-        if !instances.iter().any(|instance| named(&instance)) {
+        if !parts.instances.iter().any(|i| is_named(i, reference)) {
             return Err(invalid_arg(
                 "reference",
                 &format!("no placed symbol has the reference or uuid '{reference}'"),
             ));
         }
-        let library = tree
-            .find("lib_symbols")
-            .map(|node| node.find_all("symbol"))
-            .unwrap_or_default();
-        resolve_placed_pin(&instances, &library, reference, pin_number).map_err(|error| {
-            ambiguous_reference_result(&error)
-                .unwrap_or_else(|| invalid_arg("pin_number", &error.to_string()))
-        })?;
-        let Some((pin, instance)) = active_pin(tree, &library, reference, pin_number) else {
+        resolve_placed_pin(&parts.instances, &parts.library, reference, pin_number).map_err(
+            |error| {
+                ambiguous_reference_result(&error)
+                    .unwrap_or_else(|| invalid_arg("pin_number", &error.to_string()))
+            },
+        )?;
+        let Some((pin, instance)) = parts.active_pin(reference, pin_number) else {
             return Err(invalid_arg(
                 "pin_number",
                 &format!(
@@ -267,7 +308,7 @@ impl PinTarget {
             direction,
             hidden: pin.hidden,
             name: format!("{reference} pin {pin_number}"),
-            placement: (instance.reference, instance.uuid),
+            placement: (instance.reference.clone(), instance.uuid.clone()),
         })
     }
 }
@@ -320,27 +361,6 @@ fn body_direction(args: &Value) -> Result<Option<f64>, CallToolResult> {
                 &format!("must be one of {}", direction_names().join(", ")),
             )
         })
-}
-
-/// The pin numbered `pin_number` in the unit and body style a placement of
-/// `reference` is drawn with, and that placement. Ambiguity and a
-/// missing part are refused before this by `resolve_placed_pin`.
-fn active_pin(
-    tree: &SexpNode,
-    library: &[&SexpNode],
-    reference: &str,
-    pin_number: &str,
-) -> Option<(LibPin, SymbolInstance)> {
-    tree.find_all("symbol").into_iter().find_map(|placement| {
-        let instance = extract_symbol_instance(placement).filter(|instance| {
-            instance.reference == reference || instance.uuid.as_deref() == Some(reference)
-        })?;
-        let definition = find_lib_symbol(library, &instance)?;
-        extract_lib_pins_for_placement(definition, placement, instance.unit)
-            .into_iter()
-            .find(|pin| pin.number == pin_number)
-            .map(|pin| (pin, instance))
-    })
 }
 
 /// The `(power)` symbol of `placed` already on the net at `root` under the
