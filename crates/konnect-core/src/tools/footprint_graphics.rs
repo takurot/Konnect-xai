@@ -1,6 +1,7 @@
 use crate::mcp::error::ToolErrorKind;
 use crate::mcp::protocol::CallToolResult;
 use crate::tool;
+use crate::tools::footprint_text::{self, first_missing, is_user_text, FootprintText};
 use crate::tools::{ToolContext, ToolDef};
 use konnect_schematic_editor::types::fmt_f64;
 use konnect_sexp::writer::{
@@ -62,7 +63,15 @@ pub(super) fn primitive_schema(
 }
 
 fn graphics_schema() -> serde_json::Value {
-    graphics_schema_with_fill(&["none", "solid"])
+    let mut schema = graphics_schema_with_fill(&["none", "solid"]);
+    if let Some(kinds) = schema["items"]["oneOf"].as_array_mut() {
+        kinds.push(primitive_schema(
+            "text",
+            footprint_text::properties(),
+            &["type", "text", "at"],
+        ));
+    }
+    schema
 }
 
 /// The primitive vocabulary, shared with `create_symbol` so the two domains
@@ -142,7 +151,10 @@ pub(super) fn tool() -> ToolDef {
     tool!(
         "set_footprint_graphics",
         "Atomically append, replace, or delete graphical primitives on one layer of an existing \
-         .kicad_mod footprint. Replacement and deletion refuse graphics referenced by a group.",
+         .kicad_mod footprint. 'replace' swaps the kinds the call lists: shapes replace the \
+         layer's shapes, text replaces its user text. 'delete' removes shapes only. The \
+         reference and value are always kept. Text on a B.* layer is written mirrored. \
+         Replacement and deletion refuse graphics referenced by a group.",
         json!({
             "type": "object",
             "properties": {
@@ -174,7 +186,7 @@ pub(super) fn tool() -> ToolDef {
     )
 }
 
-async fn handle_set_footprint_graphics(
+pub(super) async fn handle_set_footprint_graphics(
     args: &serde_json::Value,
     _ctx: &ToolContext,
 ) -> anyhow::Result<CallToolResult> {
@@ -228,7 +240,7 @@ async fn handle_set_footprint_graphics(
                 "is required for append and replace modes",
             ));
         };
-        match parse_graphics(value) {
+        match parse_items(value, layer) {
             Ok(graphics) if !graphics.is_empty() => graphics,
             Ok(_) => {
                 return Ok(invalid_result(
@@ -236,7 +248,7 @@ async fn handle_set_footprint_graphics(
                     "must contain at least one primitive",
                 ));
             }
-            Err(reason) => return Ok(invalid_result("graphics", reason)),
+            Err(error) => return Ok(error),
         }
     };
 
@@ -538,6 +550,9 @@ enum FootprintGraphic {
         stroke_width_mm: f64,
         fill: Fill,
     },
+    /// Parsed by [`FootprintText::from_args`].
+    #[serde(skip)]
+    Text(FootprintText),
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
@@ -588,6 +603,27 @@ pub(super) struct FootprintGraphicInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     fill: Option<Fill>,
     item_id: Option<String>,
+}
+
+fn parse_items(
+    value: &serde_json::Value,
+    layer: &str,
+) -> Result<Vec<FootprintGraphic>, CallToolResult> {
+    let Some(items) = value.as_array() else {
+        return Err(invalid_result("graphics", "must be an array"));
+    };
+    let mut graphics = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        if item["type"] == "text" {
+            let field = format!("graphics[{index}]");
+            let text = FootprintText::from_args(item, &field, layer, &["type"])?;
+            graphics.push(FootprintGraphic::Text(text));
+        } else {
+            let shape = parse_graphics(&json!([item]));
+            graphics.extend(shape.map_err(|reason| invalid_result("graphics", reason))?);
+        }
+    }
+    Ok(graphics)
 }
 
 fn parse_graphics(value: &serde_json::Value) -> Result<Vec<FootprintGraphic>, String> {
@@ -713,6 +749,7 @@ impl FootprintGraphic {
                     return Err("polygon requires at least three distinct points".to_string());
                 }
             }
+            Self::Text(_) => {}
         }
         Ok(())
     }
@@ -806,6 +843,7 @@ fn serialize_graphics(layer: &str, graphics: &[FootprintGraphic], indent: &str) 
                     layer
                 ));
             }
+            FootprintGraphic::Text(text) => output.push_str(&text.to_sexp()),
         }
     }
     output
@@ -857,6 +895,17 @@ fn prepare_mutation(
         ));
     }
 
+    let planned_texts = || {
+        graphics.iter().filter_map(|graphic| match graphic {
+            FootprintGraphic::Text(text) => Some(text),
+            _ => None,
+        })
+    };
+    // An item is selected with the others of its kind: a call that lists only
+    // shapes leaves text alone, and the other way round.
+    let select_texts = planned_texts().next().is_some();
+    let select_shapes = graphics.is_empty() || planned_texts().count() < graphics.len();
+
     let direct_children = find_direct_child_blocks(source, "footprint");
     let mut selected = Vec::new();
     let mut group_members = Vec::new();
@@ -887,7 +936,9 @@ fn prepare_mutation(
                 );
             }
         }
-        if is_supported_graphic(tag) && node.find_str("layer") == Some(layer) {
+        let listed =
+            (select_shapes && is_supported_graphic(tag)) || (select_texts && is_user_text(&node));
+        if listed && node.find_str("layer") == Some(layer) {
             let range = find_block_with_leading_whitespace(source, start)
                 .ok_or_else(|| invalid("footprint_path", "contains an unbalanced graphic"))?;
             let item_id = node
@@ -984,6 +1035,11 @@ fn prepare_mutation(
         return Err(FootprintGraphicsError::Conflict(
             "replacement changed the footprint root".to_string(),
         ));
+    }
+    if let Some(index) = first_missing(&parsed, planned_texts()) {
+        return Err(FootprintGraphicsError::Conflict(format!(
+            "text {index} does not read back as requested"
+        )));
     }
 
     Ok(PreparedMutation {
@@ -1664,7 +1720,7 @@ mod tests {
                     .expect("type const")
             })
             .collect::<Vec<_>>();
-        assert_eq!(types, ["line", "arc", "rect", "circle", "poly"]);
+        assert_eq!(types, ["line", "arc", "rect", "circle", "poly", "text"]);
 
         let required = variants
             .iter()
@@ -1678,6 +1734,7 @@ mod tests {
                 json!(["type", "start", "end", "stroke_width_mm", "fill"]),
                 json!(["type", "center", "radius_mm", "stroke_width_mm", "fill"]),
                 json!(["type", "points", "stroke_width_mm", "fill"]),
+                json!(["type", "text", "at"]),
             ]
         );
     }

@@ -668,6 +668,65 @@ fn back_side_courtyards_collide_only_on_the_back() {
     assert_eq!(drc_places(&report), drc_places(&frozen));
 }
 
+/// Every text item survives KiCad's rewrite as user text, and KiCad finds the
+/// back-layer text mirrored on a closed board.
+#[test]
+#[ignore = "requires kicad-cli; run via e2e workflow"]
+fn footprint_texts_survive_kicad_upgrade_and_read_right_on_the_back() {
+    let kicad_cli = find_kicad_cli().expect("kicad-cli not found; set KICAD_CLI or install KiCad");
+    let area = tempfile::tempdir().unwrap();
+    let fixtures =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../konnect-core/tests/fixtures");
+    let frozen = |name: &str| std::fs::read_to_string(fixtures.join(name)).unwrap();
+    let project = area.path().join("texts");
+    let board = empty_board_project(&project);
+    let library = project.join("Conn.pretty");
+    let file = "Labelled_Jumper.kicad_mod";
+    let mut args: Value = serde_json::from_str(&frozen("footprint_texts.args.json")).unwrap();
+    args["output"] = json!(library.join(file));
+    let mut mcp = Mcp::spawn_with_home(&kicad_cli, Some(&area.path().join("home")));
+    mcp.load("library");
+    mcp.load("pcb_components");
+    mcp.tool("create_footprint", args);
+
+    let kicad = upgraded_footprint(&kicad_cli, &library, &area.path().join("Up.pretty"), file);
+    let expected = frozen("footprint_texts_kicad10.kicad_mod");
+    assert_eq!(without_uuids(&kicad), without_uuids(&expected));
+    // Negative control: a token lost before the upgrade shows.
+    let lost = area.path().join("Lost.pretty");
+    std::fs::create_dir(&lost).unwrap();
+    let written = std::fs::read_to_string(library.join(file)).unwrap();
+    let without = written.replacen(" knockout", "", 1);
+    assert_ne!(without, written);
+    std::fs::write(lost.join(file), without).unwrap();
+    let kicad = upgraded_footprint(&kicad_cli, &lost, &area.path().join("LostUp.pretty"), file);
+    assert_ne!(without_uuids(&kicad), without_uuids(&expected));
+
+    mcp.tool(
+        "place_component",
+        json!({"board": board, "footprint": "Conn:Labelled_Jumper", "reference": "JP1", "x": 15, "y": 15}),
+    );
+    let placed = std::fs::read_to_string(&board).unwrap();
+    assert_eq!(placed.matches("(fp_text user").count(), 5, "{placed}");
+    let report = project.join("drc.json");
+    let drc = || {
+        let result = Command::new(&kicad_cli)
+            .args(["pcb", "drc", "--format", "json", "--severity-all", "-o"])
+            .arg(&report)
+            .arg(&board)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        drc_rules(&serde_json::from_slice(&std::fs::read(&report).unwrap()).unwrap())
+    };
+    let backwards = "nonmirrored_text_on_back_layer";
+    let rules = drc();
+    assert!(!rules.contains_key(backwards), "{rules:?}");
+    // Control: KiCad reports the same text when it is not mirrored.
+    std::fs::write(&board, placed.replacen(" (justify mirror)", "", 1)).unwrap();
+    assert_eq!(drc().get(backwards), Some(&1));
+}
+
 /// Each violation's rule and where its items are. KiCad translates the item
 /// descriptions, so those cannot name the parts.
 fn drc_places(report: &Value) -> Vec<(String, Vec<String>)> {

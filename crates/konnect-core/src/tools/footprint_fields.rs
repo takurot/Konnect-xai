@@ -33,14 +33,14 @@ const OPERATION: &str = "edit_footprint_fields";
 
 /// KiCad's text size limits (`TEXT_MIN_SIZE_MM` / `TEXT_MAX_SIZE_MM`,
 /// `include/eda_text.h`).
-const TEXT_MIN_MM: f64 = 0.001;
-const TEXT_MAX_MM: f64 = 250.0;
+pub(super) const TEXT_MIN_MM: f64 = 0.001;
+pub(super) const TEXT_MAX_MM: f64 = 250.0;
 
 /// KiCad draws a stroke at most this fraction of the smaller text dimension
 /// (`Clamp_Text_PenSize`, `common/eda_text.cpp`). It stores a wider value
 /// without complaint (measured on 10.0.8), so the plot would silently differ
 /// from what was asked for. Refused instead.
-const MAX_STROKE_RATIO: f64 = 0.25;
+pub(super) const MAX_STROKE_RATIO: f64 = 0.25;
 
 /// `Field.visible` exists since KiCad 9.0.1; older builds ignore it.
 const FIELD_VISIBLE_MIN_KICAD: (u32, u32, u32) = (9, 0, 1);

@@ -357,9 +357,9 @@ and Windows servers do not.
 
 | Tool | Description |
 |------|-------------|
-| `create_footprint` | Create a new footprint (`.kicad_mod`) file from a pad layout description. Holes may be round or oval, with an optional copper offset. The courtyard goes on the side of the pad copper (`courtyard_layers` in the response); `silkscreen: "none"` leaves `F.SilkS` empty. |
+| `create_footprint` | Create a new footprint (`.kicad_mod`) file from a pad layout description. Holes may be round or oval, with an optional copper offset. The courtyard goes on the side of the pad copper (`courtyard_layers` in the response); `silkscreen: "none"` leaves `F.SilkS` empty. `texts` adds user text. |
 | `edit_footprint_pad` | Atomically edit or renumber matching pads, including valid circle/rect/oval/roundrect shape transitions, independent dimensions, the hole (round or oval, with an optional copper offset; a bare number sets a round hole's diameter and is refused on an oval one), and the pad's zone connection override. Edits only the pad's own tokens, so other bytes stay as KiCad wrote them. |
-| `set_footprint_graphics` | Atomically append, replace, or delete line, arc, rectangle, circle, and polygon primitives on one footprint layer. Replacement/deletion preserves unrelated source and rejects graphics referenced by a group. |
+| `set_footprint_graphics` | Atomically append, replace, or delete line, arc, rectangle, circle, and polygon primitives on one footprint layer, and append or replace its user text. A replacement swaps only the kinds it lists. Replacement/deletion preserves unrelated source and rejects graphics referenced by a group. |
 | `set_footprint_metadata` | Atomically replace a footprint description, tags, or supported attributes while preserving unrelated source. Empty tags or attributes remove their block. |
 | `set_footprint_models` | Atomically append, replace, or delete one or more top-level 3D model blocks with optional offset, scale, and rotation transforms. |
 | `register_footprint_library` | Register an existing `.pretty` directory (absolute path) in the KiCAD global or project library table; `project` is the `.kicad_pro` or its directory. Reports `inserted`/`unchanged`/`updated`; a nickname bound to another URI fails with `state: "conflict"` and the table's `uri`. Set `replace_existing` to update a stale URI in place while preserving entry metadata. |
@@ -371,7 +371,7 @@ and Windows servers do not.
 | `list_symbol_libraries` | List all registered symbol libraries (global and/or project). |
 | `search_symbols` | Search combined and split symbol libraries by name or `ki_keywords`. |
 | `list_library_footprints` | List all footprints in a specific registered library (`.pretty` directory). |
-| `get_footprint_info` | Return detailed information about a footprint. Set `include_graphics` (and optionally `graphics_layer`) to inspect supported top-level primitives, geometry, stroke, fill, and item IDs. With `include_pads`, a pad with an unknown type or shape, a missing size or layer set, or a malformed pad clause is refused naming it; an absent `roundrect_rratio` or `chamfer_ratio` reports `null`. |
+| `get_footprint_info` | Return detailed information about a footprint. Set `include_graphics` (and optionally `graphics_layer`) to inspect supported top-level primitives and user text, geometry, stroke, fill, and item IDs. With `include_pads`, a pad with an unknown type or shape, a missing size or layer set, or a malformed pad clause is refused naming it; an absent `roundrect_rratio` or `chamfer_ratio` reports `null`. |
 | `search_footprints` | Search registered footprint libraries by name or `tags`. |
 | `get_symbol_info` | Return detailed information about a schematic symbol: pins, properties, description. |
 
