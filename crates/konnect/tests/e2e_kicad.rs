@@ -410,6 +410,97 @@ fn edited_drill_pads_survive_kicad_upgrade_unchanged() {
     );
 }
 
+/// `library` rewritten by `kicad-cli fp upgrade` into `upgraded`.
+fn upgraded_footprint(
+    kicad_cli: &str,
+    library: &std::path::Path,
+    upgraded: &std::path::Path,
+    file: &str,
+) -> String {
+    let result = Command::new(kicad_cli)
+        .args(["fp", "upgrade", "--force", "--output"])
+        .arg(upgraded)
+        .arg(library)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    std::fs::read_to_string(upgraded.join(file)).unwrap()
+}
+
+/// KiCad gives every item a new uuid on each upgrade.
+fn without_uuids(source: &str) -> Vec<&str> {
+    let lines = source.lines();
+    lines.filter(|line| !line.contains("(uuid ")).collect()
+}
+
+/// Chamfers, fabrication properties and margins keep their KiCad meaning, and
+/// closed-board placement keeps them on the board KiCad then checks.
+#[test]
+#[ignore = "requires kicad-cli; run via e2e workflow"]
+fn a_castellated_module_survives_kicad_upgrade_and_closed_board_placement() {
+    let kicad_cli = find_kicad_cli().expect("kicad-cli not found; set KICAD_CLI or install KiCad");
+    let area = tempfile::tempdir().unwrap();
+    let fixtures =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../konnect-core/tests/fixtures");
+    let frozen = |name: &str| std::fs::read_to_string(fixtures.join(name)).unwrap();
+    let project = area.path().join("module");
+    let board = empty_board_project(&project);
+    let library = project.join("Conn.pretty");
+    let file = "Castellated_Module.kicad_mod";
+    let mut args: Value = serde_json::from_str(&frozen("castellated_module.args.json")).unwrap();
+    args["output"] = json!(library.join(file));
+    let mut mcp = Mcp::spawn_with_home(&kicad_cli, Some(&area.path().join("home")));
+    mcp.load("library");
+    mcp.load("pcb_components");
+    mcp.tool("create_footprint", args);
+
+    let kicad = upgraded_footprint(&kicad_cli, &library, &area.path().join("Up.pretty"), file);
+    let expected = frozen("castellated_module_kicad10.kicad_mod");
+    assert_eq!(without_uuids(&kicad), without_uuids(&expected));
+    // Negative control: a clause lost before the upgrade shows.
+    let lost = area.path().join("Lost.pretty");
+    std::fs::create_dir(&lost).unwrap();
+    let written = std::fs::read_to_string(library.join(file)).unwrap();
+    let without = written.replacen(" (property pad_prop_heatsink)", "", 1);
+    assert_ne!(without, written);
+    std::fs::write(lost.join(file), without).unwrap();
+    let kicad = upgraded_footprint(&kicad_cli, &lost, &area.path().join("LostUp.pretty"), file);
+    assert_ne!(without_uuids(&kicad), without_uuids(&expected));
+
+    mcp.tool(
+        "place_component",
+        json!({"board": board, "footprint": "Conn:Castellated_Module", "reference": "U1", "x": 15, "y": 15}),
+    );
+    let placed = std::fs::read_to_string(&board).unwrap();
+    for (clause, count) in [
+        ("pad_prop_castellated", 6),
+        ("pad_prop_heatsink", 1),
+        ("(chamfer top_left)", 1),
+        ("(solder_mask_margin 0.05)", 1),
+        ("(solder_paste_margin -0.1)", 1),
+        ("(solder_paste_margin_ratio -0.05)", 1),
+    ] {
+        assert_eq!(placed.matches(clause).count(), count, "{clause}: {placed}");
+    }
+    let report = project.join("drc.json");
+    let drc = |board: &std::path::Path| {
+        let result = Command::new(&kicad_cli)
+            .args(["pcb", "drc", "--format", "json", "--severity-all", "-o"])
+            .arg(&report)
+            .arg(board)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        drc_rules(&serde_json::from_slice(&std::fs::read(&report).unwrap()).unwrap())
+    };
+    let rules = drc(&board);
+    assert!(!rules.contains_key("padstack"), "{rules:?}");
+    // Control: KiCad reads the property, and warns when a pad should not have it.
+    let wrong = placed.replacen("pad_prop_heatsink", "pad_prop_castellated", 1);
+    std::fs::write(&board, wrong).unwrap();
+    assert_eq!(drc(&board).get("padstack"), Some(&1));
+}
+
 /// A board with an outline and nothing else, whose project library table
 /// finds `Conn.pretty` next to it.
 fn empty_board_project(dir: &std::path::Path) -> std::path::PathBuf {
@@ -497,22 +588,11 @@ fn usb_c_slots_survive_kicad_upgrade_and_drc() {
     assert_eq!(rules, drc_rules(&frozen_report.unwrap()));
 
     let upgraded = area.path().join("Upgraded.pretty");
-    let result = Command::new(&kicad_cli)
-        .args(["fp", "upgrade", "--force", "--output"])
-        .arg(&upgraded)
-        .arg(&library)
-        .output()
-        .unwrap();
-    assert!(result.status.success(), "{result:?}");
-    // KiCad gives every item a new uuid; everything else must match.
-    let without_uuids = |source: String| -> Vec<String> {
-        let lines = source.lines().filter(|line| !line.contains("(uuid "));
-        lines.map(str::to_string).collect()
-    };
-    let kicad = std::fs::read_to_string(upgraded.join("USB_C_Receptacle_Slots.kicad_mod")).unwrap();
+    let file = "USB_C_Receptacle_Slots.kicad_mod";
+    let kicad = upgraded_footprint(&kicad_cli, &library, &upgraded, file);
     assert_eq!(
-        without_uuids(kicad),
-        without_uuids(frozen("usb_c_oval_drills_kicad10.kicad_mod"))
+        without_uuids(&kicad),
+        without_uuids(&frozen("usb_c_oval_drills_kicad10.kicad_mod"))
     );
 
     // Control: KiCad measures the copper where the offset puts it.

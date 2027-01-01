@@ -7,7 +7,8 @@ use crate::mcp::error::ToolErrorKind;
 use crate::mcp::protocol::CallToolResult;
 use crate::tool;
 use crate::tools::pad_spec::{
-    drill_schema, pad_item_schema, Hole, PadShape, PadSpec, AUTHORED_SHAPES,
+    chamfer_schema, drill_schema, fab_property_schema, margin_schema, pad_item_schema,
+    paste_ratio_schema, round_ratio_schema, Hole, PadShape, PadSpec, AUTHORED_SHAPES,
 };
 use crate::tools::{get_path, require_array, require_str, ToolContext, ToolDef};
 use konnect_ipc::builders::nm_to_mm;
@@ -131,7 +132,7 @@ pub fn tools() -> Vec<ToolDef> {
         ),
         tool!(
             "edit_footprint_pad",
-            "Edit the size, shape, position, drill, or zone connection of a pad in an existing .kicad_mod footprint file.",
+            "Edit the size, shape, position, drill, fabrication property, mask and paste margins, or zone connection of a pad in an existing .kicad_mod footprint file.",
             json!({
                 "type": "object",
                 "properties": {
@@ -146,8 +147,14 @@ pub fn tools() -> Vec<ToolDef> {
                     "shape": {
                         "type": "string",
                         "enum": AUTHORED_SHAPES,
-                        "description": "New standard pad shape (optional). roundrect gets a valid default corner ratio when needed."
+                        "description": "New standard pad shape (optional). roundrect gets a valid default corner ratio when needed. chamfered_rect needs `chamfer` unless the pad already has one."
                     },
+                    "roundrect_rratio": round_ratio_schema("Without it a rounded pad keeps its ratio, also when it becomes chamfered_rect; pass 0 for square corners."),
+                    "chamfer": chamfer_schema(),
+                    "fab_property": fab_property_schema(true),
+                    "solder_mask_margin": margin_schema("Solder mask opening past the copper edge in mm; negative shrinks it, null removes the pad's override", true),
+                    "solder_paste_margin": margin_schema("Solder paste opening past the copper edge in mm; negative shrinks it, null removes the pad's override", true),
+                    "solder_paste_ratio": paste_ratio_schema(true),
                     "drill": drill_schema(
                         "New hole in mm (optional). A number sets a round hole's diameter and is refused on a pad with an oval hole; the object form replaces the hole whatever its shape. Either keeps an existing copper offset unless the object's offset is given ({x, y}, or null to remove it). An oval hole must fit in the pad's width and height. An smd or connect pad has no hole and is refused.",
                         true,
@@ -457,6 +464,8 @@ struct PadGeom {
     offset: (f64, f64),
     /// Half the width and height of the box round the turned hole at `(x, y)`.
     hole: (f64, f64),
+    /// How far the pad's own margin opens the front mask past the copper.
+    mask: f64,
 }
 
 impl PadGeom {
@@ -499,6 +508,23 @@ impl PadGeom {
                 pad.at.rotation_deg,
             ),
             hole: half_extents(hole_nm, true),
+            mask: pad
+                .margins
+                .solder_mask_nm
+                .filter(|nm| {
+                    let front = |layer: &String| matches!(layer.as_str(), "F.Mask" | "*.Mask");
+                    *nm > 0 && pad.layers.iter().any(front)
+                })
+                .map_or(0.0, nm_to_mm),
+        }
+    }
+
+    /// The pad grown to its front mask opening.
+    fn mask_opening(&self) -> Self {
+        Self {
+            w: self.w + 2.0 * self.mask,
+            h: self.h + 2.0 * self.mask,
+            ..self.clone()
         }
     }
 }
@@ -673,14 +699,17 @@ fn build_footprint_graphics(args: &serde_json::Value, name: &str, pads: &[PadGeo
         pmax_y + clearance,
     );
 
-    // Silk: just outside the pad envelope so it clears pads (avoids the
-    // silk-over-pad DRC violation) regardless of the body outline.
+    // Silk: just outside the pads and the mask openings their own margins
+    // widen (avoids the silk-over-pad DRC violation) regardless of the body
+    // outline.
     let silk_margin = 0.15;
+    let openings: Vec<_> = pads.iter().map(PadGeom::mask_opening).collect();
+    let (omin_x, omin_y, omax_x, omax_y) = pads_bbox(&openings);
     let (smin_x, smin_y, smax_x, smax_y) = (
-        pmin_x - silk_margin,
-        pmin_y - silk_margin,
-        pmax_x + silk_margin,
-        pmax_y + silk_margin,
+        omin_x - silk_margin,
+        omin_y - silk_margin,
+        omax_x + silk_margin,
+        omax_y + silk_margin,
     );
 
     // Fab: the component body when given, else the pad envelope. May overlap
@@ -755,7 +784,7 @@ fn build_footprint_graphics(args: &serde_json::Value, name: &str, pads: &[PadGeo
     let cx = (pmin_x + pmax_x) / 2.0;
     s.push_str(&format!(
         "\n  (fp_text reference \"REF**\" (at {} {} 0) (layer \"F.SilkS\") (effects (font (size 1 1) (thickness 0.15))))",
-        fmt_f64(cx), fmt_f64(cmin_y - 1.0)
+        fmt_f64(cx), fmt_f64(cmin_y.min(smin_y) - 1.0)
     ));
     s.push_str(&format!(
         "\n  (fp_text value \"{}\" (at {} {} 0) (layer \"F.Fab\") (effects (font (size 1 1) (thickness 0.15))))",
@@ -923,11 +952,14 @@ async fn handle_edit_footprint_pad(
         },
     };
     let content = read_consistent(&path)?;
-    let (_, document_start) = match parse_library_document(&content, "footprint", "footprint_path")
-    {
-        Ok(document) => document,
-        Err(error) => return Ok(error),
-    };
+    let (footprint, document_start) =
+        match parse_library_document(&content, "footprint", "footprint_path") {
+            Ok(document) => document,
+            Err(error) => return Ok(error),
+        };
+    if let Err(error) = patch.refuse_dropped_by(&footprint) {
+        return Ok(error);
+    }
 
     let mut edits = Vec::new();
     let mut pads = Vec::new();
@@ -3881,6 +3913,10 @@ mod library_pad_edit_tests;
 mod library_drill_tests;
 
 #[cfg(test)]
+#[path = "library_fab_tests.rs"]
+mod library_fab_tests;
+
+#[cfg(test)]
 #[path = "library_validation_tests.rs"]
 mod library_validation_tests;
 
@@ -6692,7 +6728,7 @@ mod tests {
         assert_eq!(properties["match_all"]["default"], false);
         assert_eq!(
             properties["shape"]["enum"],
-            json!(["circle", "rect", "oval", "roundrect"])
+            json!(["circle", "rect", "oval", "roundrect", "chamfered_rect"])
         );
         assert_eq!(
             properties["zone_connect"]["enum"],
@@ -6935,6 +6971,7 @@ mod tests {
             h,
             offset: (0.0, 0.0),
             hole: (0.0, 0.0),
+            mask: 0.0,
         }
     }
 
@@ -11104,6 +11141,7 @@ mod generated_geometry_contract_tests {
             h: 1.0,
             offset: (0.0, 0.0),
             hole: (0.0, 0.0),
+            mask: 0.0,
         }
     }
 

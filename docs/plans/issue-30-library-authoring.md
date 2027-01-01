@@ -23,8 +23,8 @@ Line numbers are in `crates/konnect-core/src/tools/` unless a path is given.
 | G4 | Edit a library symbol's pins in place | Open | No `edit_symbol_pin`: `git log -S edit_symbol_pin` is empty, not in `tool-directory.md` |
 | G5 | Oval (slot) drills | Done in P2. Was partial: read and live done, authoring open | Authoring: `create_footprint` schema `drill` is a number (`library.rs:119`), writer emits `(drill {d})` (`library.rs:842-846`). Read: `file_pad_drill` (`pcb_components.rs:3652-3667`). Live: `extract_pad_definitions` (`pcb_components.rs:272-288`) and `DsOblong` (`konnect-ipc/src/client.rs:4296-4300`), PR #65. **Defect found:** `edit_footprint_pad` with `drill` rewrites the clause by substring up to the first `)` (`library.rs:1554-1564`), so `(drill oval 1 2)` silently becomes `(drill 1)`, a round hole. With an offset, `(drill oval 1 2 (offset 0 1))`, the substring stops at the offset's `)` and the edited pad gains a stray `)`; the whole-document balance check (`parse_library_document`, `library.rs:1312-1345`) then refuses the write, so nothing is written, but the error blames a malformed `footprint_path` instead of the drill (both inferred from the code, not run) |
 | G6 | Drill offset | Done in P1a (read) and P2 (authoring, live). Was open on every path | Authoring has no argument. Live refuses any nested drill clause (`library_footprint.rs:456-462`), a named refusal. **Defect found:** the saved-file pad reader looks for `offset` as a direct pad child (`pcb_components.rs:3732-3737`, `SexpNode::find` is direct-child only, `konnect-sexp/src/parser.rs:54`), but KiCad writes it inside `(drill … (offset x y))`, so `get_footprint_info include_pads` and saved `get_component_pads` report no offset for a pad that has one (inferred from the code) |
-| G7 | Pad fabrication property (castellated, heatsink, testpoint, BGA, fiducial) | Open for authoring. Live refuses by name, and must keep refusing | `property` is not in the live pad clause allowlist (`library_footprint.rs:434-446`). The vendored KiCad 10 proto `Pad` message has no fabrication-property field (`konnect-ipc/proto/board/board_types.proto:632-663`; field 12 is "used in 11.0"), so the typed path cannot carry it |
-| G8 | Chamfered pad corners | Partial. Read and live are done by #14 (PR #65, `0d3813e9` … `2fae11d8`); authoring is open | Live: `pcb_components.rs:240-255`, `client.rs:4253-4281`, chamfer readback in `pcb_footprint_update.rs`. Authoring: `PAD_SHAPES` (`library.rs:23`) lacks `chamfered_rect`; `edit_footprint_pad` deletes `chamfer_ratio` / `chamfer` on any shape change (`library.rs:1427`) |
+| G7 | Pad fabrication property (castellated, heatsink, testpoint, BGA, fiducial) | Done in P3 (authoring). Was open. Live refuses by name, and must keep refusing | `property` is not in the live pad clause allowlist (`library_footprint.rs:434-446`). The vendored KiCad 10 proto `Pad` message has no fabrication-property field (`konnect-ipc/proto/board/board_types.proto:632-663`; field 12 is "used in 11.0"), so the typed path cannot carry it |
+| G8 | Chamfered pad corners | Done in P3. Was partial: read and live were done by #14 (PR #65, `0d3813e9` … `2fae11d8`), authoring was open | Live: `pcb_components.rs:240-255`, `client.rs:4253-4281`, chamfer readback in `pcb_footprint_update.rs`. Authoring: `PAD_SHAPES` (`library.rs:23`) lacks `chamfered_rect`; `edit_footprint_pad` deletes `chamfer_ratio` / `chamfer` on any shape change (`library.rs:1427`) |
 | G9a | Footprint text items | Open | `create_footprint` writes only reference and value text (`library.rs:727-736`); `set_footprint_graphics` has line, arc, rect, circle and poly only (`footprint_graphics.rs:107-138`). Live already carries `fp_text user` (`library_footprint.rs:171-178`) |
 | G9b | Footprint keepout / rule area | Open | No writer. Live refuses a footprint `zone` child by name (`library_footprint.rs:162-164`); closed-board file placement keeps it |
 | G10 | `create_footprint` always draws silk; back-side pads get no `B.CrtYd` | Partial. A two-call workaround exists; `create_footprint` itself is unchanged | Unconditional `F.SilkS` rect (`library.rs:677-681`) and hard-coded `F.CrtYd` (`library.rs:672-676`). Afterwards, `set_footprint_graphics` (`91e99866`) can delete `F.SilkS` items (which also removes the pin-1 dot) and append `B.CrtYd` primitives |
@@ -127,14 +127,15 @@ that only appear in Konnect-authored test text do not count.
 | `(drill D)` on an `smd` or `connect` pad | Dropped: headless `fp upgrade --force` exits 0 and writes the pad without it; a `thru_hole` control keeps it. `edit_footprint_pad` refuses `drill` on such pads | P1a (measured) |
 | Pad child order `at size rect_delta drill property layers remove_unused_layers keep_end_layers roundrect_rratio chamfer_ratio chamfer die_length solder_mask_margin solder_paste_margin solder_paste_margin_ratio clearance zone_connect thermal_bridge_width thermal_bridge_angle thermal_gap options primitives teardrops tenting uuid` | Observed: three scrambled pads (round-trip `fp upgrade --force`, exit 0) were written in this order. `net pinfunction pintype` are dropped from a footprint library; KiCad-saved boards (`drc_ownership_j1.kicad_pcb`) show them after `roundrect_rratio` and before `uuid`. `zone_layer_connections` was dropped and `padstack` not tried: unverified | P1a (measured) |
 | `chamfered_rect` as the pad shape token | Rejected: the same command refuses a footprint with an `smd chamfered_rect` pad, exit 2; `roundrect` with `chamfer_ratio` and `chamfer` is accepted | P1a (measured), for P3 |
-| `pad_prop_castellated`, `pad_prop_bga`, `pad_prop_testpoint`, `pad_prop_mechanical`, `pad_prop_pressfit` | Kept by headless KiCad 10.0.8 `fp upgrade --force` on a `thru_hole circle` pad, `pad_fab_properties_kicad10.kicad_mod`; an unknown `pad_prop_bogus` is dropped. Placement on other pad types unverified | P1c (measured), for P3 |
-| `pad_prop_fiducial_glob`, `pad_prop_fiducial_loc` | Kept, same fixture | P1c (measured), for P3 |
+| `pad_prop_castellated`, `pad_prop_bga`, `pad_prop_testpoint`, `pad_prop_mechanical`, `pad_prop_pressfit` | Kept by headless KiCad 10.0.8 `fp upgrade --force` on a `thru_hole circle` pad, `pad_fab_properties_kicad10.kicad_mod`; an unknown `pad_prop_bogus` is dropped | P1c (measured) |
+| `pad_prop_fiducial_glob`, `pad_prop_fiducial_loc` | Kept, same fixture | P1c (measured) |
+| Every `pad_prop_*` on every pad type | Kept on `smd`, `connect`, `thru_hole` and `np_thru_hole` pads. `pcb drc` gives a `padstack` warning for `castellated`, `mechanical` and `pressfit` off `thru_hole`, `bga` off `smd`, and all eight on `np_thru_hole` | P3 (measured) |
 | `roundrect` with no `roundrect_rratio`; `chamfer` with no `chamfer_ratio` | KiCad reads and writes them as `(roundrect_rratio 0.25)` and `(chamfer_ratio 0.2)` | P1c (measured) |
-| `chamfered_rect` with `(chamfer_ratio r) (chamfer top_left …)` | Konnect test text only (`pcb_components.rs:5103-5111`, `pcb_footprint_update.rs:5305`) | P3 |
-| Chamfer ratio capped at 0.5 | Konnect enforces `0..=0.5` (`pcb_components.rs:244-247`); KiCad's own cap unverified | P3 |
-| `chamfered_rect` also writes `roundrect_rratio` | Unverified | P3 |
-| Fab property kept on `np_thru_hole` | Unverified | P3 |
-| `solder_mask_margin`, `solder_paste_margin`, `solder_paste_margin_ratio` | Unverified | P3 |
+| `(chamfer …)` corners | Kept in the order `top_left top_right bottom_left bottom_right`, whatever the order read; a repeated corner is merged; an unknown one refuses the footprint, exit 2. On a `rect` pad KiCad turns the pad into a `roundrect` | P3 (measured) |
+| Chamfer ratio range | KiCad keeps -0.1, 0, 0.7 and 0.9, and plots what it is given; `pcb drc` reports only the negative one (`padstack_invalid`). Konnect keeps its own cap of 0.5, past which two cuts on one side overlap, and authors only ratios above 0 | P3 (measured) |
+| A chamfered pad's `roundrect_rratio` | Always written; an absent one becomes 0.25. Konnect writes 0 unless the call gives one | P3 (measured) |
+| Zero `solder_mask_margin`, `solder_paste_margin`, `solder_paste_margin_ratio` | Dropped from a footprint with no version or one up to 20240201; kept from 20240202 | P3 (measured) |
+| `solder_mask_margin`, `solder_paste_margin`, `solder_paste_margin_ratio` | Kept, negative too, in the child order above. Paste ratio -2 and 1000 are kept; the Gerber paste opening is gone from -0.5 down | P3 (measured) |
 | Pin `(hide yes)` after `(length …)` | Observed in a KiCad 10 schematic's embedded symbol (`rotate_fields_kicad10.kicad_sch:503-506`); not yet in a `.kicad_sym` | S1 |
 | Footprint keepout `zone` layout | Observed in stock `ESP32-WROOM-32.kicad_mod` (all-copper form); single-layer form unverified | P6 |
 
@@ -495,7 +496,7 @@ their own worktree. Sizes count production and test lines together.
   that is deliberate: they stay off the live allowlist
   (`library_footprint.rs:434-446`) and stay named refusals that point to
   closed-board placement. KiCad 10's API has no fab-property field at all;
-  for margins a follow-up issue is filed when this PR opens.
+  for margins a follow-up issue is filed when this PR opens ([#312](https://github.com/takurot/Konnect-xai/issues/312)).
 - **Red first.** A castellated module footprint (`fab_property: "castellated"`
   on edge pads, heatsink on the paddle); `chamfer.corners` with an unknown or
   repeated corner is refused; a chamfer on a non-rect shape is refused;
@@ -507,6 +508,17 @@ their own worktree. Sizes count production and test lines together.
 - **Acceptance.** Castellated module and chamfered pads pass the upgrade round
   trip. Live placement of the castellated footprint is refused before any
   mutation, naming the pad and `property`, and closed-board placement keeps it.
+- **Decided in P3.**
+  - Any fabrication property is accepted on any pad type, because KiCad keeps
+    it and its DRC only warns. The schema says which pairs DRC expects.
+  - A zero margin is refused when the footprint's format would drop it, which
+    is every file `create_footprint` writes today (format 20240108).
+  - The paste ratio is limited to -1 to 1, so a percentage is refused.
+  - `chamfer` is given whole. It is refused on a pad that is not chamfered
+    unless `shape: "chamfered_rect"` comes with it.
+  - `get_footprint_info include_pads` reports the new clauses.
+    `get_component_pads` does not: its live and file answers have one shape,
+    and the live API cannot fill them.
 
 ### P4. Silk outline control and back-side courtyard (S, about 200 lines)
 
@@ -772,6 +784,9 @@ in its slice:
   refuse an oval hole larger than its pad and lengths beyond the board range.
 - P2: `edit_footprint_pad` refuses a pad the model cannot read, reports
   `changed`, and counts only changed pads in `updated_count`.
+- P3: live refusals over a pad name the pad, `get_footprint_info` pads have
+  four more keys, and `shape: "roundrect"` on a chamfered pad with square
+  corners sets the default ratio.
 - S1: non-string `value` or `datasheet` and non-boolean pin-visibility flags
   sent directly to the handler are refused instead of defaulted.
 - S2/S3: one or two new tools in the `library` toolset (17 of 20 today);

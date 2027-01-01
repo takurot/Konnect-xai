@@ -8,11 +8,11 @@ use std::sync::Arc;
 
 const USB_C_ARGS: &str = include_str!("../../tests/fixtures/usb_c_oval_drills.args.json");
 
-fn ctx() -> ToolContext {
+pub(super) fn ctx() -> ToolContext {
     ToolContext::new(ServerConfig::default(), Arc::new(ToolRouter::new()))
 }
 
-fn body(result: &CallToolResult) -> serde_json::Value {
+pub(super) fn body(result: &CallToolResult) -> serde_json::Value {
     match result.content.first() {
         Some(crate::mcp::protocol::ToolContent::Text { text }) => {
             serde_json::from_str(text).unwrap_or_else(|_| json!({ "text": text }))
@@ -21,14 +21,14 @@ fn body(result: &CallToolResult) -> serde_json::Value {
     }
 }
 
-fn refused_field(result: &CallToolResult) -> String {
+pub(super) fn refused_field(result: &CallToolResult) -> String {
     let body = body(result);
     assert!(result.is_error, "{body}");
     assert_eq!(body["error"]["kind"], "invalid_argument", "{body}");
     body["error"]["field"].as_str().unwrap().to_string()
 }
 
-async fn create(mut args: serde_json::Value) -> (CallToolResult, Option<String>) {
+pub(super) async fn create(mut args: serde_json::Value) -> (CallToolResult, Option<String>) {
     let dir = tempfile::tempdir().unwrap();
     let output = dir.path().join("X.kicad_mod");
     args["output"] = json!(output);
@@ -36,13 +36,13 @@ async fn create(mut args: serde_json::Value) -> (CallToolResult, Option<String>)
     (result, std::fs::read_to_string(&output).ok())
 }
 
-async fn created(args: serde_json::Value) -> String {
+pub(super) async fn created(args: serde_json::Value) -> String {
     let (result, written) = create(args).await;
     assert!(!result.is_error, "{}", body(&result));
     written.unwrap()
 }
 
-fn one_pad(pad: serde_json::Value) -> serde_json::Value {
+pub(super) fn one_pad(pad: serde_json::Value) -> serde_json::Value {
     json!({"name": "X", "pads": [pad]})
 }
 
@@ -53,13 +53,13 @@ fn slot(drill: serde_json::Value) -> serde_json::Value {
     })
 }
 
-async fn edit(path: &Path, mut args: serde_json::Value) -> CallToolResult {
+pub(super) async fn edit(path: &Path, mut args: serde_json::Value) -> CallToolResult {
     args["footprint_path"] = json!(path);
     args["pad_number"] = json!("1");
     handle_edit_footprint_pad(&args, &ctx()).await.unwrap()
 }
 
-fn saved(pad: &str) -> (tempfile::TempDir, PathBuf, String) {
+pub(super) fn saved(pad: &str) -> (tempfile::TempDir, PathBuf, String) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("X.kicad_mod");
     let source = format!("(footprint \"X\"\n  {pad}\n)\n");
@@ -71,7 +71,7 @@ fn th(drill: &str) -> String {
     format!("(pad \"1\" thru_hole oval (at 0 0) (size 2 3) {drill} (layers \"*.Cu\"))")
 }
 
-async fn edited(pad: &str, args: serde_json::Value) -> (serde_json::Value, String) {
+pub(super) async fn edited(pad: &str, args: serde_json::Value) -> (serde_json::Value, String) {
     let (_dir, path, _) = saved(pad);
     let result = edit(&path, args.clone()).await;
     assert!(!result.is_error, "{args}: {}", body(&result));
@@ -523,7 +523,7 @@ fn the_drill_schema_accepts_what_the_handlers_accept() {
 
 /// Each pad's header and modelled clauses as raw tokens, numbers in nm, keyed
 /// by number and position. It does not go through `PadSpec`.
-fn pad_clauses(source: &str) -> Vec<(String, String)> {
+pub(super) fn pad_clauses(source: &str) -> Vec<(String, String)> {
     fn tokens(node: &SexpNode, out: &mut Vec<String>) {
         match node.children() {
             Some(children) => {

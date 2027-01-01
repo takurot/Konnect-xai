@@ -1,0 +1,16 @@
+{
+  "name": "Castellated_Module",
+  "description": "Module with castellated edge pads and a chamfered heatsink paddle",
+  "body_width": 10,
+  "body_height": 8,
+  "pads": [
+    {"number": "1", "type": "thru_hole", "shape": "rect", "x": -5, "y": -2.54, "width": 1.6, "height": 1.2, "drill": 0.6, "fab_property": "castellated"},
+    {"number": "2", "type": "thru_hole", "shape": "rect", "x": -5, "y": 0, "width": 1.6, "height": 1.2, "drill": 0.6, "fab_property": "castellated"},
+    {"number": "3", "type": "thru_hole", "shape": "rect", "x": -5, "y": 2.54, "width": 1.6, "height": 1.2, "drill": 0.6, "fab_property": "castellated"},
+    {"number": "4", "type": "thru_hole", "shape": "rect", "x": 5, "y": 2.54, "width": 1.6, "height": 1.2, "drill": 0.6, "fab_property": "castellated"},
+    {"number": "5", "type": "thru_hole", "shape": "rect", "x": 5, "y": 0, "width": 1.6, "height": 1.2, "drill": 0.6, "fab_property": "castellated"},
+    {"number": "6", "type": "thru_hole", "shape": "rect", "x": 5, "y": -2.54, "width": 1.6, "height": 1.2, "drill": 0.6, "fab_property": "castellated"},
+    {"number": "7", "type": "smd", "shape": "chamfered_rect", "x": 0, "y": 0, "width": 4, "height": 4, "chamfer": {"ratio": 0.15, "corners": ["top_left"]}, "fab_property": "heatsink", "solder_mask_margin": 0.05, "solder_paste_margin": -0.1, "solder_paste_ratio": -0.05},
+    {"number": "8", "type": "smd", "shape": "chamfered_rect", "x": 0, "y": 3.2, "width": 1.2, "height": 0.8, "chamfer": {"ratio": 0.5, "corners": ["bottom_right", "top_left"]}, "roundrect_rratio": 0.1, "fab_property": "testpoint"}
+  ]
+}
