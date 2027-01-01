@@ -2847,8 +2847,11 @@ fn footprint_dimensions(
         let (x, y) = pad.drill_offset.map_or((pad.x, pad.y), |(x, y)| {
             konnect_sexp::geometry::transform_pad(x, y, pad.x, pad.y, pad.rotation)
         });
-        include(x - pad.size_x / 2.0, y - pad.size_y / 2.0);
-        include(x + pad.size_x / 2.0, y + pad.size_y / 2.0);
+        let round = matches!(pad.shape.as_str(), "circle" | "oval");
+        let (half_x, half_y) =
+            konnect_sexp::geometry::pad_half_extents(pad.size_x, pad.size_y, round, pad.rotation);
+        include(x - half_x, y - half_y);
+        include(x + half_x, y + half_y);
     }
     for graphic in graphics {
         match graphic {
@@ -7831,6 +7834,17 @@ mod tests {
         assert_eq!(part.pads[0].drill_offset, Some((3.0, 0.0)));
         assert_eq!(part.pads[1].drill_offset, None);
         assert_eq!((part.width, part.height), (2.0, 5.0));
+
+        // KiCad drops the hole of an smd pad on load and keeps its offset.
+        let smd = r#"(footprint "F" (layer "F.Cu")
+            (pad "1" smd rect (at 0 0) (size 2 2) (drill 0.8 (offset 0.1 0)) (layers "F.Cu")))"#;
+        let pad = prepare_footprint_source(smd).unwrap().pads.remove(0);
+        assert_eq!((pad.drill_x, pad.drill_offset), (None, Some((0.1, 0.0))));
+
+        let long = r#"(footprint "F" (layer "F.Cu")
+            (pad "1" smd rect (at 0 0 90) (size 10 1) (layers "F.Cu")))"#;
+        let part = prepare_footprint_source(long).unwrap();
+        assert_eq!((part.width, part.height), (1.0, 10.0));
     }
 }
 

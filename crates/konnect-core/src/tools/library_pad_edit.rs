@@ -349,17 +349,17 @@ impl PadPatch {
     /// Only an edit that sets the hole or that side of the pad is refused, so
     /// a pad already saved this way can still be moved or renumbered.
     fn refuse_hole_larger_than_pad(&self, spec: &PadSpec) -> Result<(), CallToolResult> {
-        let Some(axis) = spec.oval_hole_overflow() else {
-            return Ok(());
-        };
-        let resized = match axis {
+        let set = |axis: &&str| match *axis {
+            _ if self.drill.is_some() => true,
             "width" => self.width_nm.is_some(),
             _ => self.height_nm.is_some(),
         };
+        let Some(axis) = spec.oval_hole_overflow().into_iter().find(set) else {
+            return Ok(());
+        };
         let field = match self.drill {
             Some(_) => format!("drill.{axis}"),
-            None if resized => axis.to_string(),
-            None => return Ok(()),
+            None => axis.to_string(),
         };
         Err(invalid_library_argument(
             &field,
@@ -371,10 +371,9 @@ impl PadPatch {
     /// as written: one value, or one per pad where they differ.
     pub(super) fn report(&self, pads: &[PadSpec]) -> Vec<(&'static str, serde_json::Value)> {
         let agreed = |read: &dyn Fn(&PadSpec) -> serde_json::Value| {
-            let mut values: Vec<_> = pads.iter().map(read).collect();
-            values.dedup();
+            let values: Vec<_> = pads.iter().map(read).collect();
             match values.as_slice() {
-                [value] => value.clone(),
+                [first, rest @ ..] if rest.iter().all(|value| value == first) => first.clone(),
                 _ => serde_json::json!(values),
             }
         };

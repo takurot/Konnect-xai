@@ -1953,6 +1953,10 @@ mod refusal_tests {
             pad("thru_hole circle (at 0 0) (size 2 2) (drill 0.8 (tilt 1)) (layers \"*.Cu\")"),
             "pad drill clause 'tilt' is not supported",
         );
+        assert_refused(
+            pad("thru_hole circle (at 0 0) (size 2 2) (drill 0.8 (offset 3000 0)) (layers \"*.Cu\")"),
+            "drill offset is outside KiCad's board range",
+        );
         assert!(pad("smd rect stray_atom (at 0 0) (size 1 1) (layers \"F.Cu\")").is_ok());
     }
 

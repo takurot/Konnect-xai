@@ -35,25 +35,24 @@ pub(crate) fn drill_schema(description: &str, clearable: bool) -> Value {
     if clearable {
         offset["type"] = json!(["object", "null"]);
     }
-    let shapes: Vec<_> = DRILL_SHAPES.iter().map(|(name, _)| *name).collect();
-    json!({
-        "description": description,
-        "anyOf": [
-            size,
-            {
-                "type": "object",
-                "properties": {
-                    "shape": { "type": "string", "enum": shapes, "description": "'circle' takes diameter; 'oval' (a slot) takes width and height" },
-                    "diameter": size,
-                    "width": size,
-                    "height": size,
-                    "offset": offset
-                },
-                "required": ["shape"],
-                "additionalProperties": false
-            }
-        ]
-    })
+    let objects = DRILL_SHAPES.iter().map(|(shape, sizes)| {
+        let mut properties = json!({
+            "shape": { "type": "string", "enum": [shape] },
+            "offset": offset
+        });
+        for key in *sizes {
+            properties[key] = size.clone();
+        }
+        let required = [&["shape"], *sizes].concat();
+        json!({
+            "type": "object",
+            "properties": properties,
+            "required": required,
+            "additionalProperties": false
+        })
+    });
+    let forms: Vec<_> = std::iter::once(size.clone()).chain(objects).collect();
+    json!({ "description": description, "anyOf": forms })
 }
 
 pub(crate) fn pad_item_schema() -> Value {
@@ -256,20 +255,23 @@ impl PadKind {
 }
 
 impl PadSpec {
-    /// The axis (`width` or `height`) on which an oval hole is larger than
-    /// the pad, if any.
-    pub(crate) fn oval_hole_overflow(&self) -> Option<&'static str> {
+    /// The axes (`width`, `height`) on which an oval hole is larger than the
+    /// pad.
+    pub(crate) fn oval_hole_overflow(&self) -> Vec<&'static str> {
         let Some(Hole::Oval {
             width_nm,
             height_nm,
         }) = self.drill.and_then(|drill| drill.hole)
         else {
-            return None;
+            return Vec::new();
         };
-        if width_nm > self.size_nm.0 {
-            return Some("width");
-        }
-        (height_nm > self.size_nm.1).then_some("height")
+        [
+            ("width", width_nm > self.size_nm.0),
+            ("height", height_nm > self.size_nm.1),
+        ]
+        .into_iter()
+        .filter_map(|(axis, larger)| larger.then_some(axis))
+        .collect()
     }
 
     /// Parse one `create_footprint` pad. `path` (`pads[3]`) prefixes the
@@ -346,7 +348,7 @@ impl PadSpec {
             margins: PadMargins::default(),
             zone_connect: PadZoneConnect::Inherited,
         };
-        if let Some(axis) = spec.oval_hole_overflow() {
+        if let Some(axis) = spec.oval_hole_overflow().first() {
             return Err(invalid_arg(
                 &at(&format!("drill.{axis}")),
                 &format!("the oval hole is larger than the pad's {axis}"),

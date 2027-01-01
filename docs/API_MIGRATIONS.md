@@ -36,13 +36,18 @@ Both tools refuse an oval hole larger than its pad, also when an edit shrinks
 the pad below the hole, and any length beyond KiCad's board range of
 2147.48 mm.
 
+The silk and courtyard `create_footprint` derives from its pads now follow each
+pad's rotation and offset. Before, a 4 x 1 mm pad turned 90 degrees was
+enclosed as if it lay flat.
+
 Live placement (`place_component`, `duplicate_component`, `place_array`,
 `update_footprints_from_library`, `update_pcb_from_schematic`) and
 `repair_corrupted_footprints` carry a drill offset. Before, they refused the
 pad. Placement reads the offsets back; one that differs is
 `ipc_outcome_unknown` with `retry_safe: false`, naming the footprint, its KIID
 and each pad's sent and read offset. Inspect the board before retrying, since
-the footprint may already be there.
+the footprint may already be there. A hole on an `smd` or `connect` pad is no
+longer sent live, as KiCad drops it when it loads the file.
 
 A pad with an offset and no hole, `(drill (offset X Y))`, which KiCad's own
 libraries contain, is now read and placed. Writing any document that held one,

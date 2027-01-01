@@ -236,6 +236,13 @@ async fn courtyard_and_silk_enclose_copper_the_offset_moves() {
     // The offset is in the pad's own frame, so a quarter turn moves it.
     let turned = created(with_offset(90.0)).await;
     assert_eq!(rect(&turned, "F.CrtYd"), [[-0.85, -2.1], [1.35, 0.1]]);
+
+    let mut long = slot(json!(0.6));
+    long["width"] = json!(4);
+    long["height"] = json!(1);
+    long["rotation"] = json!(90);
+    let long = created(one_pad(long)).await;
+    assert_eq!(rect(&long, "F.CrtYd"), [[-1.0, -2.5], [1.0, 2.5]]);
 }
 
 #[tokio::test]
@@ -280,6 +287,18 @@ async fn an_edit_sets_an_oval_hole_and_keeps_moves_or_clears_the_offset() {
         json!({"shape": "oval", "width": 1.0, "height": 2.0, "offset": {"x": 0.5, "y": 0.0}}),
         "{response}"
     );
+}
+
+#[tokio::test]
+async fn pads_that_end_up_different_are_reported_one_by_one() {
+    let pads = ["(offset 1 0)", "(offset 1 0)", "(offset 0 1)"]
+        .map(|offset| th(&format!("(drill 0.8 {offset})")));
+    let args = json!({"match_all": true, "drill": 0.9});
+    let (response, _) = edited(&pads.join("\n  "), args).await;
+    let x: Vec<_> = (0..3)
+        .map(|pad| response["drill"][pad]["offset"]["x"].as_f64())
+        .collect();
+    assert_eq!(x, [Some(1.0), Some(1.0), Some(0.0)], "{response}");
 }
 
 #[tokio::test]
@@ -342,6 +361,12 @@ async fn a_refused_drill_edit_names_the_field_and_leaves_the_file_alone() {
         assert_eq!(refused_field(&result), field, "{pad} {args}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), source, "{args}");
     }
+    // A hole already too wide does not hide that the new height is too small.
+    let (_dir, path, source) = saved(&th("(drill oval 1.2 2)").replace("(size 2 3)", "(size 1 3)"));
+    let result = edit(&path, json!({"height": 1.5})).await;
+    assert_eq!(refused_field(&result), "height");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
+    assert!(!edit(&path, json!({"x": 1})).await.is_error);
     // The same call with room for the hole goes through.
     let (_, written) = edited(
         &th("(drill 0.8)"),
@@ -476,6 +501,10 @@ fn the_drill_schema_accepts_what_the_handlers_accept() {
             false,
         ),
         (json!("0.8"), false),
+        (json!({"shape": "oval", "width": 1}), false),
+        (json!({"shape": "circle", "width": 1, "height": 1}), false),
+        (json!({"shape": "circle", "diameter": 1, "width": 1}), false),
+        (json!({"diameter": 1}), false),
     ] {
         assert_eq!(create.is_valid(&drill), accepted, "{drill}");
         assert_eq!(edit.is_valid(&drill), accepted, "{drill}");

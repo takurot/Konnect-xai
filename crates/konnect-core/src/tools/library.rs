@@ -6,7 +6,7 @@
 use crate::mcp::error::ToolErrorKind;
 use crate::mcp::protocol::CallToolResult;
 use crate::tool;
-use crate::tools::pad_spec::{drill_schema, pad_item_schema, PadSpec, AUTHORED_SHAPES};
+use crate::tools::pad_spec::{drill_schema, pad_item_schema, PadShape, PadSpec, AUTHORED_SHAPES};
 use crate::tools::{get_path, require_array, require_str, ToolContext, ToolDef};
 use konnect_ipc::builders::nm_to_mm;
 use konnect_schematic_editor::types::fmt_f64;
@@ -448,6 +448,7 @@ struct PadGeom {
     pad_type: String,
     x: f64,
     y: f64,
+    /// Width and height of the box round the turned pad.
     w: f64,
     h: f64,
     /// Copper centre relative to `(x, y)`, turned with the pad.
@@ -461,13 +462,19 @@ impl PadGeom {
             .drill
             .and_then(|drill| drill.offset_nm)
             .unwrap_or((0, 0));
+        let (half_w, half_h) = konnect_sexp::geometry::pad_half_extents(
+            nm_to_mm(pad.size_nm.0),
+            nm_to_mm(pad.size_nm.1),
+            matches!(pad.shape, PadShape::Circle | PadShape::Oval),
+            pad.at.rotation_deg,
+        );
         Self {
             number: pad.number.clone(),
             pad_type: pad.kind.token().to_string(),
             x,
             y,
-            w: nm_to_mm(pad.size_nm.0),
-            h: nm_to_mm(pad.size_nm.1),
+            w: 2.0 * half_w,
+            h: 2.0 * half_h,
             offset: konnect_sexp::geometry::transform_pad(
                 nm_to_mm(offset_x),
                 nm_to_mm(offset_y),

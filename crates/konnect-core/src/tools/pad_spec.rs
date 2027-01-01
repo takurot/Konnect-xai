@@ -456,7 +456,19 @@ impl PadSpec {
         if let Some(head) = self.first_live_unsupported(unmodelled) {
             return Err(live_refusal(head));
         }
-        let (drill_x, drill_y, drill_oval) = match self.drill.and_then(|drill| drill.hole) {
+        let offset_nm = self.drill.and_then(|drill| drill.offset_nm);
+        if offset_nm.is_some_and(|(x, y)| i32::try_from(x).is_err() || i32::try_from(y).is_err()) {
+            return Err(PadRefusal::new(
+                "drill",
+                "pad drill offset is outside KiCad's board range",
+            ));
+        }
+        // KiCad drops the hole of any other pad type when it loads the file.
+        let hole = self
+            .drill
+            .filter(|_| self.kind.has_hole())
+            .and_then(|drill| drill.hole);
+        let (drill_x, drill_y, drill_oval) = match hole {
             None => (None, None, false),
             Some(Hole::Round { diameter_nm }) => (
                 Some(nm_to_mm(diameter_nm)),
@@ -480,10 +492,7 @@ impl PadSpec {
             drill_x,
             drill_y,
             drill_oval,
-            drill_offset: self
-                .drill
-                .and_then(|drill| drill.offset_nm)
-                .map(|(x, y)| (nm_to_mm(x), nm_to_mm(y))),
+            drill_offset: offset_nm.map(|(x, y)| (nm_to_mm(x), nm_to_mm(y))),
             layers: self.layers.clone(),
             roundrect_ratio: round_ratio.unwrap_or(0.0),
             chamfer_ratio: chamfer.and_then(|chamfer| chamfer.ratio).unwrap_or(0.0),
