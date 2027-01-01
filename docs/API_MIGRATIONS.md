@@ -3,6 +3,35 @@
 Konnect's tool schemas are public API. This file records intentional argument
 removals and the supported replacement workflow.
 
+## Unreleased: list and delete board zones (#37)
+
+Two new tools in `pcb_board`. No existing tool changes.
+
+- `list_zones` lists the board's own zones and rule areas with UUID, kind, name,
+  net, layers, priority, lock, outline extent and `revision`. `delete_blocked` is
+  the reason a zone cannot be deleted as it is, or null. Teardrops are only
+  counted, in `teardrop_count`.
+- `delete_zone` takes `board`, `uuid` and `expected_zone_revision`, all required.
+  It works on the board open in KiCad, and edits the saved file only when no live
+  KiCad holds the board.
+
+Nothing changes, and the call returns:
+
+- `stale_target` when the zone is gone or was edited after the list, or when the
+  revision came from the other source (saved file against live board). Call
+  `list_zones` again with the `board_source` the message names;
+- `ambiguous_target` when another item shares the UUID;
+- `plan_blocked` when the zone, or a group that holds it, is locked, or when it is
+  a teardrop. Unlock it in KiCad, or change the teardrop settings.
+
+On a live board the check and the deletion are two requests a moment apart. An
+edit made in KiCad between them is not noticed; undo in KiCad brings the zone back.
+
+`mutation_outcome_uncertain` means KiCad may have deleted the zone. List the live
+zones before you retry.
+
+Other zones are not refilled. Refill them and run DRC after a deletion.
+
 ## Unreleased: footprint user text (#30)
 
 `create_footprint` takes `texts`, and `set_footprint_graphics` takes a `text`
