@@ -487,6 +487,7 @@ impl PadSpec {
             drill_offset: self
                 .drill
                 .and_then(|drill| drill.offset_nm)
+                .filter(|offset| *offset != (0, 0))
                 .map(|(x, y)| (nm_to_mm(x), nm_to_mm(y))),
             layers: self.layers.clone(),
             roundrect_ratio: round_ratio.unwrap_or(0.0),
