@@ -5,8 +5,8 @@ use crate::tools::footprint_text::{self, first_missing, is_user_text, FootprintT
 use crate::tools::{ToolContext, ToolDef};
 use konnect_schematic_editor::types::fmt_f64;
 use konnect_sexp::writer::{
-    apply_edits, find_balanced_block, find_block_with_leading_whitespace, find_direct_child_blocks,
-    read_consistent, write_atomic_if_unchanged, SexpEdit,
+    apply_edits, find_balanced_block, find_block_with_leading_whitespace,
+    find_direct_child_blocks_at, read_consistent, write_atomic_if_unchanged, SexpEdit,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -479,7 +479,7 @@ pub(super) fn inspect_graphics(
     }
 
     let mut graphics = Vec::new();
-    for (start, end) in find_direct_child_blocks(source, "footprint") {
+    for (start, end) in find_direct_child_blocks_at(source, 0) {
         let block = konnect_sexp::parse_sexp(&source[start..end]).map_err(|error| {
             invalid("footprint_path", format!("invalid top-level item: {error}"))
         })?;
@@ -906,7 +906,7 @@ fn prepare_mutation(
     let select_texts = planned_texts().next().is_some();
     let select_shapes = graphics.is_empty() || planned_texts().count() < graphics.len();
 
-    let direct_children = find_direct_child_blocks(source, "footprint");
+    let direct_children = find_direct_child_blocks_at(source, 0);
     let mut selected = Vec::new();
     let mut group_members = Vec::new();
     let mut insertion_anchor = None;
@@ -1036,10 +1036,12 @@ fn prepare_mutation(
             "replacement changed the footprint root".to_string(),
         ));
     }
-    if let Some(index) = first_missing(&parsed, planned_texts()) {
-        return Err(FootprintGraphicsError::Conflict(format!(
-            "text {index} does not read back as requested"
-        )));
+    if select_texts {
+        if let Some(index) = first_missing(&parsed, planned_texts()) {
+            return Err(FootprintGraphicsError::Conflict(format!(
+                "text {index} does not read back as requested"
+            )));
+        }
     }
 
     Ok(PreparedMutation {

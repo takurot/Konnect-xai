@@ -188,7 +188,20 @@ async fn a_malformed_text_is_refused_on_the_value_at_fault_without_writing() {
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
     }
-    for layer in [json!("Silk"), json!("*.Cu"), json!(null), json!(1)] {
+    // A quarter of this height is 0.25000075 mm, so 0.250001 is too wide.
+    let mut text = silk("T");
+    text["height_mm"] = json!(1.000003);
+    text["thickness_mm"] = json!(0.250001);
+    let (result, _) = create(with_texts(json!([text]))).await;
+    assert_eq!(refused_field(&result), "texts[0].thickness_mm");
+    for layer in [
+        json!("Silk"),
+        json!("*.Cu"),
+        json!("User.+1"),
+        json!("In+1.Cu"),
+        json!(null),
+        json!(1),
+    ] {
         let mut text = silk("T");
         text["layer"] = layer.clone();
         let (result, _) = create(with_texts(json!([text]))).await;
@@ -297,10 +310,49 @@ async fn saved_text_forms_are_read() {
     let result = handle_get_footprint_info(&args, &ctx()).await.unwrap();
     assert_eq!(body(&result)["graphics"], json!([]));
 
-    let (_dir, path) = saved(&[r#"(fp_text user "b" (layer "F.Fab"))"#]);
-    let args = json!({"footprint_path": path, "include_graphics": true});
+    for at in [
+        "",
+        "(at NaN 2)",
+        "(at 1 inf)",
+        "(at 1 2 bad)",
+        "(at 1 2 NaN)",
+    ] {
+        let (_dir, path) = saved(&[&format!("(fp_text user \"b\" {at} (layer \"F.Fab\"))")]);
+        let args = json!({"footprint_path": path, "include_graphics": true});
+        let result = handle_get_footprint_info(&args, &ctx()).await.unwrap();
+        assert_eq!(refused_field(&result), "footprint_path", "{at}");
+    }
+    let (_dir, path) = saved(&[
+        r#"(fp_text user "b" (at 1 2 unlocked) (layer "F.Fab") (effects (font (size 1 1))))"#,
+    ]);
+    assert_eq!(read_texts(&path).await[0]["rotation"], 0.0);
+}
+
+#[tokio::test]
+async fn text_on_a_courtyard_layer_is_not_a_courtyard() {
+    let mut text = silk("T");
+    text["layer"] = json!("F.CrtYd");
+    let (result, written) = create(json!({"name": "X", "pads": [], "texts": [text]})).await;
+    let response = body(&result);
+    assert_eq!(response["courtyard"], false, "{response}");
+    assert_eq!(response["courtyard_layers"], json!([]));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("X.kicad_mod");
+    std::fs::write(&path, written.unwrap()).unwrap();
+    let args = json!({"footprint_path": path});
     let result = handle_get_footprint_info(&args, &ctx()).await.unwrap();
-    assert_eq!(refused_field(&result), "footprint_path");
+    assert_eq!(body(&result)["has_courtyard"], false);
+}
+
+#[tokio::test]
+async fn replace_finds_the_old_text_whatever_the_space_round_the_root_tag() {
+    let (_dir, path) = saved(&[&user_text("old", "\"F.SilkS\""), PAD]);
+    let source = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, source.replacen("(footprint", "( footprint", 1)).unwrap();
+    let new = json!([{"type": "text", "text": "new", "at": {"x": 1, "y": 2}}]);
+    let result = set(&path, "replace", "F.SilkS", new).await;
+    assert_eq!(body(&result)["matched_count"], 1);
+    assert_eq!(read_texts(&path).await.len(), 1);
 }
 
 #[tokio::test]

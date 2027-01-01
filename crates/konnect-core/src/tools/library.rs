@@ -121,7 +121,7 @@ pub fn tools() -> Vec<ToolDef> {
                         "type": "string",
                         "enum": SILKSCREENS.map(|(_, name)| name),
                         "default": "outline",
-                        "description": "'outline' draws the outline, pin-1 dot and reference on F.SilkS. 'none' draws nothing there: the reference goes on F.Fab, where the cut corner still marks pin 1."
+                        "description": "'outline' draws the outline, pin-1 dot and reference on F.SilkS. 'none' draws none of these: the reference goes on F.Fab, where the cut corner still marks pin 1. Either way, `texts` go on the layer they name."
                     },
                     "texts": texts_schema(),
                     "model": {
@@ -992,14 +992,18 @@ async fn handle_create_footprint(
     ))
 }
 
+/// The courtyard layers a footprint draws a shape on. Text there is no courtyard.
 fn written_courtyard_layers(footprint: &SexpNode) -> Vec<&'static str> {
     let items = footprint.children().unwrap_or(&[]);
     ["F.CrtYd", "B.CrtYd"]
         .into_iter()
         .filter(|layer| {
-            items
-                .iter()
-                .any(|item| item.find_str("layer") == Some(layer))
+            items.iter().any(|item| {
+                matches!(
+                    item.head(),
+                    Some("fp_line" | "fp_arc" | "fp_rect" | "fp_circle" | "fp_poly" | "fp_curve")
+                ) && item.find_str("layer") == Some(layer)
+            })
         })
         .collect()
 }
@@ -5055,11 +5059,7 @@ pub(super) async fn handle_get_footprint_info(
         .iter()
         .filter(|node| node.head() == Some("pad"))
         .count();
-    let has_courtyard = footprint
-        .children()
-        .unwrap_or(&[])
-        .iter()
-        .any(|node| matches!(node.find_str("layer"), Some("B.CrtYd" | "F.CrtYd")));
+    let has_courtyard = !written_courtyard_layers(&footprint).is_empty();
     let has_3d = footprint.find("model").is_some();
 
     let mut response = json!({
@@ -5129,7 +5129,7 @@ pub(super) async fn handle_get_footprint_info(
                 return Ok(CallToolResult::error(reason));
             }
         };
-        let texts = match inspect_texts(&parse_sexp(&content)?, graphics_layer) {
+        let texts = match inspect_texts(&footprint, graphics_layer) {
             Ok(texts) => texts,
             Err(error) => return Ok(error),
         };
@@ -5139,7 +5139,7 @@ pub(super) async fn handle_get_footprint_info(
             .chain(texts.into_iter().map(Ok))
             .collect::<Result<Vec<_>, _>>()?;
         response["graphic_count"] = json!(graphics.len());
-        response["graphics"] = json!(graphics);
+        response["graphics"] = serde_json::Value::Array(graphics);
     }
 
     Ok(CallToolResult::json(&response))

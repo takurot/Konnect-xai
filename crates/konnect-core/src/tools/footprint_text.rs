@@ -202,7 +202,7 @@ impl FootprintText {
         let height = size("height_mm", DEFAULT_HEIGHT_MM)?;
         let width = size("width_mm", height)?;
         let smaller = height.min(width);
-        let widest = round6(smaller * MAX_STROKE_RATIO);
+        let widest = smaller * MAX_STROKE_RATIO;
         let thickness = match number("thickness_mm")? {
             None => round6(smaller * DEFAULT_STROKE_RATIO),
             Some(thickness) if thickness > 0.0 && thickness <= widest => thickness,
@@ -257,6 +257,7 @@ impl FootprintText {
     fn from_sexp(node: &SexpNode) -> Result<Self, &'static str> {
         let content = node.get(2).and_then(SexpNode::as_str).ok_or("content")?;
         let at = node.find("at").ok_or("at")?;
+        let number = |index| at.get_f64(index).filter(|n| n.is_finite()).ok_or("at");
         let layer = node.find("layer").ok_or("layer")?;
         let effects = node.find("effects");
         let font = effects.and_then(|effects| effects.find("font"));
@@ -268,8 +269,11 @@ impl FootprintText {
         };
         Ok(Self {
             text: content.to_string(),
-            at: (at.get_f64(1).ok_or("at")?, at.get_f64(2).ok_or("at")?),
-            rotation: at.get_f64(3).unwrap_or(0.0),
+            at: (number(1)?, number(2)?),
+            rotation: match at.get(3).map(SexpNode::as_str) {
+                None | Some(Some("unlocked")) => 0.0,
+                Some(_) => number(3)?,
+            },
             layer: layer
                 .get(1)
                 .and_then(SexpNode::as_str)
@@ -349,6 +353,6 @@ pub(super) fn first_missing<'a>(
         .collect();
     planned.into_iter().position(|text| {
         let found = written.iter().position(|read| read == text);
-        found.map(|index| written.swap_remove(index)).is_none()
+        found.map(|index| written.remove(index)).is_none()
     })
 }

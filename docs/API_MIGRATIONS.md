@@ -27,6 +27,9 @@ Changed results:
 - `get_footprint_info` with `include_graphics` or `graphics_layer` also lists
   user text, as `type: "text"` items after the shapes, and counts it in
   `graphic_count`. These items have no `stroke_width_mm`.
+- Text on a courtyard layer does not count as a courtyard in `has_courtyard`,
+  `courtyard` or `courtyard_layers`.
+- Layer names such as `User.+1` and `In+1.Cu` are refused.
 - Live placement keeps a text whose content is the word `hide`. Before, it took
   the word for KiCad's hidden flag and left the text out.
 
