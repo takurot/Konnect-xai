@@ -47,6 +47,7 @@ fn footprint(reference: &str, back: bool, x_mm: i64) -> FootprintInstance {
     let y = 50 * MM;
     let pad = bt::Pad {
         number: "1".into(),
+        locked: ct::LockedState::LsUnlocked as i32,
         ..Default::default()
     };
     FootprintInstance {
@@ -519,6 +520,10 @@ pub(super) struct Held {
     get_items: usize,
     version: (u32, u32, u32),
     saved: String,
+    /// Keep the locks out of the board text, as a KiCad that lost them would.
+    text_without_locks: bool,
+    /// Send `symbol_units` with each footprint, as KiCad 10.0.8 does.
+    sends_units: bool,
     /// Becomes `saved` when a commit is pushed.
     saved_after_commit: Option<String>,
     /// Runs before answering the n-th GetItems (1-based).
@@ -540,6 +545,8 @@ impl Held {
         Self {
             saved: board_text(&pairs),
             saved_after_commit: None,
+            text_without_locks: false,
+            sends_units: false,
             footprints,
             snapshot: None,
             commands: Vec::new(),
@@ -550,6 +557,39 @@ impl Held {
             on_get_items: None,
             on_update: None,
         }
+    }
+
+    /// The footprints as KiCad reports them: `PAD::IsLocked` is also true for
+    /// every pad of a locked footprint, whatever the pad's own lock.
+    fn reported(&self) -> Vec<FootprintInstance> {
+        let locked = ct::LockedState::LsLocked as i32;
+        let mut footprints = self.footprints.clone();
+        for footprint in footprints.iter_mut().filter(|fp| fp.locked == locked) {
+            let items = footprint.definition.iter_mut().flat_map(|d| &mut d.items);
+            for item in items {
+                let lock = bt::Pad {
+                    locked,
+                    ..Default::default()
+                };
+                item.value =
+                    super::lock::replace_field(&item.value, 2, &lock.encode_to_vec()).unwrap();
+            }
+        }
+        footprints
+    }
+
+    /// The board text with the lock of every footprint KiCad holds.
+    fn board_text(&self) -> String {
+        let locked = self
+            .footprints
+            .iter()
+            .filter(|fp| !self.text_without_locks && fp.locked == ct::LockedState::LsLocked as i32);
+        locked
+            .filter_map(kiid_of)
+            .fold(self.saved.clone(), |text, id| {
+                let uuid = format!("(uuid \"{id}\")");
+                text.replacen(&uuid, &format!("(locked yes) {uuid}"), 1)
+            })
     }
 
     fn count(&self, command: &str) -> usize {
@@ -605,9 +645,15 @@ pub(super) fn scene(held: Held) -> Scene {
                     &cc::GetItemsResponse {
                         status: ct::ItemRequestStatus::IrsOk as i32,
                         items: state
-                            .footprints
+                            .reported()
                             .iter()
-                            .map(|fp| konnect_ipc::builders::pack_any(fp, FOOTPRINT_TYPE))
+                            .map(|fp| {
+                                let mut item = konnect_ipc::builders::pack_any(fp, FOOTPRINT_TYPE);
+                                if state.sends_units {
+                                    item.value.extend([0xaa, 0x01, 0x00]);
+                                }
+                                item
+                            })
                             .collect(),
                         ..Default::default()
                     },
@@ -617,7 +663,7 @@ pub(super) fn scene(held: Held) -> Scene {
             "kiapi.common.commands.SaveDocumentToString" => konnect_ipc::builders::pack_any(
                 &cc::SavedDocumentResponse {
                     document: Some(document.clone()),
-                    contents: state.saved.clone(),
+                    contents: state.board_text(),
                 },
                 "kiapi.common.commands.SavedDocumentResponse",
             ),
@@ -1706,3 +1752,6 @@ fn renaming_onto_a_reference_the_board_already_doubles_is_a_conflict() {
         refusals[0].detail
     );
 }
+
+#[path = "footprint_lock_tests.rs"]
+mod lock;

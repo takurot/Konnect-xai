@@ -500,6 +500,16 @@ class or units block (KiCad's API would delete those when writing the
 footprint back). Footprint-owned user texts such as a second `REF**` are not
 fields and cannot be edited with it.
 
+### Lock a footprint that must stay where it is
+
+`edit_component` with `locked: true` locks a placed footprint and `locked: false` unlocks
+it, on the open board or in the saved file. Lock connectors, mounting holes and other
+fixed parts before you run a placement planner, which then leaves them in place.
+`find_component` and `get_component_list` report `locked`. Ask the user before you unlock
+a footprint that you did not lock. The lock does not stop `move_component`,
+`rotate_component`, `flip_component`, `set_component_placements`, `align_components` or
+`delete_component`: check it yourself first.
+
 ### Read `owner` before deciding on a board-edge violation
 
 Every violation item carries `owner` and `ownership_status`. Read them before

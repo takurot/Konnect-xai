@@ -1078,9 +1078,10 @@ impl FootprintCourtyard {
 
 /// KiCad's lock state for a footprint, read from its **direct** children only.
 ///
-/// Two forms exist and both mean locked:
+/// Every form but an explicit `no` means locked, as KiCad's parser reads it:
 /// - `(locked yes)` — what KiCad 10 writes.
 /// - a bare `locked` token — the older inline form.
+/// - `(locked)` and `(locked true)`, which KiCad accepts but never writes.
 ///
 /// Depth matters more than it looks: `locked` appears tens of thousands of
 /// times across the installed demo boards, almost all of it on pads and
@@ -1094,8 +1095,7 @@ pub fn footprint_locked(fp: &SexpNode) -> bool {
             _ => {}
         }
         if child.head() == Some("locked") {
-            // `(locked yes)` locks; `(locked no)` is an explicit unlock.
-            return matches!(child.get(1).and_then(|n| n.as_str()), Some("yes"));
+            return !matches!(child.get(1).and_then(|n| n.as_str()), Some("no" | "false"));
         }
     }
     false
@@ -2630,12 +2630,23 @@ mod malformed_geometry_contract_tests {
         assert_eq!(scan.skipped, 0);
         assert_eq!(scan.items[0].reference.as_deref(), Some("R7"));
         assert!(scan.items[0].locked);
-        for lock in ["(locked no)", "(locked)"] {
+        // As `kicad-cli pcb upgrade` 10.0.8 reads each form.
+        for (lock, locked) in [
+            ("(locked yes)", true),
+            ("(locked true)", true),
+            ("(locked)", true),
+            ("(locked no)", false),
+            ("(locked false)", false),
+        ] {
             let board = parse_sexp(&format!(
                 "(kicad_pcb (footprint \"F\" {lock} (at 3 4) (layer \"F.Cu\")))"
             ))
             .unwrap();
-            assert!(!footprint_courtyards(&board).items[0].locked);
+            assert_eq!(
+                footprint_courtyards(&board).items[0].locked,
+                locked,
+                "{lock}"
+            );
         }
     }
 }

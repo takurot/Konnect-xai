@@ -577,3 +577,207 @@ fn trace_filters_of_the_wrong_type_are_invalid_arguments() {
             .unwrap();
     assert_eq!((net.as_deref(), layer), (Some("A"), None));
 }
+
+// ─── edit_component `locked` on a closed board ──────────────────────────────
+
+const R1_NAME: &str = "(footprint \"Resistor_SMD:R_0402\"";
+
+/// The board with `clause` right after the library name of R1.
+fn with_r1_clause(board: &str, clause: &str) -> String {
+    board.replacen(R1_NAME, &format!("{R1_NAME}{clause}"), 1)
+}
+
+async fn set_lock(scene: &Scene, reference: &str, locked: bool) -> Value {
+    scene
+        .body(
+            "edit_component",
+            json!({ "reference": reference, "locked": locked }),
+        )
+        .await
+}
+
+#[tokio::test]
+async fn a_lock_adds_one_clause_and_an_unlock_gives_back_the_bytes() {
+    for eol in ["\n", "\r\n"] {
+        let scene = Scene::closed().await;
+        let before = scene.saved().replace("\r\n", "\n").replace('\n', eol);
+        std::fs::write(&scene.board, &before).unwrap();
+
+        let body = set_lock(&scene, "R1", true).await;
+        assert_eq!(body["source"], json!("file"), "{body}");
+        assert_eq!(
+            (&body["reference"], &body["locked"], &body["changed"]),
+            (&json!("R1"), &json!(true), &json!(true))
+        );
+        assert!(body["warning"].is_string() && !body["fallback_reason"].is_null());
+        assert_eq!(
+            scene.saved(),
+            with_r1_clause(&before, &format!("{eol}\t\t(locked yes)"))
+        );
+
+        let body = set_lock(&scene, "R1", false).await;
+        assert_eq!(
+            (&body["locked"], &body["changed"]),
+            (&json!(false), &json!(true))
+        );
+        assert_eq!(scene.saved(), before);
+    }
+}
+
+#[tokio::test]
+async fn a_repeated_lock_or_unlock_writes_nothing() {
+    let scene = Scene::closed().await;
+    for locked in [false, true] {
+        set_lock(&scene, "R2", locked).await;
+        let once = std::fs::metadata(&scene.board).unwrap().modified().unwrap();
+        let again = set_lock(&scene, "R2", locked).await;
+        assert_eq!(
+            (&again["locked"], &again["changed"]),
+            (&json!(locked), &json!(false))
+        );
+        assert_eq!(
+            std::fs::metadata(&scene.board).unwrap().modified().unwrap(),
+            once
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_footprint_readers_report_the_saved_lock() {
+    let scene = Scene::closed().await;
+    set_lock(&scene, "R2", true).await;
+    let listed = scene.body("get_component_list", json!({})).await;
+    assert_eq!(listed["components"][0]["locked"], json!(false), "{listed}");
+    assert_eq!(listed["components"][1]["locked"], json!(true), "{listed}");
+    for tool in ["find_component", "edit_component"] {
+        let found = scene.body(tool, json!({ "reference": "R2" })).await;
+        assert_eq!(found["locked"], json!(true), "{tool}: {found}");
+    }
+}
+
+/// Every lock form `kicad-cli pcb upgrade` 10.0.8 reads as locked.
+#[tokio::test]
+async fn an_unlock_removes_every_form_of_the_lock() {
+    let scene = Scene::closed().await;
+    let unlocked = scene.saved();
+    for form in [
+        "\n\t\t(locked yes)",
+        " locked",
+        "\n\t\t(locked)",
+        "\n\t\t(locked true)",
+        " locked\n\t\t(locked yes)",
+    ] {
+        std::fs::write(&scene.board, with_r1_clause(&unlocked, form)).unwrap();
+        let body = set_lock(&scene, "R1", false).await;
+        assert_eq!(body["changed"], json!(true), "{form}: {body}");
+        assert_eq!(scene.saved(), unlocked, "{form}");
+    }
+}
+
+#[tokio::test]
+async fn a_lock_replaces_an_explicit_unlock() {
+    let scene = Scene::closed().await;
+    let plain = scene.saved();
+    std::fs::write(&scene.board, with_r1_clause(&plain, "\n\t\t(locked no)")).unwrap();
+    set_lock(&scene, "R1", true).await;
+    assert_eq!(scene.saved(), with_r1_clause(&plain, "\n\t\t(locked yes)"));
+}
+
+/// Footprint locks became `(locked yes)` in format 20231212.
+#[tokio::test]
+async fn a_lock_takes_the_form_of_the_board_format() {
+    for (version, clause) in [
+        ("20221018", " locked"),
+        ("20231014", " locked"),
+        ("20231212", "\n\t\t(locked yes)"),
+    ] {
+        let scene = Scene::closed().await;
+        let saved = scene.saved();
+        let start = saved.find("(version ").unwrap() + "(version ".len();
+        let end = start + saved[start..].find(')').unwrap();
+        let board = format!("{}{version}{}", &saved[..start], &saved[end..]);
+        std::fs::write(&scene.board, &board).unwrap();
+        set_lock(&scene, "R1", true).await;
+        assert_eq!(scene.saved(), with_r1_clause(&board, clause), "{version}");
+    }
+}
+
+/// The word `locked` in a name, a property or a child is not the footprint's lock.
+#[tokio::test]
+async fn only_the_footprints_own_lock_is_touched() {
+    let scene = Scene::closed().await;
+    let name = "(footprint \"Lib:a (locked yes) locked\"";
+    let board = scene.saved().replacen(R1_NAME, name, 1).replacen(
+        "(property \"Value\" \"10k\"",
+        "(property \"Value\" \"locked\" (locked yes)",
+        1,
+    );
+    assert_ne!(board, scene.saved());
+    std::fs::write(&scene.board, &board).unwrap();
+
+    let same = set_lock(&scene, "R1", false).await;
+    assert_eq!(same["changed"], json!(false), "{same}");
+    set_lock(&scene, "R1", true).await;
+    assert_eq!(
+        scene.saved(),
+        board.replacen(name, &format!("{name}\n\t\t(locked yes)"), 1)
+    );
+    set_lock(&scene, "R1", false).await;
+    assert_eq!(scene.saved(), board);
+}
+
+#[tokio::test]
+async fn bad_lock_requests_are_refused_without_writing() {
+    let scene = Scene::closed().await;
+    let before = scene.saved();
+    for (arguments, field) in [
+        (json!({ "reference": "R1", "locked": "yes" }), "locked"),
+        (
+            json!({ "reference": "R1", "locked": true, "value": "1k" }),
+            "locked",
+        ),
+        (json!({ "reference": "R9", "locked": true }), "R9"),
+    ] {
+        let result = scene.call("edit_component", arguments.clone()).await;
+        assert!(result.is_error, "{arguments}: {}", text(&result));
+        assert_eq!(
+            error_kind(&result).as_deref(),
+            Some("invalid_argument"),
+            "{arguments}"
+        );
+        assert!(text(&result).contains(field), "{}", text(&result));
+        assert_eq!(scene.saved(), before);
+    }
+
+    std::fs::write(&scene.board, duplicate_r1(&before)).unwrap();
+    let doubled = scene.saved();
+    let result = scene
+        .call(
+            "edit_component",
+            json!({ "reference": "R1", "locked": true }),
+        )
+        .await;
+    assert_eq!(error_kind(&result).as_deref(), Some("invalid_argument"));
+    assert_eq!(scene.saved(), doubled);
+}
+
+#[tokio::test]
+async fn a_lock_is_refused_while_an_editor_lock_file_is_present() {
+    let scene = Scene::closed().await;
+    let before = scene.saved();
+    let lock = konnect_sexp::writer::kicad_editor_lock_path(&scene.board).unwrap();
+    std::fs::write(&lock, "{}").unwrap();
+    let result = scene
+        .call(
+            "edit_component",
+            json!({ "reference": "R1", "locked": true }),
+        )
+        .await;
+    assert_eq!(
+        error_kind(&result).as_deref(),
+        Some("unsafe_file_fallback"),
+        "{}",
+        text(&result)
+    );
+    assert_eq!(scene.saved(), before);
+}

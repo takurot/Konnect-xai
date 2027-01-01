@@ -139,6 +139,57 @@ fn pad_geometry(pad: &kiapi::board::types::Pad) -> PadGeometry {
     }
 }
 
+/// The summary of a footprint that the board readers report.
+pub fn footprint_summary(fp: &kiapi::board::types::FootprintInstance) -> IpcFootprint {
+    let pos = fp.position.as_ref();
+    let ref_text = fp
+        .reference_field
+        .as_ref()
+        .and_then(|f| f.text.as_ref())
+        .and_then(|bt| bt.text.as_ref())
+        .map(|t| t.text.clone())
+        .unwrap_or_default();
+    let val_text = fp
+        .value_field
+        .as_ref()
+        .and_then(|f| f.text.as_ref())
+        .and_then(|bt| bt.text.as_ref())
+        .map(|t| t.text.clone())
+        .unwrap_or_default();
+    let lib_id = fp
+        .definition
+        .as_ref()
+        .and_then(|d| d.id.as_ref())
+        .map(|id| format!("{}:{}", id.library_nickname, id.entry_name))
+        .unwrap_or_default();
+    IpcFootprint {
+        reference: ref_text,
+        value: val_text,
+        footprint: lib_id,
+        position: IpcVector2 {
+            x: pos.map(|p| nm_to_mm(p.x_nm)).unwrap_or(0.0),
+            y: pos.map(|p| nm_to_mm(p.y_nm)).unwrap_or(0.0),
+        },
+        rotation: fp
+            .orientation
+            .as_ref()
+            .map(|a| a.value_degrees)
+            .unwrap_or(0.0),
+        layer: layer_enum_to_name(fp.layer).to_string(),
+        locked: footprint_lock(fp),
+    }
+}
+
+/// The footprint's own lock, or `None` when KiCad sent no lock state.
+fn footprint_lock(fp: &kiapi::board::types::FootprintInstance) -> Option<bool> {
+    use kiapi::common::types::LockedState;
+    match LockedState::try_from(fp.locked) {
+        Ok(LockedState::LsLocked) => Some(true),
+        Ok(LockedState::LsUnlocked) => Some(false),
+        _ => None,
+    }
+}
+
 /// Map a BoardLayer enum integer back to a KiCAD layer name string.
 fn layer_enum_to_name(layer: i32) -> &'static str {
     kiapi::board::types::BoardLayer::try_from(layer)
@@ -2235,42 +2286,7 @@ impl KiCadIpcClient {
         let mut footprints = Vec::new();
         for item in &items {
             if let Ok(fp) = kiapi::board::types::FootprintInstance::decode(item.value.as_slice()) {
-                let pos = fp.position.as_ref();
-                let ref_text = fp
-                    .reference_field
-                    .as_ref()
-                    .and_then(|f| f.text.as_ref())
-                    .and_then(|bt| bt.text.as_ref())
-                    .map(|t| t.text.clone())
-                    .unwrap_or_default();
-                let val_text = fp
-                    .value_field
-                    .as_ref()
-                    .and_then(|f| f.text.as_ref())
-                    .and_then(|bt| bt.text.as_ref())
-                    .map(|t| t.text.clone())
-                    .unwrap_or_default();
-                let lib_id = fp
-                    .definition
-                    .as_ref()
-                    .and_then(|d| d.id.as_ref())
-                    .map(|id| format!("{}:{}", id.library_nickname, id.entry_name))
-                    .unwrap_or_default();
-                footprints.push(IpcFootprint {
-                    reference: ref_text,
-                    value: val_text,
-                    footprint: lib_id,
-                    position: IpcVector2 {
-                        x: pos.map(|p| nm_to_mm(p.x_nm)).unwrap_or(0.0),
-                        y: pos.map(|p| nm_to_mm(p.y_nm)).unwrap_or(0.0),
-                    },
-                    rotation: fp
-                        .orientation
-                        .as_ref()
-                        .map(|a| a.value_degrees)
-                        .unwrap_or(0.0),
-                    layer: layer_enum_to_name(fp.layer).to_string(),
-                });
+                footprints.push(footprint_summary(&fp));
             }
         }
         Ok(footprints)

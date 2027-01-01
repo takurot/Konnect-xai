@@ -618,7 +618,8 @@ fn plan_edits(
         if footprint.locked == kiapi::common::types::LockedState::LsLocked as i32 {
             refusals.push(refuse(
                 "locked",
-                "the footprint is locked; unlock it in KiCad first".into(),
+                "the footprint is locked; unlock it with edit_component 'locked': false first"
+                    .into(),
             ));
             ok = false;
         }
@@ -904,6 +905,12 @@ fn with_board_only_warning(
 pub(crate) fn field_edit_loss_diagnostics(
     source: &str,
 ) -> anyhow::Result<BTreeMap<String, String>> {
+    loss_diagnostics(source, &["component_classes", "units"])
+}
+
+/// [`field_edit_loss_diagnostics`], with the direct children that the write
+/// drops given by name.
+fn loss_diagnostics(source: &str, dropped: &[&str]) -> anyhow::Result<BTreeMap<String, String>> {
     use konnect_sexp::SexpNode;
     let root = konnect_sexp::parse_sexp(source)
         .map_err(|e| anyhow::anyhow!("live PCB snapshot could not be parsed: {e}"))?;
@@ -929,11 +936,7 @@ pub(crate) fn field_edit_loss_diagnostics(
         let clause = children
             .iter()
             .skip(2)
-            .find_map(|child| {
-                child
-                    .head()
-                    .filter(|h| matches!(*h, "component_classes" | "units"))
-            })
+            .find_map(|child| child.head().filter(|h| dropped.contains(h)))
             .or_else(|| children.iter().skip(2).find_map(nested));
         if let Some(clause) = clause {
             blocked.insert(
@@ -1001,6 +1004,23 @@ fn file_difference(
     after: &str,
     edited: &BTreeMap<String, Vec<String>>,
 ) -> Option<String> {
+    clause_difference(before, after, edited.keys(), |id, clause| {
+        clause.head() == Some("property")
+            && clause
+                .get(1)
+                .and_then(konnect_sexp::SexpNode::as_str)
+                .is_some_and(|name| edited[id].iter().any(|f| f == name))
+    })
+}
+
+/// [`file_difference`] for the footprints `ids`, leaving out the clauses that
+/// `is_edited` names.
+fn clause_difference<'i>(
+    before: &str,
+    after: &str,
+    ids: impl IntoIterator<Item = &'i String>,
+    is_edited: impl Fn(&str, &konnect_sexp::SexpNode) -> bool,
+) -> Option<String> {
     use konnect_sexp::SexpNode;
     let parse = |source: &str| {
         konnect_sexp::parse_sexp(source)
@@ -1015,27 +1035,22 @@ fn file_difference(
             .into_iter()
             .find(|fp| fp.find_str("uuid").or_else(|| fp.find_str("tstamp")) == Some(id))
     }
-    fn kept<'a>(footprint: &'a SexpNode, fields: &[String]) -> Vec<&'a SexpNode> {
+    let kept = |footprint: &SexpNode, id: &str| -> Vec<SexpNode> {
         footprint
             .children()
             .unwrap_or_default()
             .iter()
-            .filter(|clause| {
-                !(clause.head() == Some("property")
-                    && clause
-                        .get(1)
-                        .and_then(SexpNode::as_str)
-                        .is_some_and(|name| fields.iter().any(|f| f == name)))
-            })
+            .filter(|clause| !is_edited(id, clause))
+            .cloned()
             .collect()
-    }
-    for (id, fields) in edited {
+    };
+    for id in ids {
         let (Some(was), Some(is)) = (by_id(&before, id), by_id(&after, id)) else {
             return Some(format!(
                 "footprint {id} is missing from the saved board text"
             ));
         };
-        let (was, is) = (kept(was, fields), kept(is, fields));
+        let (was, is) = (kept(was, id), kept(is, id));
         if was.len() != is.len() {
             return Some(format!(
                 "footprint {id} has {} clauses in the saved board text, {} before",
@@ -1128,6 +1143,21 @@ impl std::fmt::Display for FieldEditStale {
 
 impl std::error::Error for FieldEditStale {}
 
+/// The stale footprint behind a failed commit, unless the commit's own outcome
+/// is in doubt, which outranks it.
+fn stale_reason(error: &anyhow::Error) -> Option<String> {
+    let uncertain = error
+        .downcast_ref::<konnect_ipc::client::IpcOutcomeUnknown>()
+        .is_some()
+        || error
+            .downcast_ref::<konnect_ipc::client::IpcBatchRecovered>()
+            .is_some();
+    (!uncertain)
+        .then(|| error.downcast_ref::<FieldEditStale>())
+        .flatten()
+        .map(FieldEditStale::to_string)
+}
+
 enum LiveOutcome {
     Unsupported {
         capability: &'static str,
@@ -1218,18 +1248,10 @@ fn run_live(
     let before = match committed {
         Ok(before) => before,
         Err(error) => {
-            let uncertain = error
-                .downcast_ref::<konnect_ipc::client::IpcOutcomeUnknown>()
-                .is_some()
-                || error
-                    .downcast_ref::<konnect_ipc::client::IpcBatchRecovered>()
-                    .is_some();
-            if !uncertain {
-                if let Some(stale) = error.downcast_ref::<FieldEditStale>() {
-                    return Ok(LiveOutcome::Stale(stale.to_string()));
-                }
+            return match stale_reason(&error) {
+                Some(reason) => Ok(LiveOutcome::Stale(reason)),
+                None => Err(error),
             }
-            return Err(error);
         }
     };
 
@@ -1296,11 +1318,24 @@ fn commit_edits(
             .put(target, plan.after.clone())
             .map_err(|reason| stale(&reason))?;
     }
-    let ids: Vec<String> = sent.keys().cloned().collect();
     let items = sent
-        .values()
-        .map(|fp| konnect_ipc::builders::pack_any(fp, FOOTPRINT_TYPE))
+        .iter()
+        .map(|(id, fp)| {
+            let item = konnect_ipc::builders::pack_any(fp, FOOTPRINT_TYPE);
+            (id.clone(), item)
+        })
         .collect();
+    send_footprints(client, document, items)?;
+    Ok(before)
+}
+
+/// Send every footprint of `sent` (by KIID) in one `UpdateItems`.
+fn send_footprints(
+    client: &konnect_ipc::KiCadIpcClient,
+    document: &kiapi::common::types::DocumentSpecifier,
+    sent: BTreeMap<String, prost_types::Any>,
+) -> anyhow::Result<()> {
+    let (ids, items): (Vec<String>, Vec<_>) = sent.into_iter().unzip();
     let returned = client.update_items_in_returning(document.clone(), items)?;
     for (id, item) in ids.iter().zip(returned) {
         let item = item.ok_or_else(|| {
@@ -1314,7 +1349,7 @@ fn commit_edits(
             kiid_of(&echoed)
         );
     }
-    Ok(before)
+    Ok(())
 }
 
 fn verify_commit(
@@ -1593,6 +1628,8 @@ fn run_file(
 
 #[path = "footprint_fields_file.rs"]
 mod file;
+#[path = "footprint_lock.rs"]
+pub(super) mod lock;
 
 #[cfg(test)]
 #[path = "footprint_fields_tests.rs"]
