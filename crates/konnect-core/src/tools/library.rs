@@ -305,13 +305,14 @@ pub fn tools() -> Vec<ToolDef> {
         ),
         tool!(
             "edit_library_symbol",
-            "Set, remove or rename properties of an existing symbol in a .kicad_sym library: \
-             footprint, datasheet, description, keywords, footprint filters and user fields. \
+            "Set, remove or rename properties of an existing symbol in a .kicad_sym library \
+             (footprint, datasheet, description, keywords, footprint filters and user fields), \
+             and edit its pins: number, name, type, style, position, length and visibility. \
              Everything in one call is checked first and written together, or nothing is. \
              Only the named symbol changes. A symbol that extends another shows its parent's \
              value where it has none of its own: removing or renaming a field it only inherits \
              is refused with plan_blocked (not_own_field), and setting one gives it its own \
-             copy. Repeating a call writes nothing. Parts already on a schematic do not change: \
+             copy. Its pins are its parent's, and are edited there (not_own_pins). Repeating a call writes nothing. Parts already on a schematic do not change: \
              update_symbols_from_library refreshes their definition, and \
              edit_schematic_component sets their fields.",
             symbol_edit::schema(),
@@ -4229,11 +4230,17 @@ mod library_symbol_tests;
 
 #[path = "library_symbol_edit.rs"]
 mod symbol_edit;
+#[path = "library_symbol_pins.rs"]
+mod symbol_pins;
 use symbol_edit::handle_edit_library_symbol;
 
 #[cfg(test)]
 #[path = "library_symbol_edit_tests.rs"]
 mod library_symbol_edit_tests;
+
+#[cfg(test)]
+#[path = "library_symbol_pins_tests.rs"]
+mod library_symbol_pins_tests;
 
 #[cfg(test)]
 #[path = "library_keepout_tests.rs"]

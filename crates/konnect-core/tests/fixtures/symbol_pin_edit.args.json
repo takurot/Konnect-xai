@@ -1,0 +1,22 @@
+[
+  {
+    "symbol_name": "Dual",
+    "properties": {"fields": {"LCSC": "C7950"}},
+    "pins": [
+      {"number": "8", "unit": 2, "set": {"hide": true}},
+      {"number": "4", "unit": 2, "set": {"hide": true}},
+      {"number": "1", "set": {"number": "14", "name": "OUT A", "type": "tri_state"}},
+      {"number": "2", "set": {"style": "inverted", "y": -3.81}},
+      {"number": "3", "set": {"name": "~{RST} \"(at 1 2)\" a\\b", "x": -10.16, "length": 5.08}},
+      {"number": "7", "set": {"x": 10.16, "length": 5.08}},
+      {"number": "5", "set": {"name": "~"}}
+    ]
+  },
+  {
+    "symbol_name": "Solo",
+    "pins": [
+      {"number": "1", "set": {"number": "5", "x": 10.16}},
+      {"number": "2", "set": {"number": "4", "hide": true}}
+    ]
+  }
+]
