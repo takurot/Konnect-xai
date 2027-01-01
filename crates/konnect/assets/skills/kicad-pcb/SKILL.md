@@ -62,7 +62,7 @@ load_toolset('pcb_routing')      # traces, vias, differential pairs
 load_toolset('sch_export')       # update PCB from the saved schematic hierarchy
 ```
 
-Zones (`pcb_board`: add_zone; `pcb_routing`: add_copper_pour), component/net queries (`pcb_components`: find_component, get_component_list; `pcb_board`: get_board_info), and bulk placement (`pcb_components`: place_component_array, align_components, duplicate_component) are already covered by the toolsets loaded above.
+Zones (`pcb_board`: add_zone, list_zones, delete_zone; `pcb_routing`: add_copper_pour), component/net queries (`pcb_components`: find_component, get_component_list; `pcb_board`: get_board_info), and bulk placement (`pcb_components`: place_component_array, align_components, duplicate_component) are already covered by the toolsets loaded above.
 
 Load additional toolsets as needed:
 
@@ -372,6 +372,21 @@ add_zone(board, net_name, layer, points, clearance?, min_width?,
   numeric `x`/`y`, and a self-intersecting or zero-area outline. In file mode
   on a KiCad 10 board the net must already be carried by a pad, track or via;
   a name only another zone uses is refused too.
+
+### list_zones, delete_zone
+
+```
+list_zones(board, board_source?)
+delete_zone(board, uuid, expected_zone_revision)
+```
+
+- Deletes one zone or rule area (keepout). Take `uuid` and `revision` from
+  `list_zones`; names are optional and not unique.
+- When the call is refused as stale, list again and check that the zone is still the one you mean.
+- Locked zones and zones in a locked group are refused. Ask the user to unlock
+  them in KiCad.
+- To rebuild a pour, delete it and then call `add_zone`. Other zones are not
+  refilled by a deletion, so call `refill_zones` and run DRC.
 
 ### refill_zones
 
