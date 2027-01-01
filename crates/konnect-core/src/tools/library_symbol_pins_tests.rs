@@ -318,17 +318,30 @@ async fn a_number_another_pin_of_the_unit_has_is_refused() {
 /// A second call would swap the numbers back.
 #[tokio::test]
 async fn swapping_two_numbers_is_refused_with_a_repeatable_way() {
-    for source in [LIB.to_string(), with(&[("jumpers no", "jumpers yes")])] {
+    let in_unit = json!([
+        {"number": "4", "unit": 1, "set": {"number": "8"}},
+        {"number": "8", "unit": 1, "set": {"number": "4"}}
+    ]);
+    let across_units = json!([
+        {"number": "5", "set": {"number": "9"}},
+        {"number": "9", "set": {"number": "5"}}
+    ]);
+    // Pin 5 is numbered 8 as well, and only the names tell the two apart.
+    let selected_names = json!([
+        {"number": "8", "name": "IN2", "set": {"name": "VCC"}},
+        {"number": "8", "name": "VCC", "unit": 2, "set": {"name": "IN2"}}
+    ]);
+    for (source, pins) in [
+        (LIB.to_string(), in_unit.clone()),
+        (with(&[("jumpers no", "jumpers yes")]), in_unit),
+        (LIB.to_string(), across_units),
+        (
+            with(&[("(number \"5\")", "(number \"8\")")]),
+            selected_names,
+        ),
+    ] {
         let library = Library::new(&source);
-        let reasons = library
-            .blocked(
-                "Dual",
-                json!({"pins": [
-                    {"number": "4", "unit": 1, "set": {"number": "8"}},
-                    {"number": "8", "unit": 1, "set": {"number": "4"}}
-                ]}),
-            )
-            .await;
+        let reasons = library.blocked("Dual", json!({ "pins": pins })).await;
         assert_eq!(reasons.len(), 2, "{reasons:?}");
         assert!(reasons[0].contains("swap"), "{reasons:?}");
     }
@@ -446,6 +459,14 @@ async fn one_pin_named_by_two_edits_is_refused() {
         reason.contains("pins[0]") && reason.contains("pins[1]"),
         "{reason}"
     );
+    // A selector that finds nothing does not shift the others.
+    let pins = json!([
+        {"number": "77", "set": {"name": "A"}},
+        {"number": "5", "set": {"name": "A"}},
+        {"number": "5", "set": {"name": "B"}}
+    ]);
+    let reasons = library.blocked("Dual", json!({ "pins": pins })).await;
+    assert!(reasons[1].starts_with("pins[1] and pins[2]"), "{reasons:?}");
 }
 
 /// KiCad would not load it, or takes the last of two clauses.

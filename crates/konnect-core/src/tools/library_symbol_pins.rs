@@ -398,7 +398,7 @@ impl PinEdit {
     }
 
     fn selects(&self, pin: &Pin) -> bool {
-        self.number == pin.number && self.is_within(pin) && self.has_name(&self.name, pin)
+        self.number == pin.number && self.is_within(pin) && self.has_name(self.name.as_deref(), pin)
     }
 
     fn is_within(&self, pin: &Pin) -> bool {
@@ -406,17 +406,17 @@ impl PinEdit {
             && self.body_style.is_none_or(|style| style == pin.body_style)
     }
 
-    fn has_name(&self, name: &Option<String>, pin: &Pin) -> bool {
-        name.as_ref().is_none_or(|name| *name == pin.name)
+    fn has_name(&self, name: Option<&str>, pin: &Pin) -> bool {
+        name.is_none_or(|name| name == pin.name)
     }
 
     /// Whether `pin` is what an earlier run of this edit left.
     fn is_done_on(&self, pin: &Pin) -> bool {
         let number = self.change.number.as_ref().unwrap_or(&self.number);
-        let name = self.change.name.as_ref().or(self.name.as_ref()).cloned();
+        let name = self.change.name.as_deref().or(self.name.as_deref());
         *number == pin.number
             && self.is_within(pin)
-            && self.has_name(&name, pin)
+            && self.has_name(name, pin)
             && self.change.applied_to(pin) == *pin
     }
 
@@ -545,17 +545,20 @@ impl PinPlan {
             ]);
         };
         let mut reasons = Vec::new();
-        let mut targets: Vec<usize> = Vec::new();
+        let mut targets: Vec<Option<usize>> = Vec::new();
         let mut after = before.clone();
         for (index, edit) in edits.iter().enumerate() {
             match edit.target(&before) {
-                Err(reason) => reasons.push(format!("pins[{index}]: {reason}")),
+                Err(reason) => {
+                    reasons.push(format!("pins[{index}]: {reason}"));
+                    targets.push(None);
+                }
                 Ok(target) => {
-                    if let Some(first) = targets.iter().position(|other| *other == target) {
+                    if let Some(first) = targets.iter().position(|other| *other == Some(target)) {
                         let pin = before[target].label();
                         reasons.push(format!("pins[{first}] and pins[{index}] both edit {pin}"));
                     }
-                    targets.push(target);
+                    targets.push(Some(target));
                     after[target] = edit.change.applied_to(&before[target]);
                 }
             }
@@ -563,6 +566,7 @@ impl PinPlan {
         // Without every target, `after` is not what the call asks for.
         if reasons.is_empty() {
             reasons = taken_numbers(symbol, &before, &after);
+            reasons.extend(unrepeatable(edits, &after));
         }
         if !reasons.is_empty() {
             return Err(reasons);
@@ -584,7 +588,7 @@ impl PinPlan {
         Ok(Self {
             edits: planned,
             before,
-            targets,
+            targets: targets.into_iter().flatten().collect(),
             expected: after.into_iter().map(Some).collect(),
         })
     }
@@ -658,31 +662,43 @@ pub(super) struct PinReport {
     pub(super) moved: Vec<String>,
 }
 
-/// Why new numbers in `after` cannot be given. A number another edited pin
-/// gives up counts as taken, or a repeated call would swap the two again.
+/// Why new numbers in `after` cannot be given.
 fn taken_numbers(symbol: &SexpNode, before: &[Pin], after: &[Pin]) -> Vec<String> {
-    let jumpers = symbol.find_str("duplicate_pin_numbers_are_jumpers") == Some("yes");
-    let renumbered = |index: usize| before[index].number != after[index].number;
-    let mut reasons = Vec::new();
-    for index in (0..after.len()).filter(|&index| renumbered(index)) {
-        let (old, new) = (&before[index], &after[index]);
-        let mut others =
-            (0..after.len()).filter(|&other| other != index && after[other].is_drawn_with(new));
-        let taken = others.find_map(|other| {
-            let given_up = renumbered(other) && before[other].number == new.number;
-            let held = !jumpers && after[other].number == new.number;
-            (given_up || held).then_some(given_up)
-        });
-        let advice = match taken {
-            None => continue,
-            Some(true) => "which this call renumbers as well; to swap two pins, swap their names and types instead",
-            Some(false) => "and the symbol does not allow a number twice",
-        };
-        reasons.push(format!(
-            "{} cannot become '{}': another pin drawn with it has that number, {advice}",
-            old.label(),
-            new.number
-        ));
+    if symbol.find_str("duplicate_pin_numbers_are_jumpers") == Some("yes") {
+        return Vec::new();
     }
-    reasons
+    let taken = |index: &usize| {
+        let (old, new) = (&before[*index], &after[*index]);
+        let mut others = (0..after.len()).filter(|other| other != index);
+        old.number != new.number
+            && others
+                .any(|other| after[other].number == new.number && after[other].is_drawn_with(new))
+    };
+    let reason = |index: usize| {
+        format!(
+            "{} cannot become '{}': another pin drawn with it has that number, and the symbol \
+             does not allow a number twice",
+            before[index].label(),
+            after[index].number
+        )
+    };
+    (0..after.len()).filter(taken).map(reason).collect()
+}
+
+/// Why `edits` would change `after`, their own result, once more: a repeated
+/// swap undoes the first one.
+fn unrepeatable(edits: &[PinEdit], after: &[Pin]) -> Vec<String> {
+    let edits = edits.iter().enumerate();
+    let again = edits.filter_map(|(index, edit)| {
+        let pin = &after[edit.target(after).ok()?];
+        (edit.change.applied_to(pin) != *pin).then(|| {
+            format!(
+                "pins[{index}] would change {} as well if this call were repeated. To swap two \
+                 pins, swap their names and types and select both by number and unit; otherwise \
+                 use separate calls",
+                pin.label()
+            )
+        })
+    });
+    again.collect()
 }

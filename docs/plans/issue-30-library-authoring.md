@@ -737,8 +737,9 @@ their own worktree. Sizes count production and test lines together.
     and the name are needed because stock libraries have symbols with two body
     styles, and eight pins whose number repeats within a unit by mistake.
   - Renumbering checks the pins KiCad draws together: unit 0 and body style 0
-    count with every other. Two pins cannot swap numbers in one call, because
-    the repeated call would swap them back.
+    count with every other.
+  - The plan is replayed on its own result, and a call that would change it again
+    is refused. That covers swapping two numbers, also across units.
   - A repeated renumber finds its old number gone. It changes nothing when one
     pin already has every value the call sets, and is refused otherwise.
   - KiCad 10.0.8 reads a space in a pin name or number as `_`, rounds lengths to

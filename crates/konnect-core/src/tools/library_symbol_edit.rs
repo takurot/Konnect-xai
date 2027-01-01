@@ -36,7 +36,7 @@ const LEGACY_DESCRIPTION: &str = "ki_description";
 const KICAD_10_FORMAT: f64 = 20251024.0;
 
 const PLACED_SYMBOLS: &str = "Parts already on a schematic did not change. update_symbols_from_library refreshes their definition, and edit_schematic_component sets their fields.";
-const MOVED_PINS: &str = "Wires attach at pin positions, so update_symbols_from_library refuses this symbol unless allow_pin_moves is true; reconnect the moved_pins afterwards.";
+const MOVED_PINS: &str = "Wires attach at pin positions, so update_symbols_from_library refuses a symbol whose pins moved unless allow_pin_moves is true. Reconnect the moved_pins afterwards.";
 
 pub(super) fn schema() -> Value {
     json!({
@@ -246,8 +246,10 @@ impl SymbolEditPlan {
                     .collect()
             })
             .unwrap_or_default();
-        let derived: Vec<Value> = descendants_of(library, &self.symbol)
-            .into_iter()
+        let descendants = descendants_of(library, &self.symbol);
+        let derived: Vec<Value> = descendants
+            .iter()
+            .copied()
             .filter_map(|derived| {
                 let own = changed
                     .iter()
@@ -257,8 +259,10 @@ impl SymbolEditPlan {
             })
             .collect();
         let pins = self.pins.report(symbol);
-        let sharing = descendants_of(library, &self.symbol).into_iter();
-        let sharing = sharing.filter(|_| !pins.changed.is_empty());
+        let sharing = descendants
+            .iter()
+            .copied()
+            .filter(|_| !pins.changed.is_empty());
         let placed = match pins.moved.is_empty() {
             true => PLACED_SYMBOLS.to_owned(),
             false => format!("{PLACED_SYMBOLS} {MOVED_PINS}"),

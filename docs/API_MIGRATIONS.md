@@ -16,8 +16,9 @@ where the number repeats. Its `set` holds any of `number`, `name`, `type`, `styl
 - A symbol that extends another is refused with a reason that starts with
   `not_own_pins`, which names the symbol to edit.
 - A number that another pin drawn with this one has is refused, unless the symbol
-  allows duplicate numbers as jumpers. Two pins cannot swap numbers in one call, since
-  repeating it would swap them back. Swap their names and types instead.
+  allows duplicate numbers as jumpers.
+- A call that would change the pins again when repeated is refused, such as one that
+  swaps the numbers of two pins. Swap their names and types instead.
 - KiCad reads a space in a pin name or number as `_`, and stores lengths to 0.0001 mm.
   The tool writes and reports those values. `~` or an empty name leaves a pin unnamed.
 - `x` and `y` are written as given, and the body does not follow.

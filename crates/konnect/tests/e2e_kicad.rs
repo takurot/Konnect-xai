@@ -1075,7 +1075,8 @@ fn edited_symbol_pins_survive_kicad_upgrade_and_erc() {
     for mut args in serde_json::from_slice::<Vec<Value>>(&edits).unwrap() {
         args["library_path"] = json!(library);
         let response = body(&mcp.tool("edit_library_symbol", args));
-        assert_ne!(response["moved_pins"], json!([]), "{response}");
+        let moved = response["moved_pins"].as_array().unwrap();
+        assert!(!moved.is_empty(), "{response}");
     }
     let output = area.path().join("Up.kicad_sym");
     let result = Command::new(&kicad_cli)
