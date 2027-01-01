@@ -603,14 +603,6 @@ async fn handle_batch_connect_to_net(
             None => crate::tools::sch_wiring::insert_before_close(&content, &inserts)?,
         };
         let staged_tree = konnect_sexp::parse_sexp(&staged_source)?;
-        if let Err(refusal) =
-            check_endpoint_name(&staged_tree, (px, py), &net_name, label_kind, allow)
-        {
-            let failure = ItemFailure::from_result(index, &refusal);
-            errors.push(failure.message.clone());
-            result.failures.push(failure);
-            continue;
-        }
         if let Err(refusal) = check_route(
             &staged_tree,
             &[((px, py), (lx, ly))],
@@ -619,6 +611,14 @@ async fn handle_batch_connect_to_net(
             allow,
         ) {
             return Ok(result.refuse(&refusal, Some(index), &sch_path));
+        }
+        if let Err(refusal) =
+            check_endpoint_name(&staged_tree, (px, py), &net_name, label_kind, allow)
+        {
+            let failure = ItemFailure::from_result(index, &refusal);
+            errors.push(failure.message.clone());
+            result.failures.push(failure);
+            continue;
         }
 
         // Symbols stack several pins on one endpoint; a label each renders as

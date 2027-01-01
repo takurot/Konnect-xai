@@ -257,3 +257,22 @@ async fn allow_join_gives_a_named_pin_a_second_name() {
     assert_eq!(body["outcome"]["status"], "complete", "{body}");
     assert!(saved_labels(&path).contains(&label("SDA", 0., 0.)));
 }
+
+#[tokio::test]
+async fn a_named_pin_whose_stub_crosses_a_foreign_pin_refuses_the_whole_batch() {
+    let (_directory, path, content) = fixture(&[("R1", 0., 0.), ("C1", 5., 0.), ("R3", 40., 0.)]);
+    let before = format!(
+        "{}(wire (pts (xy 0 0) (xy 0 -5)) (uuid \"w-scl\"))\
+         (label \"SCL\" (at 0 -5 0) (uuid \"l-scl\")))",
+        content.strip_suffix(')').unwrap()
+    );
+    std::fs::write(&path, &before).unwrap();
+    let args = json!({"schematic": path, "net_name": "SDA", "stub_length": 10.,
+        "direction": "right", "pins": [
+        {"reference": "R3", "pin_number": "1"},
+        {"reference": "R1", "pin_number": "1"}]});
+    let result = handle_batch_connect_to_net(&args, &context())
+        .await
+        .unwrap();
+    assert_refused_unchanged(&path, &before, result);
+}
