@@ -808,8 +808,9 @@ Slice B1, as built, differs from this section in these points:
 - **Which pin is at fault.** All GND symbols on a sheet are one net by name,
   so the candidate alone blames every pin for one pin's `SIG`. The guard
   blames the symbols whose pins reach the named or foreign net in the file as
-  read, directly or through the junction they get. When none does, it blames
-  all of them.
+  read, directly or through the junction they get. When that net already
+  carries the rail's name, or no symbol reaches it directly, every symbol
+  joins it by name and all of them are blamed.
 - **A flag joins nothing.** A junction that joins two requested pins is part
   of the request for a rail, and is refused for a `PWR_FLAG`, which names no
   net.
@@ -817,10 +818,12 @@ Slice B1, as built, differs from this section in these points:
   compared with the model's own rewrite of the sheet with the definition
   embedded, not with the original text. The shared writer normalises numbers,
   and a strict comparison would refuse sheets that `add_power_symbol` accepts.
-  Instead, each requested pin is resolved again in the candidate, and the
-  call is `plan_blocked` when the rewrite moved it by one of KiCad's internal
-  units (the gap of https://github.com/takurot/Konnect-xai/issues/305, item
-  1, which `add_power_symbol` still has).
+  Instead, every requested pin, the already-connected ones included, must be
+  on the rail in the candidate by the same test that makes a second call a
+  no-op. The call is `plan_blocked` when the rewrite moved a pin or a wire by
+  one of KiCad's internal units and broke that (the gap of
+  https://github.com/takurot/Konnect-xai/issues/305, item 1, which
+  `add_power_symbol` still has).
 - **Missing library symbol.** The shared `lib_symbol_not_found_error` has no
   kind of its own, so the batch envelope reports `batch_failed`.
 
