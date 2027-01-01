@@ -3,6 +3,25 @@
 Konnect's tool schemas are public API. This file records intentional argument
 removals and the supported replacement workflow.
 
+## Unreleased: board outlines of any shape (#37)
+
+New tool `add_board_outline_path` in `pcb_board`. It takes `points`, 2 to 1000 corners
+`{x, y}` in order, and joins the last one to the first. `arc_through: {x, y}` in a corner
+makes the edge to the next corner an arc through that point. It works on the board open in
+KiCad, and edits the saved file only when no live KiCad holds the board.
+
+- Refused as `invalid_argument` on `points`, naming the edge: a contour that crosses itself
+  or comes closer than 0.01 mm to itself, a shorter edge, two edges less than 1 degree
+  apart at their corner, and an arc whose centre or radius is beyond KiCad's range of
+  2147.48 mm. KiCad's DRC accepts such an arc, but its Gerber is wrong.
+- Any shape on `Edge.Cuts` other than exactly this outline is refused as `plan_blocked`.
+  Delete the old shapes with `delete_graphics` first. `add_board_outline` still appends.
+- A repeated call writes nothing and returns `already_present: true`.
+- The stored middle point of an arc is its true middle, not the point given.
+- `footprints_with_edge_cuts` names the footprints that draw on `Edge.Cuts` themselves. They
+  are not checked against the outline: run DRC.
+- A board saved by KiCad 7 or older is refused. Save it in a current KiCad first.
+
 ## Unreleased: edit a library symbol's pins (#30)
 
 `edit_library_symbol` takes `pins`, alone or with the property arguments below. Each

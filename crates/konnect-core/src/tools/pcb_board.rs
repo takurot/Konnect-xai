@@ -1501,6 +1501,7 @@ pub fn tools() -> Vec<ToolDef> {
             |args, ctx| async move { handle_add_zone(args, ctx).await }
         )
         .with_board_access(crate::tools::BoardAccess::LivePreferredWithFallback),
+        super::pcb_outline_path::add_tool(),
         super::pcb_rule_areas::add_tool(),
         super::pcb_zones::list_tool(),
         super::pcb_zones::delete_tool(),
