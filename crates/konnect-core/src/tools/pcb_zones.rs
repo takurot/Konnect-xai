@@ -7,7 +7,7 @@
 //! may go, so the list never offers a zone that the deletion refuses for its own
 //! state.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -28,6 +28,7 @@ use sha2::{Digest, Sha256};
 use super::board_source::{self, BoardRead, BoardSource, FROM_IPC, FROM_SAVED_BOARD};
 use super::live_board;
 use super::pcb_board::{board_write_route, BoardWrite};
+use super::pcb_rule_areas::{disallowed, Forbidden};
 use super::pcb_saved_reads::{leading_tokens, parse_board};
 use super::{get_path, invalid_arg, require_str, BoardAccess, ToolContext, ToolDef};
 use crate::mcp::error::ToolErrorKind;
@@ -35,7 +36,7 @@ use crate::mcp::protocol::CallToolResult;
 use crate::tool;
 
 const LIVE_REVISION: &str = "live:";
-const SAVED_REVISION: &str = "saved:";
+pub(super) const SAVED_REVISION: &str = "saved:";
 
 /// How long the readback waits while KiCad answers that it is busy, as it does
 /// during a refill. The deletion itself is never sent twice.
@@ -51,7 +52,7 @@ pub(super) fn list_tool() -> ToolDef {
     tool!(
         "list_zones",
         "List the board's own zones: copper pours, rule areas (keepouts) and graphical zones, \
-         each with its UUID, kind, name, net, layers, priority, lock, the extent of its outline \
+         each with its UUID, kind, name, net, layers, what a rule area forbids, priority, lock, the extent of its outline \
          vertices in mm, and the 'revision' delete_zone needs. 'delete_blocked' gives the reason \
          a zone cannot be deleted as it is, or null; it does not cover editor state. Teardrops, \
          which KiCad generates, are only counted. Zones inside footprints are not listed. Reads \
@@ -100,7 +101,7 @@ pub(super) fn delete_tool() -> ToolDef {
 // ─── One zone, from either source ────────────────────────────────────────────
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ZoneKind {
+pub(super) enum ZoneKind {
     Copper,
     RuleArea,
     Graphical,
@@ -128,14 +129,16 @@ enum ZoneLock {
 }
 
 #[derive(Debug)]
-struct ZoneRecord {
-    uuid: Option<String>,
+pub(super) struct ZoneRecord {
+    pub(super) uuid: Option<String>,
     /// Another item of the board has the same UUID.
     shares_uuid: bool,
-    kind: ZoneKind,
+    pub(super) kind: ZoneKind,
     name: String,
     net: Option<String>,
-    layers: Vec<String>,
+    pub(super) layers: Vec<String>,
+    /// What a rule area forbids; `None` for every other zone.
+    disallowed: Option<BTreeSet<Forbidden>>,
     priority: u64,
     lock: ZoneLock,
     vertices: Option<Extent>,
@@ -143,13 +146,18 @@ struct ZoneRecord {
 }
 
 impl ZoneRecord {
-    fn to_json(&self) -> Value {
+    pub(super) fn to_json(&self) -> Value {
+        let disallowed = self
+            .disallowed
+            .as_ref()
+            .map(|kinds| kinds.iter().map(|kind| kind.argument()).collect::<Vec<_>>());
         json!({
             "uuid": self.uuid,
             "kind": self.kind.as_str(),
             "name": self.name,
             "net": self.net,
             "layers": self.layers,
+            "disallowed": disallowed,
             "priority": self.priority,
             "locked": self.lock != ZoneLock::Unlocked,
             "outline_points_bbox": self.vertices.map(Extent::to_json),
@@ -282,10 +290,15 @@ fn live_zones(
     client: &KiCadIpcClient,
     document: &DocumentSpecifier,
 ) -> anyhow::Result<Vec<ZoneRecord>> {
-    let text = client.document_text_in(document.clone())?;
-    let board = BoardText::read(&text, LIVE_REVISION)
-        .map_err(|reason| anyhow::anyhow!("KiCad's board text cannot be used: {reason}"))?;
-    Ok(board.zones())
+    Ok(BoardText::read_live(&client.document_text_in(document.clone())?)?.zones())
+}
+
+/// Whether the live gate words this failure of a mutation itself: KiCad refused
+/// the request, or it did not arrive, or it arrived and was not answered.
+pub(super) fn has_own_class(error: &anyhow::Error) -> bool {
+    ApiStatusError::from_error(error).is_some()
+        || error.downcast_ref::<IpcOutcomeUnknown>().is_some()
+        || is_transport_unreachable(error)
 }
 
 /// What became of a live deletion. `Uncertain` has to be a value: an error out
@@ -308,10 +321,7 @@ fn delete_live(
         Err(refusal) => return Ok(LiveDeletion::Refused(refusal)),
     };
     if let Err(error) = client.delete_items_in(document.clone(), vec![uuid.to_string()]) {
-        let classified_elsewhere = ApiStatusError::from_error(&error).is_some()
-            || error.downcast_ref::<IpcOutcomeUnknown>().is_some()
-            || is_transport_unreachable(&error);
-        return if classified_elsewhere {
+        return if has_own_class(&error) {
             Err(error)
         } else {
             Ok(LiveDeletion::Uncertain(format!(
@@ -319,7 +329,9 @@ fn delete_live(
             )))
         };
     }
-    Ok(match read_when_ready(client, &document) {
+    let readback = read_when_ready(client, &document)
+        .and_then(|text| Ok(BoardText::read_live(&text)?.zones()));
+    Ok(match readback {
         Ok(remaining)
             if remaining
                 .iter()
@@ -334,13 +346,14 @@ fn delete_live(
     })
 }
 
-fn read_when_ready(
+/// The live board's text after a mutation, once KiCad is no longer busy.
+pub(super) fn read_when_ready(
     client: &KiCadIpcClient,
     document: &DocumentSpecifier,
-) -> anyhow::Result<Vec<ZoneRecord>> {
+) -> anyhow::Result<String> {
     let deadline = Instant::now() + READBACK_BUSY_LIMIT;
     loop {
-        match live_zones(client, document) {
+        match client.document_text_in(document.clone()) {
             Err(error)
                 if Instant::now() < deadline
                     && ApiStatusError::from_error(&error)
@@ -356,7 +369,7 @@ fn read_when_ready(
 // ─── Board text ─────────────────────────────────────────────────────────────
 
 /// A board's top-level lists, each with its byte range.
-struct BoardText<'a> {
+pub(super) struct BoardText<'a> {
     content: &'a str,
     revision_prefix: &'static str,
     tree: SexpNode,
@@ -365,7 +378,7 @@ struct BoardText<'a> {
 }
 
 impl<'a> BoardText<'a> {
-    fn read(content: &'a str, revision_prefix: &'static str) -> Result<Self, String> {
+    pub(super) fn read(content: &'a str, revision_prefix: &'static str) -> Result<Self, String> {
         let tree = parse_board(content)?;
         let root = content.find('(').unwrap_or(0);
         let ranges = find_direct_child_blocks_at(content, root);
@@ -386,6 +399,33 @@ impl<'a> BoardText<'a> {
         })
     }
 
+    pub(super) fn read_live(content: &'a str) -> anyhow::Result<Self> {
+        Self::read(content, LIVE_REVISION)
+            .map_err(|reason| anyhow::anyhow!("KiCad's board text cannot be used: {reason}"))
+    }
+
+    pub(super) fn tree(&self) -> &SexpNode {
+        &self.tree
+    }
+
+    /// The zones' nodes, in the order of [`Self::zones`].
+    pub(super) fn zone_nodes(&self) -> impl Iterator<Item = &SexpNode> {
+        self.with_head(&["zone"]).map(|(_, _, node)| node)
+    }
+
+    /// The text with `block` after the board's last item, in the board's own
+    /// line endings, and the block's index among the root's children.
+    pub(super) fn with_last_item(&self, block: &str) -> Result<(String, usize), String> {
+        let (index, (_, end)) = self.lists.last().ok_or("the board is empty")?;
+        let block = if self.content.contains("\r\n") {
+            block.replace('\n', "\r\n")
+        } else {
+            block.to_string()
+        };
+        let edit = SexpEdit::insert(*end, block);
+        Ok((apply_edits(self.content.to_string(), vec![edit]), index + 1))
+    }
+
     fn with_head<'s>(
         &'s self,
         heads: &'s [&str],
@@ -401,7 +441,7 @@ impl<'a> BoardText<'a> {
         self.with_head(&["group", "generated"])
     }
 
-    fn zones(&self) -> Vec<ZoneRecord> {
+    pub(super) fn zones(&self) -> Vec<ZoneRecord> {
         let identities = uuid_index(&self.tree);
         let mut zones: Vec<ZoneRecord> = self
             .with_head(&["zone"])
@@ -505,7 +545,7 @@ impl<'a> BoardText<'a> {
     }
 }
 
-fn children(node: &SexpNode) -> &[SexpNode] {
+pub(super) fn children(node: &SexpNode) -> &[SexpNode] {
     node.children().unwrap_or(&[])
 }
 
@@ -582,15 +622,10 @@ fn member_edits(content: &str, group: usize, uuid: &str) -> Vec<SexpEdit> {
         .collect()
 }
 
-fn zone_record(
-    node: &SexpNode,
-    uuid: Option<String>,
-    lock: ZoneLock,
-    revision: String,
-) -> ZoneRecord {
-    let layers: Vec<String> = ["layers", "layer"]
+pub(super) fn zone_layers(zone: &SexpNode) -> Vec<String> {
+    ["layers", "layer"]
         .iter()
-        .find_map(|tag| node.find(tag))
+        .find_map(|tag| zone.find(tag))
         .map(|layers| {
             children(layers)
                 .iter()
@@ -599,7 +634,16 @@ fn zone_record(
                 .map(str::to_string)
                 .collect()
         })
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+fn zone_record(
+    node: &SexpNode,
+    uuid: Option<String>,
+    lock: ZoneLock,
+    revision: String,
+) -> ZoneRecord {
+    let layers = zone_layers(node);
     let kind = if layers.is_empty() {
         ZoneKind::Unknown
     } else if node.find("keepout").is_some() {
@@ -624,6 +668,7 @@ fn zone_record(
         name: node.find_str("name").unwrap_or_default().to_string(),
         net: net.filter(|_| kind == ZoneKind::Copper).and_then(named),
         layers,
+        disallowed: disallowed(node),
         priority: node
             .find_str("priority")
             .and_then(|priority| priority.parse().ok())
@@ -769,7 +814,7 @@ fn deletion_body(zone: &ZoneRecord) -> Value {
     })
 }
 
-fn unusable_board(board: &Path, reason: &str) -> CallToolResult {
+pub(super) fn unusable_board(board: &Path, reason: &str) -> CallToolResult {
     invalid_arg(
         "board",
         &format!(

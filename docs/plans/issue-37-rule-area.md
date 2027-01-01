@@ -17,7 +17,8 @@ Tracker: https://github.com/takurot/Konnect-xai/issues/37, "PCB" item "Rule area
   - A footprint is reported only when the area is on the footprint's own outer layer.
     An area on inner layers alone never stops a footprint.
   - A through via is reported for any copper layer.
-  - Pours give no finding. The flag acts when the pours are filled again.
+  - A filled pour that reaches into the area is reported too. Its copper leaves the area
+    only when the pours are filled again.
 - KiCad writes the layers as full names, `(layers "F.Cu" "In1.Cu")`. Older files may
   hold `*.Cu` and `F&B.Cu`.
 
@@ -98,8 +99,8 @@ must be unchanged and the one new item must equal the request. Then
 ## Undecided points and the choice made
 
 - **Refill: no.** `refill_needed` is true when the area forbids pours and a copper
-  zone uses one of its layers. The old fill then still covers the area, and DRC does not report it,
-  so the note says to call `refill_zones`. A refill inside this tool would be a second
+  zone uses one of its layers. The old fill may then still cover the area, so
+  the note says to call `refill_zones`. A refill inside this tool would be a second
   undo step and a second way to fail, and the file path cannot do it. `delete_zone`
   made the same choice.
 - **No default for `disallow` or `layers`.** A guess would forbid too little or too
@@ -143,8 +144,8 @@ none when the item is outside, and a refill keeps copper out of the area.
 `tool-directory.md`, generated counts (`cargo xtask fix-doc-counts`),
 `docs/API_MIGRATIONS.md`, the `kicad-pcb` skill.
 
-Live KiCad: the ignored test is run once against the PCB Editor if it can be started.
-If not, the PR says that the live path is proven only against a mock.
+Live KiCad: the ignored test passes against the PCB Editor 10.0.8 on macOS, for all
+five kinds together and each alone.
 
 ## Plan review
 
