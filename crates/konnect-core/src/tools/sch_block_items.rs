@@ -12,7 +12,7 @@ use super::UNRESOLVED_PIN_GEOMETRY;
 use konnect_sexp::geometry::{arc_bbox, round6, transform_pin};
 use konnect_sexp::schematic::{
     extract_lib_pins_for_placement, extract_symbol_instance, find_lib_symbol, pin_endpoint,
-    symbol_body_bounds_for_instance, SymbolInstance,
+    symbol_body_bounds_for_instance, symbol_bounds_for_instance, SymbolBounds, SymbolInstance,
 };
 use konnect_sexp::SexpNode;
 
@@ -133,14 +133,6 @@ impl Extent {
             && self.max.1 > other.max.1
     }
 
-    /// Whether the insides overlap; boxes that only share an edge do not.
-    fn overlaps(&self, other: &Self) -> bool {
-        self.min.0 < other.max.0
-            && other.min.0 < self.max.0
-            && self.min.1 < other.max.1
-            && other.min.1 < self.max.1
-    }
-
     fn apart_from(&self, other: &Self) -> bool {
         self.min.0 > other.max.0
             || other.min.0 > self.max.0
@@ -149,15 +141,17 @@ impl Extent {
     }
 
     /// Whether any part of the segment is in the box: the segment is clipped
-    /// against each side in turn (Liang and Barsky).
+    /// against each side in turn (Liang and Barsky). The margin, under KiCad's
+    /// resolution, keeps rounding from missing a wire that meets a corner.
     fn meets(&self, (from, to): (Point, Point)) -> bool {
+        let area = self.grown(1e-6);
         let (dx, dy) = (to.0 - from.0, to.1 - from.1);
         let (mut enter, mut leave) = (0.0_f64, 1.0_f64);
         for (step, room) in [
-            (-dx, from.0 - self.min.0),
-            (dx, self.max.0 - from.0),
-            (-dy, from.1 - self.min.1),
-            (dy, self.max.1 - from.1),
+            (-dx, from.0 - area.min.0),
+            (dx, area.max.0 - from.0),
+            (-dy, from.1 - area.min.1),
+            (dy, area.max.1 - from.1),
         ] {
             if step == 0.0 {
                 if room < 0.0 {
@@ -293,6 +287,7 @@ fn read_item(
         positions,
     };
     let mut texts = Texts::of(node);
+    let mut pin_lines = None;
     match kind {
         "symbol" => {
             let placed = PlacedSymbol::read(node, library)
@@ -303,6 +298,7 @@ fn read_item(
             };
             item.connections = placed.pins;
             item.drawn = placed.body;
+            pin_lines = placed.with_pin_lines;
             texts.extend(placed.texts);
             item.unit = Some(placed.unit);
         }
@@ -338,7 +334,7 @@ fn read_item(
         }
         _ if role == Role::Anchored => item.connections = vec![anchor],
         _ if role == Role::Drawing => {
-            item.extent = drawing_extent(node, &item.positions).ok_or_else(unreadable)?;
+            item.extent = drawing_extent(node).ok_or_else(unreadable)?;
         }
         _ => {}
     }
@@ -347,7 +343,7 @@ fn read_item(
     }
     item.drawn = join(item.drawn, Extent::around(item.connections.iter().copied()));
     item.reach = texts.reach(
-        join(item.drawn, Some(item.extent)),
+        join(join(item.drawn, pin_lines), Some(item.extent)),
         node.find_f64("length").unwrap_or(0.0),
     );
     Ok(Some(item))
@@ -396,9 +392,10 @@ impl SheetItem {
             // A sheet or rule area around the whole box simply stays. The
             // outline of any other shape may still cut the box.
             Role::Solid => {
-                area.overlaps(&self.extent) && !(self.rectangular && self.extent.holds_all(area))
+                let encloses = self.rectangular && self.extent.holds_all(area);
+                !encloses && !area.apart_from(&self.extent)
             }
-            Role::Drawing => area.overlaps(&self.extent),
+            Role::Drawing => !area.apart_from(&self.extent),
             _ => false,
         };
         if across {
@@ -535,18 +532,20 @@ fn is_rectangle(outline: &[Point], extent: &Extent) -> bool {
             .all(|(a, b)| a.0 == b.0 || a.1 == b.1)
 }
 
-fn drawing_extent(node: &SexpNode, positions: &[Point]) -> Option<Extent> {
+fn drawing_extent(node: &SexpNode) -> Option<Extent> {
     match node.head()? {
         "circle" => {
             let radius = node
                 .find_f64("radius")
                 .filter(|radius| radius.is_finite())?;
-            Some(Extent::around([own_pair(node, "center")?])?.grown(radius))
+            let (x, y) = own_pair(node, "center")?;
+            let corner = |by: f64| (round6(x + by), round6(y + by));
+            Extent::around([corner(-radius), corner(radius)])
         }
         "arc" => {
             let point = |tag| own_pair(node, tag);
             let (x1, y1, x2, y2) = arc_bbox(point("start")?, point("mid")?, point("end")?);
-            Extent::around([(x1, y1), (x2, y2)])
+            Extent::around([(round6(x1), round6(y1)), (round6(x2), round6(y2))])
         }
         "text_box" if node.find("size").is_some() => sized_box(node),
         "table" => node
@@ -557,7 +556,11 @@ fn drawing_extent(node: &SexpNode, positions: &[Point]) -> Option<Extent> {
             .collect::<Option<Vec<_>>>()?
             .into_iter()
             .reduce(Extent::union),
-        _ => Extent::around(positions.iter().copied()),
+        // A rectangle, and the text box of older files.
+        "rectangle" | "text_box" => {
+            Extent::around([own_pair(node, "start")?, own_pair(node, "end")?])
+        }
+        _ => Extent::around(own_points(node).filter(|points| points.len() > 1)?),
     }
 }
 
@@ -568,6 +571,8 @@ struct PlacedSymbol {
     origin: Point,
     pins: Vec<Point>,
     body: Option<Extent>,
+    /// The body with the line of every pin, which a rule area may reach.
+    with_pin_lines: Option<Extent>,
     texts: Texts,
 }
 
@@ -594,16 +599,17 @@ impl PlacedSymbol {
             return Err(unresolved());
         }
         let transform = instance.pin_transform();
-        let body = symbol_body_bounds_for_instance(definition, &instance);
+        let extent = |bounds: SymbolBounds| {
+            Extent::around([(bounds.min_x, bounds.min_y), (bounds.max_x, bounds.max_y)])
+        };
         Ok(Self {
             origin: (instance.x, instance.y),
             pins: extract_lib_pins_for_placement(definition, node, instance.unit)
                 .iter()
                 .map(|pin| pin_endpoint(pin, transform))
                 .collect(),
-            body: body.and_then(|body| {
-                Extent::around([(body.min_x, body.min_y), (body.max_x, body.max_y)])
-            }),
+            body: symbol_body_bounds_for_instance(definition, &instance).and_then(extent),
+            with_pin_lines: symbol_bounds_for_instance(definition, &instance).and_then(extent),
             texts: library_texts(definition, &instance),
             unit: PlacedUnit {
                 reference: instance.reference,

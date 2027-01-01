@@ -204,11 +204,12 @@ impl BlockPlan {
         for (item, _) in &self.moved {
             *counts.entry(item.kind).or_default() += 1;
         }
+        let mut seen = BTreeSet::new();
         let mut references = Vec::new();
         let mut placements = Vec::new();
         for (_, after) in &self.moved {
             if let Some(placed) = &after.unit {
-                if !references.contains(&placed.reference) {
+                if seen.insert(&placed.reference) {
                     references.push(placed.reference.clone());
                 }
                 placements.push(json!({

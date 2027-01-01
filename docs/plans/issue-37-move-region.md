@@ -111,7 +111,7 @@ A pair is allowed when its relation cannot have changed:
   point, a symbol's body box and a sheet's whole rectangle are strictly inside
   it. An item with neither a point nor a box is never "inside"; or
 - before and after, the area's bounding box is apart from the item's largest
-  possible box. That box adds, around each visible field, label or library
+  possible box. That box holds the pin lines and adds, around each visible field, label or library
   text, a reach of 1.2 font widths per character (plus two) in every direction. Visible text
   with a `${variable}` has no known length, so it is never "apart".
 

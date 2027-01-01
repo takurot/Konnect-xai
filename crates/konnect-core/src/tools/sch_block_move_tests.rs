@@ -597,6 +597,75 @@ async fn a_bus_entry_ends_where_kicad_loads_it() {
     assert_reason(&reasons, &["touch", "bus_entry", "(202.54, 132.54)"]);
 }
 
+/// The same for a symbol's origin and its pin offsets (pin 2 of `Device:R` is
+/// 3.81 below the origin).
+#[tokio::test]
+async fn a_pin_ends_where_kicad_loads_it() {
+    let source = with_items(&format!(
+        "{} {}",
+        placed("Device:R", "R30", 200.00004, 100.00004),
+        wire(200.0, 103.81, 230.0, 103.81)
+    ));
+    let reasons = blocked(&source, [199.0, 99.0, 201.0, 101.0], 0.0, 2.54).await;
+    assert_reason(&reasons, &["detach", "R30", "(200, 103.81)"]);
+}
+
+#[tokio::test]
+async fn a_circle_that_just_fits_the_box_moves() {
+    let source = with_items("(circle (center 0.1 0.1) (radius 0.2) (uuid \"u-circle\"))");
+    let (response, _) = moved(&source, [-0.1, -0.1, 0.3, 0.3], 2.54, 2.54).await;
+    assert_eq!(response["items_moved"]["circle"], 1, "{response}");
+}
+
+#[tokio::test]
+async fn an_item_that_only_meets_the_edge_of_the_box_crosses_it() {
+    for (item, area, kind) in [
+        // The wire meets one corner of the box.
+        (wire(0.1, 0.0, 0.5, 0.4), [0.4, 0.0, 0.5, 0.3], "wire"),
+        (
+            "(sheet (at 210 92) (size 4 4) (uuid \"u-sheet\"))".to_owned(),
+            [200.0, 90.0, 210.0, 100.0],
+            "sheet",
+        ),
+    ] {
+        let reasons = blocked(&with_items(&item), area, 0.0, 2.54).await;
+        assert_reason(&reasons, &[kind, "crosses the edge"]);
+    }
+    let source = with_items("(rectangle (start 210 92) (end 214 96) (uuid \"u-box\"))");
+    let (response, _) = moved(&source, [200.0, 90.0, 210.0, 100.0], 0.0, 2.54).await;
+    assert_eq!(response["drawings_left"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn an_incomplete_drawing_blocks_the_move() {
+    for item in [
+        "(rectangle (start 200 100) (uuid \"u-odd\"))",
+        "(text_box \"a\" (at 200 100 0) (uuid \"u-odd\"))",
+        "(polyline (pts) (uuid \"u-odd\"))",
+        "(bezier (pts (xy 200 100)) (uuid \"u-odd\"))",
+    ] {
+        let reasons = blocked(&with_items(item), BLOCK, 0.0, 50.8).await;
+        assert_reason(&reasons, &["u-odd", "position"]);
+    }
+}
+
+/// A pin line can reach a rule area that neither its tip nor the body reaches.
+#[tokio::test]
+async fn a_pin_line_over_a_rule_area_blocks_the_move() {
+    let pin_only = "(symbol \"X:PIN\" (symbol \"PIN_1_1\" (pin passive line (at 0 0 0) \
+                    (length 25.4) (name \"~\") (number \"1\"))))";
+    let source = with_symbol(
+        pin_only,
+        &format!(
+            "{} {}",
+            area(210.82, 105.41, 215.9, 115.57),
+            placed("X:PIN", "U30", 195.58, 97.79)
+        ),
+    );
+    let reasons = blocked(&source, [195.0, 97.0, 196.0, 98.0], 0.0, 12.7).await;
+    assert_reason(&reasons, &["rule_area", "U30"]);
+}
+
 #[tokio::test]
 async fn a_long_list_of_reasons_is_cut() {
     let wires: String = (0..40)
