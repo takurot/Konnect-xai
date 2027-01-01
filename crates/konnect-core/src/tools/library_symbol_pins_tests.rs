@@ -600,7 +600,12 @@ fn create_symbol_and_the_editor_share_one_pin_vocabulary() {
     };
     let (create, edit) = (schema("create_symbol"), schema("edit_library_symbol"));
     let (create, set) = (create.as_object().unwrap(), &edit["set"]["properties"]);
-    assert!(create.keys().eq(set.as_object().unwrap().keys()));
+    let names = |map: &serde_json::Map<String, Value>| {
+        map.keys()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    assert_eq!(names(create), names(set.as_object().unwrap()));
     for (name, schema) in create {
         for key in ["type", "enum"] {
             assert_eq!(set[name][key], schema[key], "{name}");

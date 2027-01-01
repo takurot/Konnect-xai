@@ -254,7 +254,7 @@ edit_library_symbol(
 ```
 
 The body does not follow a moved pin. To swap two pins, swap their names and types,
-not their numbers. When `moved_pins` is not empty, `update_symbols_from_library`
+not their numbers. When the response lists moved pins, `update_symbols_from_library`
 needs `allow_pin_moves: true`, and the wires of those pins must be reconnected.
 
 A symbol that extends another has its parent's pins, and shows its parent's value where
