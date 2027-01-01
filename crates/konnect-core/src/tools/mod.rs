@@ -1620,7 +1620,6 @@ pub(crate) fn pin_midwire_junctions(
     tree: &konnect_sexp::SexpNode,
     reference: &str,
 ) -> Vec<(f64, f64)> {
-    use crate::tools::sch_connectivity::{schematic_point, wire_covers_point};
     use konnect_sexp::schematic::{
         extract_junctions, extract_lib_pins_for_placement, extract_symbol_instance, extract_wires,
         find_lib_symbol, pin_endpoint,
@@ -1648,23 +1647,30 @@ pub(crate) fn pin_midwire_junctions(
         // all_pin_endpoints: this one writes to the user's file, so a
         // phantom-pin junction is a real defect.
         for pin in extract_lib_pins_for_placement(sym, placement, inst.unit) {
-            let (px, py) = pin_endpoint(&pin, t);
-            let at = schematic_point(px, py);
-            let mid_wire = wires.iter().any(|w| {
-                wire_covers_point(px, py, w)
-                    && at != schematic_point(w.x1, w.y1)
-                    && at != schematic_point(w.x2, w.y2)
-            });
-            let already = junctions
-                .iter()
-                .chain(to_add.iter())
-                .any(|&(jx, jy)| schematic_point(jx, jy) == at);
-            if mid_wire && !already {
-                to_add.push((px, py));
+            let at = pin_endpoint(&pin, t);
+            if needs_junction(at, &wires, junctions.iter().chain(&to_add)) {
+                to_add.push(at);
             }
         }
     }
     to_add
+}
+
+/// Whether a pin at `at` ends inside one of `wires` with no junction there.
+pub(crate) fn needs_junction<'a>(
+    (x, y): (f64, f64),
+    wires: &[konnect_sexp::schematic::Wire],
+    junctions: impl IntoIterator<Item = &'a (f64, f64)>,
+) -> bool {
+    use crate::tools::sch_connectivity::{schematic_point, wire_covers_point};
+    let at = schematic_point(x, y);
+    wires.iter().any(|w| {
+        wire_covers_point(x, y, w)
+            && at != schematic_point(w.x1, w.y1)
+            && at != schematic_point(w.x2, w.y2)
+    }) && !junctions
+        .into_iter()
+        .any(|&(jx, jy)| schematic_point(jx, jy) == at)
 }
 
 /// A symbol-instance property positioned in absolute sheet coordinates, with

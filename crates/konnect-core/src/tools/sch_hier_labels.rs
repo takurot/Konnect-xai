@@ -178,10 +178,10 @@ fn existing_labels(tree: &SexpNode) -> Vec<Existing> {
 
 /// Item failures keyed by index: the first kind and every reason.
 #[derive(Default)]
-struct Failures(BTreeMap<usize, (String, Vec<String>)>);
+pub(super) struct Failures(BTreeMap<usize, (String, Vec<String>)>);
 
 impl Failures {
-    fn add(&mut self, index: usize, kind: &str, reason: String) {
+    pub(super) fn add(&mut self, index: usize, kind: &str, reason: String) {
         let entry = self
             .0
             .entry(index)
@@ -191,11 +191,11 @@ impl Failures {
         }
     }
 
-    fn is_empty(&self) -> bool {
+    pub(super) fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 
-    fn contains(&self, index: usize) -> bool {
+    pub(super) fn contains(&self, index: usize) -> bool {
         self.0.contains_key(&index)
     }
 
@@ -207,18 +207,19 @@ impl Failures {
         }
     }
 
-    fn reasons(&self) -> Vec<String> {
+    /// Every reason, each naming its item of the argument `list`.
+    pub(super) fn reasons(&self, list: &str) -> Vec<String> {
         self.0
             .iter()
             .flat_map(|(index, (_, reasons))| {
                 reasons
                     .iter()
-                    .map(move |reason| format!("labels[{index}]: {reason}"))
+                    .map(move |reason| format!("{list}[{index}]: {reason}"))
             })
             .collect()
     }
 
-    fn into_items(self) -> Vec<ItemFailure> {
+    pub(super) fn into_items(self) -> Vec<ItemFailure> {
         self.0
             .into_iter()
             .map(|(index, (kind, reasons))| ItemFailure::new(index, kind, reasons.join("; ")))
@@ -371,7 +372,7 @@ pub(crate) fn add_hierarchical_labels(
         match join_guard(before, &candidate, &new) {
             Ok((guard, after)) => staged = Some((candidate, guard, after)),
             Err(reason) => {
-                let mut reasons = failures.reasons();
+                let mut reasons = failures.reasons("labels");
                 reasons.push(reason);
                 let refusal = plan_blocked(reasons);
                 let items = failures.into_items();
@@ -383,7 +384,7 @@ pub(crate) fn add_hierarchical_labels(
         if let Some((_, guard, _)) = staged.filter(|_| !request.allow_join) {
             failures.merge(guard.failures);
         }
-        let refusal = plan_blocked(failures.reasons());
+        let refusal = plan_blocked(failures.reasons("labels"));
         let items = failures.into_items();
         return Ok(outcome::refuse_batch(&refusal, items, requested, path));
     }
@@ -408,7 +409,7 @@ pub(crate) fn add_hierarchical_labels(
 }
 
 fn refuse_joins(guard: Guard, requested: usize, path: &Path) -> CallToolResult {
-    let reasons = guard.failures.reasons();
+    let reasons = guard.failures.reasons("labels");
     let message = format!(
         "{OPERATION} wrote nothing: {}; set allow_join: true to join the nets explicitly",
         reasons.join("; ")

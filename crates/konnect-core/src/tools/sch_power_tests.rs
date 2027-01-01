@@ -89,7 +89,7 @@ pub(super) fn label(net: &str, x: f64, y: f64, uuid: &str) -> String {
 }
 
 /// A sheet block with one sheet pin `name` at (`x`, `y`) on its left edge.
-fn sheet_block(name: &str, x: f64, y: f64) -> String {
+pub(super) fn sheet_block(name: &str, x: f64, y: f64) -> String {
     format!(
         "\t(sheet (at {x} {top}) (size 20.32 10.16) (uuid \"sheet-child\")\n\
          \t\t(property \"Sheetname\" \"child\" (at {x} {top} 0))\n\

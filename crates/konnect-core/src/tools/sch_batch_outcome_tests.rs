@@ -27,7 +27,10 @@ fn sheet_source() -> String {
          \t(lib_symbols\n\t\t(symbol \"Device:R\"\n\t\t\t(symbol \"R_1_1\"\n\
          \t\t\t\t(pin passive line (at 0 3.81 270) (length 1.27) (name \"~\") (number \"1\"))\n\
          \t\t\t\t(pin passive line (at 0 -3.81 90) (length 1.27) (name \"~\") (number \"2\"))\n\
-         \t\t\t)\n\t\t)\n\t)\n\
+         \t\t\t)\n\t\t)\n\
+         \t\t(symbol \"power:GND\" (power)\n\
+         \t\t\t(symbol \"GND_0_1\" (pin power_in line (at 0 0 270) (length 0) (name \"GND\") (number \"1\")))\n\
+         \t\t)\n\t)\n\
          \t(wire (pts (xy 50.8 127) (xy 76.2 127)) (uuid \"w-free\"))\n\
          \t(label \"NET1\" (at 50.8 127 0) (effects (font (size 1.27 1.27)) (justify left bottom)) (uuid \"l1\"))\n\
          \t(no_connect\n\t\t(at 20.32 30.48)\n\t\t(uuid \"nc1\")\n\t)\n\
@@ -190,6 +193,15 @@ fn cases() -> Vec<Case> {
             mixed: Some(json!({"labels": [
                 {"name": "A", "reference": "R1", "pin_number": "1"},
                 {"name": "B", "reference": "R99", "pin_number": "1"}]})),
+        },
+        Case {
+            tool: "batch_add_power_symbol",
+            mode: AllOrNothing,
+            all_fail: json!({"power_net": "GND", "pins": [
+                {"reference": "R99", "pin_number": "1"}]}),
+            mixed: Some(json!({"power_net": "GND", "pins": [
+                {"reference": "R1", "pin_number": "1"},
+                {"reference": "R99", "pin_number": "1"}]})),
         },
         Case {
             tool: "batch_rotate_labels",

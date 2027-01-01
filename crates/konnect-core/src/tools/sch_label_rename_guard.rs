@@ -571,10 +571,19 @@ pub(crate) fn changes_between(
             });
         }
     }
-    for (root, items) in &before_groups {
+    changes.extend(splits_between(before, after));
+    Ok(changes)
+}
+
+/// The nets of `before` whose items are on more than one net in `after`.
+/// Every before item must still be present.
+pub(crate) fn splits_between(before: &SheetNets, after: &SheetNets) -> Vec<NetChange> {
+    let after_groups = after.groups();
+    let mut splits = Vec::new();
+    for (root, items) in &before.groups() {
         let targets: BTreeSet<NetGraphRoot> = items.iter().map(|item| after.roots[*item]).collect();
         if targets.len() > 1 {
-            changes.push(NetChange::Split {
+            splits.push(NetChange::Split {
                 before: before.describe(*root, items),
                 after: targets
                     .iter()
@@ -583,7 +592,7 @@ pub(crate) fn changes_between(
             });
         }
     }
-    Ok(changes)
+    splits
 }
 
 /// A merge found by [`merges_from_additions`], with the ids of the labels
@@ -669,8 +678,32 @@ impl SheetNets {
         self.graph.root_at(x, y)
     }
 
-    /// The names of the sheet pins on the net of the label with this uuid.
-    pub(crate) fn sheet_pins_on_label_net(&mut self, uuid: &str) -> Vec<String> {
+    /// Every name on the net at `root`, through `analysis_net_name`.
+    pub(crate) fn names_of_root(&self, root: NetGraphRoot) -> BTreeSet<String> {
+        self.graph.aliases_of_root(root)
+    }
+
+    /// The groups of the labels and power symbols that carry one of `names`.
+    pub(crate) fn roots_named(&mut self, names: &BTreeSet<String>) -> BTreeSet<NetGraphRoot> {
+        let points: Vec<(f64, f64)> = self
+            .labels
+            .iter()
+            .filter(|label| names.contains(&label.net))
+            .map(|label| (label.x, label.y))
+            .collect();
+        points
+            .into_iter()
+            .map(|(x, y)| self.graph.root_at(x, y))
+            .collect()
+    }
+
+    /// The sheet pins on the net of the label with this uuid: each one's name
+    /// and the group it is in on `before`.
+    pub(crate) fn sheet_pins_on_label_net(
+        &mut self,
+        uuid: &str,
+        before: &SheetNets,
+    ) -> Vec<(String, NetGraphRoot)> {
         let Some(root) = self.label_root(uuid) else {
             return Vec::new();
         };
@@ -678,7 +711,7 @@ impl SheetNets {
             .iter()
             .filter(|(_, item_root)| **item_root == root)
             .filter_map(|(item, _)| match item {
-                Item::SheetPin { name, .. } => Some(name.clone()),
+                Item::SheetPin { name, .. } => Some((name.clone(), *before.roots.get(item)?)),
                 _ => None,
             })
             .collect()

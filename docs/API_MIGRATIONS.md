@@ -299,6 +299,32 @@ error, and nothing is written, as before. A present `layers` that is not an
 array, or a present `roundrect_rratio` that is not a number, is refused
 instead of ignored.
 
+## Unreleased: `batch_add_power_symbol` (#37)
+
+New tool in `sch_batch`, which grows from 14 to 15 tools. It puts many pins on
+one power rail in one write, where `add_power_symbol` takes one call per pin.
+
+- `power_net` names the rail and `pins` lists `{reference, pin_number}` items.
+  `allow_join` (default `false`) works as in `add_power_symbol`.
+- Every pin gets its own symbol for now. No wire is drawn, and each entry of
+  `groups` has `kind: "single"`, an empty `wires` and a null
+  `not_joined_reason`. Joining a row of pins under one symbol comes later.
+- Pins stacked on one point share one symbol, and so do pins that existing
+  wiring already joins. That symbol goes on the middle pin of the row.
+- The call is all-or-nothing, like `batch_add_hierarchical_labels` and unlike
+  the per-item batch tools. One refused pin refuses the call and nothing is
+  written. `outcome.failures` lists every refused pin with its own kind.
+- A pin whose net already has a symbol of the rail is skipped and listed in
+  `already_connected`, so the same call twice writes once.
+- A rail without a `power:<name>` library symbol is refused as `batch_failed`,
+  and the message names the symbol.
+- A sheet with positions of more than four decimals can be refused as
+  `plan_blocked`, when writing it would leave a named pin off the rail or
+  split any other net. `allow_join` does not allow either. Save the sheet in
+  KiCad first.
+- A failed read after the write is `mutation_outcome_uncertain`; inspect the
+  file before retrying.
+
 ## Unreleased: `batch_add_hierarchical_labels` (#37)
 
 New tool in `sch_batch`, which grows from 13 to 14 tools. It writes a sheet
