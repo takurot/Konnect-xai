@@ -147,12 +147,6 @@ struct RuleArea {
 impl RuleArea {
     fn from_args(args: &Value) -> Result<Self, CallToolResult> {
         let layers = distinct_strings(args, "layers")?;
-        if let Some(layer) = layers.iter().find(|layer| !layers::is_copper_name(layer)) {
-            return Err(invalid_arg(
-                "layers",
-                &format!("'{layer}' is not a copper layer; name layers such as F.Cu"),
-            ));
-        }
         let disallow = distinct_strings(args, "disallow")?
             .iter()
             .map(|word| {
