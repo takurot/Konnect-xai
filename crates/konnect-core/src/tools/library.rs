@@ -4772,8 +4772,10 @@ async fn handle_create_symbol(
     });
     let (start, end) = find_balanced_block(&content, 0)
         .ok_or_else(|| anyhow::anyhow!("unbalanced symbol library root"))?;
-    let mut edits = symbol_library_header_edits(&content, start);
-    edits.push(SexpEdit::insert(end - 1, format!("{symbol_sexp}\n")));
+    // Of two insertions at one offset, `apply_edits` puts the later one first,
+    // so the header edits go last.
+    let mut edits = vec![SexpEdit::insert(end - 1, format!("{symbol_sexp}\n"))];
+    edits.extend(symbol_library_header_edits(&content, start));
     let new_content = apply_edits(content, edits);
     if let Err(error) = parse_library_document(&new_content, "kicad_symbol_lib", "library_path")
         .and_then(|(root, _)| refuse_symbol_that_differs(&root, name, &properties, &hidden_pins))

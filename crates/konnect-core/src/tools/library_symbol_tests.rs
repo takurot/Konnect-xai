@@ -320,6 +320,29 @@ async fn a_header_konnect_did_not_write_stays() {
     }
 }
 
+#[tokio::test]
+async fn the_header_stays_ahead_of_symbols_added_to_a_compact_library() {
+    let source = "(kicad_symbol_lib (version 20240108) (generator \"konnect\"))";
+    let (_dir, path) = library(Some(source));
+    for name in ["X", "Y"] {
+        let result = create(&path, json!({"name": name})).await;
+        assert!(!result.is_error, "{}", body(&result));
+    }
+    let root = parse_sexp(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let children = root.children().unwrap()[1..].iter();
+    let heads: Vec<_> = children.map(|child| child.head().unwrap()).collect();
+    assert_eq!(
+        heads,
+        [
+            "version",
+            "generator",
+            "generator_version",
+            "symbol",
+            "symbol"
+        ]
+    );
+}
+
 /// The values the `create_symbol` schema advertises are the accepted ones.
 #[tokio::test]
 async fn the_schema_advertises_the_pin_styles_the_handler_accepts() {
