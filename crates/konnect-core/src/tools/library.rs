@@ -6,6 +6,7 @@
 use crate::mcp::error::ToolErrorKind;
 use crate::mcp::protocol::CallToolResult;
 use crate::tool;
+use crate::tools::footprint_keepouts::{keepout_count, keepouts_arg, keepouts_schema};
 use crate::tools::footprint_text::{
     first_missing, inspect_texts, texts_arg, texts_schema, user_text_count,
 };
@@ -186,6 +187,7 @@ pub fn tools() -> Vec<ToolDef> {
                         "description": "'outline' draws the outline, pin-1 dot and reference on F.SilkS. 'none' draws none of these: the reference goes on F.Fab, where the cut corner still marks pin 1. Either way, `texts` go on the layer they name."
                     },
                     "texts": texts_schema(),
+                    "keepouts": keepouts_schema(),
                     "model": {
                         "type": "object",
                         "description": "Optional 3D model to associate with the footprint.",
@@ -925,6 +927,14 @@ async fn handle_create_footprint(
         .iter()
         .map(|text| format!("\n  {}", text.to_sexp()))
         .collect();
+    let keepouts = match keepouts_arg(args) {
+        Ok(keepouts) => keepouts,
+        Err(error) => return Ok(error),
+    };
+    let keepout_sexp: String = keepouts
+        .iter()
+        .map(|keepout| format!("\n  {}", keepout.to_sexp()))
+        .collect();
     let pad_geoms: Vec<PadGeom> = pads.iter().map(PadGeom::of).collect();
     let pad_sexp: String = pads
         .iter()
@@ -946,8 +956,8 @@ async fn handle_create_footprint(
     };
 
     let content = format!(
-        "(footprint \"{}\"\n  (version 20240108)\n  (generator \"konnect\")\n  (layer \"F.Cu\")\n  (descr \"{}\")\n  (attr {}){}{}{}{}\n)",
-        konnect_sexp::escaped_string(name), konnect_sexp::escaped_string(description), attr, pad_sexp, graphics, text_sexp, model_sexp
+        "(footprint \"{}\"\n  (version 20240108)\n  (generator \"konnect\")\n  (layer \"F.Cu\")\n  (descr \"{}\")\n  (attr {}){}{}{}{}{}\n)",
+        konnect_sexp::escaped_string(name), konnect_sexp::escaped_string(description), attr, pad_sexp, graphics, text_sexp, keepout_sexp, model_sexp
     );
 
     let read_back =
@@ -959,12 +969,19 @@ async fn handle_create_footprint(
                     "the generated text does not read back as requested; nothing was written",
                 ));
             }
-            Ok((written_courtyard_layers(&tree), user_text_count(&tree)))
+            if let Some(index) = crate::tools::footprint_keepouts::first_missing(&tree, &keepouts) {
+                return Err(invalid_library_argument(
+                    &format!("keepouts[{index}]"),
+                    "the generated keepout does not read back as requested; nothing was written",
+                ));
+            }
+            Ok(tree)
         });
-    let (courtyard_layers, text_count) = match read_back {
-        Ok(layers) => layers,
+    let written = match read_back {
+        Ok(tree) => tree,
         Err(error) => return Ok(error),
     };
+    let courtyard_layers = written_courtyard_layers(&written);
     let expected = match std::fs::read_to_string(&output) {
         Ok(content) if overwrite => Some(content),
         Ok(_) => {
@@ -996,7 +1013,8 @@ async fn handle_create_footprint(
             "footprint": name,
             "output": output.to_str().unwrap_or(""),
             "pad_count": pad_geoms.len(),
-            "text_count": text_count,
+            "text_count": user_text_count(&written),
+            "keepout_count": keepout_count(&written),
             "courtyard": !courtyard_layers.is_empty(),
             "courtyard_layers": courtyard_layers,
             "pin1_marked": !pad_geoms.is_empty(),
@@ -4194,6 +4212,10 @@ mod library_outline_tests;
 #[cfg(test)]
 #[path = "library_symbol_tests.rs"]
 mod library_symbol_tests;
+
+#[cfg(test)]
+#[path = "library_keepout_tests.rs"]
+mod library_keepout_tests;
 
 #[cfg(test)]
 #[path = "library_text_tests.rs"]

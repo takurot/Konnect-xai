@@ -26,7 +26,7 @@ Line numbers are in `crates/konnect-core/src/tools/` unless a path is given.
 | G7 | Pad fabrication property (castellated, heatsink, testpoint, BGA, fiducial) | Done in P3 (authoring). Was open. Live refuses by name, and must keep refusing | `property` is not in the live pad clause allowlist (`library_footprint.rs:434-446`). The vendored KiCad 10 proto `Pad` message has no fabrication-property field (`konnect-ipc/proto/board/board_types.proto:632-663`; field 12 is "used in 11.0"), so the typed path cannot carry it |
 | G8 | Chamfered pad corners | Done in P3. Was partial: read and live were done by #14 (PR #65, `0d3813e9` … `2fae11d8`), authoring was open | Live: `pcb_components.rs:240-255`, `client.rs:4253-4281`, chamfer readback in `pcb_footprint_update.rs`. Authoring: `PAD_SHAPES` (`library.rs:23`) lacks `chamfered_rect`; `edit_footprint_pad` deletes `chamfer_ratio` / `chamfer` on any shape change (`library.rs:1427`) |
 | G9a | Footprint text items | Done in P5. Was open | `create_footprint` writes only reference and value text (`library.rs:727-736`); `set_footprint_graphics` has line, arc, rect, circle and poly only (`footprint_graphics.rs:107-138`). Live already carries `fp_text user` (`library_footprint.rs:171-178`) |
-| G9b | Footprint keepout / rule area | Open | No writer. Live refuses a footprint `zone` child by name (`library_footprint.rs:162-164`); closed-board file placement keeps it |
+| G9b | Footprint keepout / rule area | Done in P6. Was open | No writer. Live refuses a footprint `zone` child by name (`library_footprint.rs:162-164`); closed-board file placement keeps it |
 | G10 | `create_footprint` always draws silk; back-side pads get no `B.CrtYd` | Done in P4. Was partial: a two-call workaround existed | Unconditional `F.SilkS` rect (`library.rs:677-681`) and hard-coded `F.CrtYd` (`library.rs:672-676`). Afterwards, `set_footprint_graphics` (`91e99866`) can delete `F.SilkS` items (which also removes the pin-1 dot) and append `B.CrtYd` primitives |
 
 Other findings that the slices below must fix because they touch the same code:
@@ -143,7 +143,11 @@ that only appear in Konnect-authored test text do not count.
 | `(layer "L" knockout)`, `(justify mirror)` | Kept. `pcb drc` gives `nonmirrored_text_on_back_layer` for plain text on `B.SilkS`, `B.Cu`, `B.Mask` and `B.Fab`, and nothing once mirrored | P5 (measured) |
 | `(hide yes)` or `hide` on `fp_text user` | Rewritten as a hidden custom field, `(property "Field4" "…")`, from formats 20221018, 20240108 and 20260206. Not written; `hide` is refused | P5 (measured) |
 | Text size outside 0.001 to 250 mm | Clamped to that range | P5 (measured) |
-| Footprint keepout `zone` layout | Observed in stock `ESP32-WROOM-32.kicad_mod` (all-copper form); single-layer form unverified | P6 |
+| Footprint keepout `zone` layout | Observed in stock `ESP32-WROOM-32.kicad_mod`, and kept by headless KiCad 10.0.8 `fp upgrade --force`, `footprint_keepouts_kicad10.kicad_mod`. A missing `uuid` or `placement` is added | P6 (measured) |
+| Keepout layers | One layer is written `(layer "F.Cu")`, also when read as `(layers "F.Cu")`. `*.Cu` becomes the 32 names, in the order `F.Cu B.Cu In1.Cu … In30.Cu`. `F.SilkS` is kept, and refused by Konnect | P6 (measured) |
+| Keepout outline | A repeated corner is dropped, also one that closes the outline. A self-crossing outline is kept | P6 (measured) |
+| Keepout in DRC | `tracks`, `vias`, `pads` and `copperpour` give `items_not_allowed`, for the footprint's own pads too; `footprints` does only when the keepout has the other footprint's outer layer. An inner layer the board lacks, named next to one it has, gives `lib_footprint_mismatch`; the full `*.Cu` list does not | P6 (measured) |
+| Zone corners of a placed footprint | Board positions, unlike every other footprint child, in formats 20211014 to 20260206 | P6 (measured) |
 
 **Measurement step.** The first slice that writes an unverified token starts
 with it, before Red. Hand-write a minimal `.kicad_mod` or `.kicad_sym` using
@@ -574,8 +578,8 @@ their own worktree. Sizes count production and test lines together.
 ### P6. Footprint keepouts (M, about 450 lines)
 
 - **Scope.** `create_footprint.keepouts[]`: `layers`, polygon `points`, and
-  the five KiCad restrictions (`tracks`, `vias`, `pads`, `copperpour`,
-  `footprints`), each `allowed` or `not_allowed`.
+  which of the five KiCad restrictions (`tracks`, `vias`, `pads`, `copperpour`,
+  `footprints`) apply.
 - **Token layout.** Taken from the KiCad 10.0.8 stock
   `placement_fidelity/ESP32-WROOM-32.kicad_mod` (`version 20260206`), the
   only KiCad-written footprint keepout in the repository. The zone is a
@@ -596,9 +600,8 @@ their own worktree. Sizes count production and test lines together.
     (polygon (pts (xy -24 -9.8) (xy 24 -9.8) …)))
   ```
 
-  That fixture lists every copper layer. Whether a single-layer keepout is
-  written `(layer "F.Cu")` or `(layers "F.Cu")`, and whether `*.Cu` is
-  accepted, are measurement prerequisites run in P6's measurement step.
+  That fixture lists every copper layer. The token table has the single-layer
+  form and `*.Cu`, measured in P6.
 - **Out of scope.** Editing keepouts after creation (re-run with
   `overwrite: true`). Live placement: a footprint `zone` stays refused by
   name, as today.
@@ -608,6 +611,16 @@ their own worktree. Sizes count production and test lines together.
 - **Acceptance.** A board with the footprint and a track through the keepout
   gets KiCad's own keepout DRC finding (`pcb drc`), diffed against a frozen
   report, proving KiCad applies it.
+- **Decided in P6.**
+  - The argument lists what is forbidden, `disallow: ["tracks", …]`, instead of
+    five `allowed`/`not_allowed` flags. It uses the words of the board rule area
+    tool of #37, and an empty list is refused, since it would forbid nothing.
+  - `layers` takes `*.Cu` and writes the 32 names KiCad writes for it.
+  - `footprints` on inner layers alone is refused, because KiCad never checks it.
+  - KiCad reads a footprint zone's corners as board positions. Closed-board
+    placement, moves and rotations now carry them; before, acceptance could not
+    pass. A closed-board flip of such a footprint stays refused by name.
+  - `get_footprint_info` does not list keepouts.
 
 ### S1. `create_symbol` properties and hidden pins (M, about 600 lines)
 
@@ -834,6 +847,8 @@ in its slice:
   sent directly to the handler are refused instead of defaulted, as are
   malformed `glyph` values and pin positions, lengths and styles. Control
   characters are refused in every text argument.
+- P6: closed-board placement, moves and rotations carry a footprint's zones, and
+  the `create_footprint` response has one more key.
 - S2/S3: one or two new tools in the `library` toolset (17 of 20 today);
   `ToolsetMeta.tool_count` and `tool-directory.md` change with them.
 

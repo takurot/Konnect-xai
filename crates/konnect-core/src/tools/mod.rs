@@ -18,6 +18,7 @@ pub mod editor_navigation;
 mod field_name;
 mod footprint_fields;
 mod footprint_graphics;
+mod footprint_keepouts;
 mod footprint_metadata;
 mod footprint_models;
 mod footprint_text;

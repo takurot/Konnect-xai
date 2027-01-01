@@ -618,7 +618,7 @@ fn zone_outline(args: &serde_json::Value) -> Result<Vec<(f64, f64)>, CallToolRes
 
 /// Whether the closed polygon has nonzero area and no two edges meet except
 /// adjacent edges at their shared vertex.
-fn is_simple_polygon(points: &[(f64, f64)]) -> bool {
+pub(super) fn is_simple_polygon(points: &[(f64, f64)]) -> bool {
     type P = (f64, f64);
     let cross = |o: P, a: P, b: P| (a.0 - o.0) * (b.1 - o.1) - (a.1 - o.1) * (b.0 - o.0);
     let on_segment = |p: P, a: P, b: P| {

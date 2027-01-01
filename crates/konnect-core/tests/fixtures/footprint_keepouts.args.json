@@ -1,0 +1,25 @@
+{
+  "name": "Antenna_Module",
+  "description": "Made-up module with an antenna at its right end",
+  "pads": [
+    {"number": "1", "type": "smd", "shape": "rect", "x": -3, "y": -1, "width": 1.5, "height": 1},
+    {"number": "2", "type": "smd", "shape": "rect", "x": -3, "y": 1, "width": 1.5, "height": 1}
+  ],
+  "keepouts": [
+    {
+      "layers": ["*.Cu"],
+      "points": [{"x": 6.5, "y": -4}, {"x": 12.25, "y": -4}, {"x": 12.25, "y": 4}, {"x": 6.5, "y": 4}],
+      "disallow": ["tracks", "vias", "pads", "copper_pour", "footprints"]
+    },
+    {
+      "layers": ["F.Cu"],
+      "points": [{"x": -1, "y": -0.5}, {"x": 1, "y": -0.5}, {"x": 0, "y": 1.123457}],
+      "disallow": ["vias"]
+    },
+    {
+      "layers": ["B.Cu", "F.Cu"],
+      "points": [{"x": 2, "y": 2}, {"x": 5, "y": 2}, {"x": 5, "y": 3}, {"x": 3, "y": 3}, {"x": 3, "y": 4}, {"x": 2, "y": 4}],
+      "disallow": ["tracks", "copper_pour"]
+    }
+  ]
+}

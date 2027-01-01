@@ -3,6 +3,30 @@
 Konnect's tool schemas are public API. This file records intentional argument
 removals and the supported replacement workflow.
 
+## Unreleased: footprint keepouts (#30)
+
+`create_footprint` takes `keepouts`, a list of rule areas. Each has `layers`
+(copper layer names, or `*.Cu` for all of them), `points` (a polygon that does
+not cross or touch itself) and `disallow` (one or more of `tracks`, `vias`,
+`pads`, `copper_pour` and `footprints`). The response adds `keepout_count`.
+
+- `footprints` needs `F.Cu` or `B.Cu` in `layers`, since KiCad never checks it
+  on inner layers alone.
+- Live placement still refuses a footprint with a keepout by name.
+
+Changed results, for every footprint with a zone, such as KiCad's own
+`ESP32-WROOM-32`:
+
+- Closed-board placement writes the zone's corners as board positions, which is
+  how KiCad reads them. Before, it copied the library's, so the keepout was near
+  the board's origin instead of at the part.
+- Closed-board moves and rotations carry the zone with the footprint. Before, it
+  stayed behind.
+- Both refuse a zone corner that would leave KiCad's board range.
+- A part placed by an earlier version keeps its misplaced keepout, and a move
+  does not repair it. Update it from its library in KiCad, or delete and place it
+  again.
+
 ## Unreleased: symbol properties and hidden pins (#30)
 
 `create_symbol` takes these new arguments:
