@@ -412,10 +412,11 @@ impl<'a> BoardText<'a> {
         self.with_head(&["zone"])
             .map(|(_, (start, _), node)| {
                 let uuid = identity(node).and_then(named);
-                let lock = if is_locked(node) {
-                    ZoneLock::Locked
-                } else if uuid.as_deref().is_some_and(|uuid| self.group_locks(uuid)) {
+                // KiCad also writes `(locked yes)` on the members of a locked group.
+                let lock = if uuid.as_deref().is_some_and(|uuid| self.group_locks(uuid)) {
                     ZoneLock::GroupLocked
+                } else if is_locked(node) {
+                    ZoneLock::Locked
                 } else {
                     ZoneLock::Unlocked
                 };

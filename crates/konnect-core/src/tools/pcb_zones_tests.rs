@@ -286,6 +286,7 @@ async fn zones_that_must_stay_are_refused_untouched() {
         (FIXTURE.to_string(), 5, "locked"),
         (lock_form("locked"), 5, "locked"),
         (lock_form("(locked)"), 5, "locked"),
+        (FIXTURE.to_string(), 8, "group"),
         (unlocked_member, 8, "group"),
         (nested, 8, "group"),
         (with_teardrop_uuid, 6, "teardrop"),
@@ -651,7 +652,8 @@ async fn a_revision_does_not_cross_from_file_to_kicad_or_back() {
         assert_kind(&result, "stale_target");
         let message = body(&result)["message"].as_str().unwrap().to_string();
         assert!(
-            message.contains(&format!("board_source='{source}'")),
+            message.contains(&format!("not read from the {source} board"))
+                && message.contains(&format!("board_source='{source}'")),
             "{message}"
         );
     }

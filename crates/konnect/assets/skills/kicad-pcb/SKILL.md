@@ -382,7 +382,7 @@ delete_zone(board, uuid, expected_zone_revision)
 
 - Deletes one zone or rule area (keepout). Take `uuid` and `revision` from
   `list_zones`; names are optional and not unique.
-- On `stale_target`, list again and check that the zone is still the one you mean.
+- When the call is refused as stale, list again and check that the zone is still the one you mean.
 - Locked zones and zones in a locked group are refused. Ask the user to unlock
   them in KiCad.
 - To rebuild a pour, delete it and then call `add_zone`. Other zones are not
