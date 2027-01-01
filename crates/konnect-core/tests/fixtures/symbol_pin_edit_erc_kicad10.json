@@ -1,0 +1,684 @@
+{
+    "$schema": "https://schemas.kicad.org/erc.v1.json",
+    "coordinate_units": "mm",
+    "date": "2027-01-02T04:06:24",
+    "ignored_checks": [
+        {
+            "description": "Global label only appears once in the schematic",
+            "key": "single_global_label"
+        },
+        {
+            "description": "Four connection points are joined together",
+            "key": "four_way_junction"
+        },
+        {
+            "description": "SPICE model issue",
+            "key": "simulation_model_issue"
+        },
+        {
+            "description": "Assigned footprint doesn't match footprint filters",
+            "key": "footprint_filter"
+        }
+    ],
+    "included_severities": [
+        "error",
+        "warning",
+        "exclusion"
+    ],
+    "kicad_version": "10.0.8",
+    "sheets": [
+        {
+            "path": "/",
+            "uuid_path": "/c4bcc49f-b0f9-4376-8414-174b7854f4c5",
+            "violations": [
+                {
+                    "description": "Pin not connected",
+                    "items": [
+                        {
+                            "description": "Symbol U1 ピン 3 [~{RST}_\"(at_1_2)\"_a\\b, 入力, ライン]",
+                            "pos": {
+                                "x": 40.64,
+                                "y": 48.26
+                            },
+                            "uuid": "b39a8882-5571-411a-91b4-1573622f642f"
+                        }
+                    ],
+                    "severity": "error",
+                    "type": "pin_not_connected"
+                },
+                {
+                    "description": "Input pin not driven by any Output pins",
+                    "items": [
+                        {
+                            "description": "Symbol U1 ピン 3 [~{RST}_\"(at_1_2)\"_a\\b, 入力, ライン]",
+                            "pos": {
+                                "x": 40.64,
+                                "y": 48.26
+                            },
+                            "uuid": "b39a8882-5571-411a-91b4-1573622f642f"
+                        }
+                    ],
+                    "severity": "error",
+                    "type": "pin_not_driven"
+                },
+                {
+                    "description": "Pin not connected",
+                    "items": [
+                        {
+                            "description": "Symbol U1 ピン 2 [-, 入力, 反転]",
+                            "pos": {
+                                "x": 43.18,
+                                "y": 54.61
+                            },
+                            "uuid": "a1ae2593-0711-4a27-b86c-12fbd45b7566"
+                        }
+                    ],
+                    "severity": "error",
+                    "type": "pin_not_connected"
+                },
+                {
+                    "description": "Input pin not driven by any Output pins",
+                    "items": [
+                        {
+                            "description": "Symbol U1 ピン 2 [-, 入力, 反転]",
+                            "pos": {
+                                "x": 43.18,
+                                "y": 54.61
+                            },
+                            "uuid": "a1ae2593-0711-4a27-b86c-12fbd45b7566"
+                        }
+                    ],
+                    "severity": "error",
+                    "type": "pin_not_driven"
+                },
+                {
+                    "description": "Pin not connected",
+                    "items": [
+                        {
+                            "description": "Symbol U1 ピン 8 [V+, 電源入力, ライン]",
+                            "pos": {
+                                "x": 50.8,
+                                "y": 43.18
+                            },
+                            "uuid": "ccbb93fa-feb1-4e82-9cb4-74c41cf68e5d"
+                        }
+                    ],
+                    "severity": "error",
+                    "type": "pin_not_connected"
+                },
+                {
+                    "description": "Input Power pin not driven by any Output Power pins",
+                    "items": [
+                        {
+                            "description": "Symbol U1 ピン 8 [V+, 電源入力, ライン]",
+                            "pos": {
+                                "x": 50.8,
+                                "y": 43.18
+                            },
+                            "uuid": "ccbb93fa-feb1-4e82-9cb4-74c41cf68e5d"
+                        }
+                    ],
+                    "severity": "error",
+                    "type": "power_pin_not_driven"
+                },
+                {
+                    "description": "Pin not connected",
+                    "items": [
+                        {
+                            "description": "Symbol U1 ピン 4 [V-, 電源入力, ライン]",
+                            "pos": {
+                                "x": 50.8,
+                                "y": 58.42
+                            },
+                            "uuid": "cb3e7115-ad49-459a-9624-cebf4682048b"
+                        }
+                    ],
+                    "severity": "error",
+                    "type": "pin_not_connected"
+                },
+                {
+                    "description": "Input Power pin not driven by any Output Power pins",
+                    "items": [
+                        {
+                            "description": "Symbol U1 ピン 4 [V-, 電源入力, ライン]",
+                            "pos": {
+                                "x": 50.8,
+                                "y": 58.42
+                            },
+                            "uuid": "cb3e7115-ad49-459a-9624-cebf4682048b"
+                        }
+                    ],
+                    "severity": "error",
+                    "type": "power_pin_not_driven"
+                },
+                {
+                    "description": "Pin not connected",
+                    "items": [
+                        {
+                            "description": "Symbol U1 ピン 14 [OUT_A, トライステート, ライン]",
+                            "pos": {
+                                "x": 58.42,
+                                "y": 50.8
+                            },
+                            "uuid": "785c3295-bfc7-40a2-a88a-505517fcae7d"
+                        }
+                    ],
+                    "severity": "error",
+                    "type": "pin_not_connected"
+                },
+                {
+                    "description": "Pin not connected",
+                    "items": [
+                        {
+                            "description": "Symbol U1 ピン 5 [入力, ライン]",
+                            "pos": {
+                                "x": 81.28,
+                                "y": 48.26
+                            },
+                            "uuid": "b1f32083-28ee-4e27-bfce-1bcbbc1ebb44"
+                        }
+                    ],
+                    "severity": "error",
+                    "type": "pin_not_connected"
+                },
+                {
+                    "description": "Input pin not driven by any Output pins",
+                    "items": [
+                        {
+                            "description": "Symbol U1 ピン 5 [入力, ライン]",
+                            "pos": {
+                                "x": 81.28,
+                                "y": 48.26
+                            },
+                            "uuid": "b1f32083-28ee-4e27-bfce-1bcbbc1ebb44"
+                        }
+                    ],
+                    "severity": "error",
+                    "type": "pin_not_driven"
+                },
+                {
+                    "description": "Pin not connected",
+                    "items": [
+                        {
+                            "description": "Symbol U1 ピン 6 [-, 入力, ライン]",
+                            "pos": {
+                                "x": 81.28,
+                                "y": 53.34
+                            },
+                            "uuid": "40f7b658-405d-4828-bbe5-bdd21303d9bd"
+                        }
+                    ],
+                    "severity": "error",
+                    "type": "pin_not_connected"
+                },
+                {
+                    "description": "Input pin not driven by any Output pins",
+                    "items": [
+                        {
+                            "description": "Symbol U1 ピン 6 [-, 入力, ライン]",
+                            "pos": {
+                                "x": 81.28,
+                                "y": 53.34
+                            },
+                            "uuid": "40f7b658-405d-4828-bbe5-bdd21303d9bd"
+                        }
+                    ],
+                    "severity": "error",
+                    "type": "pin_not_driven"
+                },
+                {
+                    "description": "ピン 8 が V+ と unconnected-(U1A-V+-Pad8) の両方に接続されています",
+                    "items": [
+                        {
+                            "description": "Symbol U1 非表示ピン 8 [V+, 電源入力, ライン]",
+                            "pos": {
+                                "x": 88.9,
+                                "y": 43.18
+                            },
+                            "uuid": "4e106754-406e-4541-b325-6b76875ecdbe"
+                        },
+                        {
+                            "description": "Symbol U1 ピン 8 [V+, 電源入力, ライン]",
+                            "pos": {
+                                "x": 50.8,
+                                "y": 43.18
+                            },
+                            "uuid": "ccbb93fa-feb1-4e82-9cb4-74c41cf68e5d"
+                        }
+                    ],
+                    "severity": "error",
+                    "type": "different_unit_net"
+                },
+                {
+                    "description": "Pin not connected",
+                    "items": [
+                        {
+                            "description": "Symbol U1 非表示ピン 8 [V+, 電源入力, ライン]",
+                            "pos": {
+                                "x": 88.9,
+                                "y": 43.18
+                            },
+                            "uuid": "4e106754-406e-4541-b325-6b76875ecdbe"
+                        }
+                    ],
+                    "severity": "error",
+                    "type": "pin_not_connected"
+                },
+                {
+                    "description": "Input Power pin not driven by any Output Power pins",
+                    "items": [
+                        {
+                            "description": "Symbol U1 非表示ピン 8 [V+, 電源入力, ライン]",
+                            "pos": {
+                                "x": 88.9,
+                                "y": 43.18
+                            },
+                            "uuid": "4e106754-406e-4541-b325-6b76875ecdbe"
+                        }
+                    ],
+                    "severity": "error",
+                    "type": "power_pin_not_driven"
+                },
+                {
+                    "description": "ピン 4 が V- と unconnected-(U1A-V--Pad4) の両方に接続されています",
+                    "items": [
+                        {
+                            "description": "Symbol U1 非表示ピン 4 [V-, 電源入力, ライン]",
+                            "pos": {
+                                "x": 88.9,
+                                "y": 58.42
+                            },
+                            "uuid": "9ce7dca6-79f1-46ea-9594-a52d15d6acf7"
+                        },
+                        {
+                            "description": "Symbol U1 ピン 4 [V-, 電源入力, ライン]",
+                            "pos": {
+                                "x": 50.8,
+                                "y": 58.42
+                            },
+                            "uuid": "cb3e7115-ad49-459a-9624-cebf4682048b"
+                        }
+                    ],
+                    "severity": "error",
+                    "type": "different_unit_net"
+                },
+                {
+                    "description": "Pin not connected",
+                    "items": [
+                        {
+                            "description": "Symbol U1 非表示ピン 4 [V-, 電源入力, ライン]",
+                            "pos": {
+                                "x": 88.9,
+                                "y": 58.42
+                            },
+                            "uuid": "9ce7dca6-79f1-46ea-9594-a52d15d6acf7"
+                        }
+                    ],
+                    "severity": "error",
+                    "type": "pin_not_connected"
+                },
+                {
+                    "description": "Input Power pin not driven by any Output Power pins",
+                    "items": [
+                        {
+                            "description": "Symbol U1 非表示ピン 4 [V-, 電源入力, ライン]",
+                            "pos": {
+                                "x": 88.9,
+                                "y": 58.42
+                            },
+                            "uuid": "9ce7dca6-79f1-46ea-9594-a52d15d6acf7"
+                        }
+                    ],
+                    "severity": "error",
+                    "type": "power_pin_not_driven"
+                },
+                {
+                    "description": "Pin not connected",
+                    "items": [
+                        {
+                            "description": "Symbol U1 ピン 7 [OUT, 出力, ライン]",
+                            "pos": {
+                                "x": 99.06,
+                                "y": 50.8
+                            },
+                            "uuid": "cd663d9a-990b-469e-b7b3-670289804241"
+                        }
+                    ],
+                    "severity": "error",
+                    "type": "pin_not_connected"
+                },
+                {
+                    "description": "Pin not connected",
+                    "items": [
+                        {
+                            "description": "Symbol U2 ピン 3 [~{RST}_\"(at_1_2)\"_a\\b, 入力, ライン]",
+                            "pos": {
+                                "x": 116.84,
+                                "y": 48.26
+                            },
+                            "uuid": "2f9453aa-97c8-48c7-b49a-a3701d5a1ed4"
+                        }
+                    ],
+                    "severity": "error",
+                    "type": "pin_not_connected"
+                },
+                {
+                    "description": "Input pin not driven by any Output pins",
+                    "items": [
+                        {
+                            "description": "Symbol U2 ピン 3 [~{RST}_\"(at_1_2)\"_a\\b, 入力, ライン]",
+                            "pos": {
+                                "x": 116.84,
+                                "y": 48.26
+                            },
+                            "uuid": "2f9453aa-97c8-48c7-b49a-a3701d5a1ed4"
+                        }
+                    ],
+                    "severity": "error",
+                    "type": "pin_not_driven"
+                },
+                {
+                    "description": "Pin not connected",
+                    "items": [
+                        {
+                            "description": "Symbol U2 ピン 2 [-, 入力, 反転]",
+                            "pos": {
+                                "x": 119.38,
+                                "y": 54.61
+                            },
+                            "uuid": "0485f7d3-e8c4-4f7e-bebf-c191ba205ab3"
+                        }
+                    ],
+                    "severity": "error",
+                    "type": "pin_not_connected"
+                },
+                {
+                    "description": "Input pin not driven by any Output pins",
+                    "items": [
+                        {
+                            "description": "Symbol U2 ピン 2 [-, 入力, 反転]",
+                            "pos": {
+                                "x": 119.38,
+                                "y": 54.61
+                            },
+                            "uuid": "0485f7d3-e8c4-4f7e-bebf-c191ba205ab3"
+                        }
+                    ],
+                    "severity": "error",
+                    "type": "pin_not_driven"
+                },
+                {
+                    "description": "Pin not connected",
+                    "items": [
+                        {
+                            "description": "Symbol U2 ピン 8 [V+, 電源入力, ライン]",
+                            "pos": {
+                                "x": 127.0,
+                                "y": 43.18
+                            },
+                            "uuid": "ed1632f4-a26b-4753-b1c3-02c6059a11b8"
+                        }
+                    ],
+                    "severity": "error",
+                    "type": "pin_not_connected"
+                },
+                {
+                    "description": "Input Power pin not driven by any Output Power pins",
+                    "items": [
+                        {
+                            "description": "Symbol U2 ピン 8 [V+, 電源入力, ライン]",
+                            "pos": {
+                                "x": 127.0,
+                                "y": 43.18
+                            },
+                            "uuid": "ed1632f4-a26b-4753-b1c3-02c6059a11b8"
+                        }
+                    ],
+                    "severity": "error",
+                    "type": "power_pin_not_driven"
+                },
+                {
+                    "description": "シンボル U2 にはユニット [ B ] に配置されていない入力電源ピンがあります",
+                    "items": [
+                        {
+                            "description": "シンボル U2 [DualX]",
+                            "pos": {
+                                "x": 127.0,
+                                "y": 50.8
+                            },
+                            "uuid": "0d149db4-3a8e-4600-885f-252dd6644c1d"
+                        }
+                    ],
+                    "severity": "error",
+                    "type": "missing_power_pin"
+                },
+                {
+                    "description": "Pin not connected",
+                    "items": [
+                        {
+                            "description": "Symbol U2 ピン 4 [V-, 電源入力, ライン]",
+                            "pos": {
+                                "x": 127.0,
+                                "y": 58.42
+                            },
+                            "uuid": "e1a47c66-368c-4817-a4f8-68a320fdfbc3"
+                        }
+                    ],
+                    "severity": "error",
+                    "type": "pin_not_connected"
+                },
+                {
+                    "description": "Input Power pin not driven by any Output Power pins",
+                    "items": [
+                        {
+                            "description": "Symbol U2 ピン 4 [V-, 電源入力, ライン]",
+                            "pos": {
+                                "x": 127.0,
+                                "y": 58.42
+                            },
+                            "uuid": "e1a47c66-368c-4817-a4f8-68a320fdfbc3"
+                        }
+                    ],
+                    "severity": "error",
+                    "type": "power_pin_not_driven"
+                },
+                {
+                    "description": "Pin not connected",
+                    "items": [
+                        {
+                            "description": "Symbol U2 ピン 14 [OUT_A, トライステート, ライン]",
+                            "pos": {
+                                "x": 134.62,
+                                "y": 50.8
+                            },
+                            "uuid": "36a2d941-06bc-44dc-8650-6f3065778779"
+                        }
+                    ],
+                    "severity": "error",
+                    "type": "pin_not_connected"
+                },
+                {
+                    "description": "Pin not connected",
+                    "items": [
+                        {
+                            "description": "Symbol U3 ピン 3 [+, 入力, ライン]",
+                            "pos": {
+                                "x": 157.48,
+                                "y": 48.26
+                            },
+                            "uuid": "2a99399f-a5be-4d5e-ba8b-070b1cde1cc9"
+                        }
+                    ],
+                    "severity": "error",
+                    "type": "pin_not_connected"
+                },
+                {
+                    "description": "Input pin not driven by any Output pins",
+                    "items": [
+                        {
+                            "description": "Symbol U3 ピン 3 [+, 入力, ライン]",
+                            "pos": {
+                                "x": 157.48,
+                                "y": 48.26
+                            },
+                            "uuid": "2a99399f-a5be-4d5e-ba8b-070b1cde1cc9"
+                        }
+                    ],
+                    "severity": "error",
+                    "type": "pin_not_driven"
+                },
+                {
+                    "description": "Pin not connected",
+                    "items": [
+                        {
+                            "description": "Symbol U3 非表示ピン 4 [-, 入力, ライン]",
+                            "pos": {
+                                "x": 157.48,
+                                "y": 53.34
+                            },
+                            "uuid": "38520be3-6bab-4317-897c-e300c8dabed4"
+                        }
+                    ],
+                    "severity": "error",
+                    "type": "pin_not_connected"
+                },
+                {
+                    "description": "Input pin not driven by any Output pins",
+                    "items": [
+                        {
+                            "description": "Symbol U3 非表示ピン 4 [-, 入力, ライン]",
+                            "pos": {
+                                "x": 157.48,
+                                "y": 53.34
+                            },
+                            "uuid": "38520be3-6bab-4317-897c-e300c8dabed4"
+                        }
+                    ],
+                    "severity": "error",
+                    "type": "pin_not_driven"
+                },
+                {
+                    "description": "Pin not connected",
+                    "items": [
+                        {
+                            "description": "Symbol U3 ピン 5 [OUT, 出力, ライン]",
+                            "pos": {
+                                "x": 175.26,
+                                "y": 50.8
+                            },
+                            "uuid": "81290eeb-1d24-4d67-8e78-34095792fdde"
+                        }
+                    ],
+                    "severity": "error",
+                    "type": "pin_not_connected"
+                },
+                {
+                    "description": "Pin not connected",
+                    "items": [
+                        {
+                            "description": "Symbol U4 ピン 3 [+, 入力, ライン]",
+                            "pos": {
+                                "x": 195.58,
+                                "y": 48.26
+                            },
+                            "uuid": "c75c88b5-8525-447a-af41-f257ac21d441"
+                        }
+                    ],
+                    "severity": "error",
+                    "type": "pin_not_connected"
+                },
+                {
+                    "description": "Input pin not driven by any Output pins",
+                    "items": [
+                        {
+                            "description": "Symbol U4 ピン 3 [+, 入力, ライン]",
+                            "pos": {
+                                "x": 195.58,
+                                "y": 48.26
+                            },
+                            "uuid": "c75c88b5-8525-447a-af41-f257ac21d441"
+                        }
+                    ],
+                    "severity": "error",
+                    "type": "pin_not_driven"
+                },
+                {
+                    "description": "Pin not connected",
+                    "items": [
+                        {
+                            "description": "Symbol U4 非表示ピン 4 [-, 入力, ライン]",
+                            "pos": {
+                                "x": 195.58,
+                                "y": 53.34
+                            },
+                            "uuid": "65371e6b-679a-4b56-9cdc-e48f6310fa8f"
+                        }
+                    ],
+                    "severity": "error",
+                    "type": "pin_not_connected"
+                },
+                {
+                    "description": "Input pin not driven by any Output pins",
+                    "items": [
+                        {
+                            "description": "Symbol U4 非表示ピン 4 [-, 入力, ライン]",
+                            "pos": {
+                                "x": 195.58,
+                                "y": 53.34
+                            },
+                            "uuid": "65371e6b-679a-4b56-9cdc-e48f6310fa8f"
+                        }
+                    ],
+                    "severity": "error",
+                    "type": "pin_not_driven"
+                },
+                {
+                    "description": "Pin not connected",
+                    "items": [
+                        {
+                            "description": "Symbol U4 ピン 5 [OUT, 出力, ライン]",
+                            "pos": {
+                                "x": 213.36,
+                                "y": 50.8
+                            },
+                            "uuid": "e41172e0-e398-4236-a5c8-a194590dd8dd"
+                        }
+                    ],
+                    "severity": "error",
+                    "type": "pin_not_connected"
+                },
+                {
+                    "description": "シンボル U2 にはユニット [ B ] に配置されていない入力ピンがあります",
+                    "items": [
+                        {
+                            "description": "シンボル U2 [DualX]",
+                            "pos": {
+                                "x": 127.0,
+                                "y": 50.8
+                            },
+                            "uuid": "0d149db4-3a8e-4600-885f-252dd6644c1d"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "missing_input_pin"
+                },
+                {
+                    "description": "シンボル U2 のユニット [ B ] は配置されていません",
+                    "items": [
+                        {
+                            "description": "シンボル U2 [DualX]",
+                            "pos": {
+                                "x": 127.0,
+                                "y": 50.8
+                            },
+                            "uuid": "0d149db4-3a8e-4600-885f-252dd6644c1d"
+                        }
+                    ],
+                    "severity": "warning",
+                    "type": "missing_unit"
+                }
+            ]
+        }
+    ],
+    "source": "p.kicad_sch"
+}

@@ -20,7 +20,7 @@ Line numbers are in `crates/konnect-core/src/tools/` unless a path is given.
 | G1 | `create_symbol` writes empty `Footprint` and `Description`; no keywords, `ki_fp_filters` or custom fields | Done in S1. Was open: only `datasheet` was added (`1685de5e`, upstream PR #235) | `library.rs:4911-4913` still writes `hidden_property("Footprint", "")` and `hidden_property("Description", "")`. The schema (`library.rs:248-295`) has no `footprint`, `description`, `keywords`, `fp_filters` or `fields` |
 | G2 | No tool sets those properties on an existing library symbol | Done in S2. Was open | No `set_symbol_properties` or other `.kicad_sym` editor: `git log -S set_symbol_properties` is empty, `tool-directory.md:353-374` lists only `create_symbol`, `delete_symbol` and readers. `edit_schematic_component` (`tool-directory.md:98`, #37 plan) edits placed instances, not the library |
 | G3 | Hide individual pins | Done in S1. Was open | `emit_pin` (`library.rs:3446-3472`) never writes `(hide yes)`; `pin_item_schema` (`library.rs:58-90`) has no `hide`. Only symbol-wide `show_pin_names` / `show_pin_numbers` exist (`library.rs:4869-4884`) |
-| G4 | Edit a library symbol's pins in place | Open | No `edit_symbol_pin`: `git log -S edit_symbol_pin` is empty, not in `tool-directory.md` |
+| G4 | Edit a library symbol's pins in place | Done in S3. Was open | No `edit_symbol_pin`: `git log -S edit_symbol_pin` is empty, not in `tool-directory.md` |
 | G5 | Oval (slot) drills | Done in P2. Was partial: read and live done, authoring open | Authoring: `create_footprint` schema `drill` is a number (`library.rs:119`), writer emits `(drill {d})` (`library.rs:842-846`). Read: `file_pad_drill` (`pcb_components.rs:3652-3667`). Live: `extract_pad_definitions` (`pcb_components.rs:272-288`) and `DsOblong` (`konnect-ipc/src/client.rs:4296-4300`), PR #65. **Defect found:** `edit_footprint_pad` with `drill` rewrites the clause by substring up to the first `)` (`library.rs:1554-1564`), so `(drill oval 1 2)` silently becomes `(drill 1)`, a round hole. With an offset, `(drill oval 1 2 (offset 0 1))`, the substring stops at the offset's `)` and the edited pad gains a stray `)`; the whole-document balance check (`parse_library_document`, `library.rs:1312-1345`) then refuses the write, so nothing is written, but the error blames a malformed `footprint_path` instead of the drill (both inferred from the code, not run) |
 | G6 | Drill offset | Done in P1a (read) and P2 (authoring, live). Was open on every path | Authoring has no argument. Live refuses any nested drill clause (`library_footprint.rs:456-462`), a named refusal. **Defect found:** the saved-file pad reader looks for `offset` as a direct pad child (`pcb_components.rs:3732-3737`, `SexpNode::find` is direct-child only, `konnect-sexp/src/parser.rs:54`), but KiCad writes it inside `(drill … (offset x y))`, so `get_footprint_info include_pads` and saved `get_component_pads` report no offset for a pad that has one (inferred from the code) |
 | G7 | Pad fabrication property (castellated, heatsink, testpoint, BGA, fiducial) | Done in P3 (authoring). Was open. Live refuses by name, and must keep refusing | `property` is not in the live pad clause allowlist (`library_footprint.rs:434-446`). The vendored KiCad 10 proto `Pad` message has no fabrication-property field (`konnect-ipc/proto/board/board_types.proto:632-663`; field 12 is "used in 11.0"), so the typed path cannot carry it |
@@ -731,6 +731,22 @@ their own worktree. Sizes count production and test lines together.
 - **Acceptance.** `sym upgrade` round trip; `sch erc` on a sheet that places
   the edited symbol after `update_symbols_from_library`, diffed against a
   frozen report.
+
+- **Decided in S3.**
+  - `pins` is a list of `{number, unit?, body_style?, name?, set}`. The body style
+    and the name are needed because stock libraries have symbols with two body
+    styles, and eight pins whose number repeats within a unit by mistake.
+  - Renumbering checks the pins KiCad draws together: unit 0 and body style 0
+    count with every other. Two pins cannot swap numbers in one call, because
+    the repeated call would swap them back.
+  - A repeated renumber finds its old number gone. It changes nothing when one
+    pin already has every value the call sets, and is refused otherwise.
+  - KiCad 10.0.8 reads a space in a pin name or number as `_`, rounds lengths to
+    0.0001 mm, and cannot load a library with a pin angle other than 0, 90, 180
+    or 270. The tool writes the values KiCad would store.
+  - A library older than format 20241209 gets the bare `hide` its KiCad writes.
+  - The body does not follow a moved pin. Moving a pin onto another is not
+    refused, because stacked pins are normal; `same_point_as` reports it.
 
 ## Upgrade round trip, CI and local runs
 

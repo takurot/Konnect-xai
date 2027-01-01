@@ -240,7 +240,24 @@ edit_library_symbol(
 )
 ```
 
-It cannot change pins. A symbol that extends another shows its parent's value where
+`pins` edits pins in the same call. `number` selects the pin as it is now, with
+`unit` when several units have that number, and `set` holds what changes:
+
+```
+edit_library_symbol(
+  library_path, symbol_name,
+  pins=[
+    {"number": "8", "unit": 2, "set": {"hide": true}},
+    {"number": "3", "set": {"name": "~{RESET}", "type": "input", "x": -7.62, "y": 2.54}}
+  ]
+)
+```
+
+The body does not follow a moved pin. To swap two pins, swap their names and types,
+not their numbers. When `moved_pins` is not empty, `update_symbols_from_library`
+needs `allow_pin_moves: true`, and the wires of those pins must be reconnected.
+
+A symbol that extends another has its parent's pins, and shows its parent's value where
 it has none of its own, so edit the parent to change them all. For parts already
 placed, call `update_symbols_from_library` and then `edit_schematic_component`.
 
