@@ -621,8 +621,8 @@ their own worktree. Sizes count production and test lines together.
   - `FieldName` applies #37's rules only. A colon or quote in a field name is
     accepted, since KiCad keeps both; `valid_library_identifier` stays for
     symbol names.
-  - Control characters are refused in every property argument, `value` and
-    `datasheet` included. Pin names keep today's rule.
+  - Control characters are refused in every text argument, including those
+    `create_symbol` already had.
   - There is no `PinSpec`. Pins stay JSON objects validated in
     `parse_symbol_items`, which gained `hide` and the checks for the values
     that were defaulted.
@@ -816,7 +816,7 @@ in its slice:
 - S1: non-string `value` or `datasheet` and non-boolean pin-visibility flags
   sent directly to the handler are refused instead of defaulted, as are
   malformed `glyph` values and pin positions, lengths and styles. Control
-  characters in `value` and `datasheet` are refused.
+  characters are refused in every text argument.
 - S2/S3: one or two new tools in the `library` toolset (17 of 20 today);
   `ToolsetMeta.tool_count` and `tool-directory.md` change with them.
 

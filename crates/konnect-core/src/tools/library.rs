@@ -6,7 +6,7 @@
 use crate::mcp::error::ToolErrorKind;
 use crate::mcp::protocol::CallToolResult;
 use crate::tool;
-use crate::tools::library_symbol_spec::{text_arg, SymbolProperties};
+use crate::tools::library_symbol_spec::{one_line, text_arg, SymbolProperties};
 use crate::tools::pad_spec::{
     chamfer_schema, drill_schema, fab_property_schema, margin_schema, pad_item_schema,
     paste_ratio_schema, round_ratio_schema, Hole, PadKind, PadShape, PadSpec, AUTHORED_SHAPES,
@@ -2869,6 +2869,11 @@ fn parse_symbol_items(args: &serde_json::Value) -> Result<SymbolItems, CallToolR
                     ));
                 }
             }
+            for field in ["number", "name"] {
+                one_line(&pin[field]).map_err(|reason| {
+                    invalid_library_argument(&format!("{pin_path}.{field}"), reason)
+                })?;
+            }
             for (field, valid, reason) in [
                 (
                     "x",
@@ -4347,6 +4352,9 @@ impl<'a> SymbolArgs<'a> {
                 .as_bool()
                 .ok_or_else(|| invalid_library_argument(field, "must be a boolean")),
         };
+        for field in ["name", "reference_prefix"] {
+            text_arg(args, field)?;
+        }
         Ok(Self {
             value: text_arg(args, "value")?,
             properties: SymbolProperties::from_args(args)?,

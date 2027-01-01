@@ -148,7 +148,8 @@ pub(super) fn text_arg<'a>(
         .transpose()
 }
 
-fn one_line(value: &Value) -> Result<&str, &'static str> {
+/// A string without control characters, or why `value` is not one.
+pub(super) fn one_line(value: &Value) -> Result<&str, &'static str> {
     match value.as_str() {
         None => Err("must be a string"),
         Some(text) if text.chars().any(char::is_control) => {

@@ -25,8 +25,8 @@ Changed results:
   handler calls change for them: a `value`, `datasheet` or `glyph` that is not
   a string, a `show_pin_names` or `show_pin_numbers` that is not a boolean, and
   a pin `x`, `y`, `angle`, `length` or `style` of the wrong type or value.
-- A control character, such as a line break, in `value` or `datasheet` is
-  refused.
+- A control character, such as a line break, is refused in `name`,
+  `reference_prefix`, `value`, `datasheet` and a pin's `name` or `number`.
 - `power_pins` may place a hidden pin on another pin of the same name. Two
   visible pins at one point are still refused.
 - Adding a symbol to an older library updates only the header's own `version`

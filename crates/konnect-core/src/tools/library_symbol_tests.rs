@@ -138,6 +138,9 @@ async fn names_kicad_owns_and_colliding_names_are_refused_as_fields() {
 #[tokio::test]
 async fn malformed_present_values_are_refused_instead_of_defaulted() {
     for (extra, field) in [
+        (json!({"name": "a\nb"}), "name"),
+        (json!({"reference_prefix": "U\n"}), "reference_prefix"),
+        (json!({"value": "a\nb"}), "value"),
         (json!({"value": 5}), "value"),
         (json!({"value": null}), "value"),
         (json!({"datasheet": 5}), "datasheet"),
@@ -166,6 +169,8 @@ async fn malformed_present_values_are_refused_instead_of_defaulted() {
         assert_refused(extra, field).await;
     }
     for (key, value) in [
+        ("number", json!("1\n")),
+        ("name", json!("a\tb")),
         ("hide", json!("yes")),
         ("hide", json!(1)),
         ("hide", json!(null)),
