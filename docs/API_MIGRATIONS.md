@@ -20,9 +20,12 @@ Nothing changes, and the call returns:
 - `stale_target` when the zone is gone or was edited after the list, or when the
   revision came from the other source (saved file against live board). Call
   `list_zones` again with the `board_source` the message names;
-- `ambiguous_target` when several zones share the UUID;
+- `ambiguous_target` when another item shares the UUID;
 - `plan_blocked` when the zone, or a group that holds it, is locked, or when it is
   a teardrop. Unlock it in KiCad, or change the teardrop settings.
+
+On a live board the check and the deletion are two requests a moment apart. An
+edit made in KiCad between them is not noticed; undo in KiCad brings the zone back.
 
 `mutation_outcome_uncertain` means KiCad may have deleted the zone. List the live
 zones before you retry.

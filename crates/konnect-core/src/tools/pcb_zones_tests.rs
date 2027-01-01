@@ -282,7 +282,15 @@ async fn zones_that_must_stay_are_refused_untouched() {
     );
     assert_ne!(with_teardrop_uuid, FIXTURE);
 
+    let without_layer = FIXTURE.replacen(
+        &format!("\t\t(layer \"F.Cu\")\n\t\t(uuid \"{}\")", id(3)),
+        &format!("\t\t(uuid \"{}\")", id(3)),
+        1,
+    );
+    assert_ne!(without_layer, FIXTURE);
+
     for (content, n, why) in [
+        (without_layer, 3, "no layer"),
         (FIXTURE.to_string(), 5, "locked"),
         (lock_form("locked"), 5, "locked"),
         (lock_form("(locked)"), 5, "locked"),
@@ -328,6 +336,21 @@ async fn identity_is_checked_against_the_whole_board() {
     assert_kind(&result, "ambiguous_target");
     assert_eq!(read(&path), shared);
 
+    // A UUID the zone shares with a graphic: KiCad would be asked to delete
+    // whichever item it finds first.
+    let collided = FIXTURE.replace(&id(91), &id(1));
+    let (_dir, path) = board(&collided);
+    let live = live(&path, &collided, Then::Deletes);
+    for ctx in [&ctx, &live.ctx] {
+        let zone = zone(&list(&path, ctx).await, &id(1));
+        assert!(zone["delete_blocked"].as_str().unwrap().contains("share"));
+        let result = delete(&path, &id(1), &zone["revision"], ctx).await;
+        assert_kind(&result, "ambiguous_target");
+    }
+    assert!(live.deletes.lock().unwrap().is_empty());
+    assert_eq!(read(&path), collided);
+
+    let (_dir, path) = board(FIXTURE);
     // The UUID of something else, and of nothing.
     for other in [id(90), id(100), "missing".to_string()] {
         let result = delete(&path, &other, &pour["revision"], &ctx).await;

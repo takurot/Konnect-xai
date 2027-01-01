@@ -31,8 +31,8 @@ One module, `tools/pcb_zones.rs`, owns both. Both sources are read as board text
 and parsed by one reader: the saved file, or the text KiCad gives for the board it
 holds (`SaveDocumentToString`). KiCad's `Zone` message cannot be used: in the
 repository's captures from a real KiCad 10 the `locked` field is absent, so a live
-lock would be unknown. Data shape: one `ZoneRecord`, and one function that, given all records and an index, decides
-whether that zone may be deleted. Both tools use it.
+lock would be unknown. Data shape: one `ZoneRecord`, and one function decides whether that
+zone may be deleted. Both tools use it.
 
 `ZoneRecord`: `uuid` (`uuid`, else the older `tstamp`; null when absent), `kind` (`copper`, `rule_area`,
 `graphical`, `teardrop`, `unknown`), `name`, `net` (copper only, else null),
@@ -68,7 +68,7 @@ the other. On such a mismatch the error names the source that was used and the
 | missing, empty or non-string `uuid` / `expected_zone_revision`; unknown key; not a `.kicad_pcb` with a `kicad_pcb` root | `invalid_argument` naming the field |
 | no board-level zone has the UUID (also a second identical call, and a zone inside a footprint) | `stale_target` |
 | the revision differs | `stale_target`, asks for a new `list_zones` |
-| more than one zone has the UUID | `ambiguous_target` |
+| another zone or any other board item has the same UUID | `ambiguous_target` |
 | locked zone, or a zone in a locked group at any level. Only an absent lock or `(locked no)` counts as unlocked; `(locked yes)`, `(locked)` and a bare `locked` are locked | `plan_blocked`: unlock it in KiCad |
 | teardrop | `plan_blocked`: KiCad generates it; change the teardrop settings |
 | a zone that names no layer (unknown kind) or has no UUID | `plan_blocked` |
@@ -87,6 +87,10 @@ error only when nothing can have changed: everything before `DeleteItems`, a
 KiCad status refusal of it, or a request that never reached KiCad. A delivered
 request without an answer already has its own class. Anything else after
 `DeleteItems` is `Uncertain` and becomes `mutation_outcome_uncertain`.
+
+The check and the deletion are two requests, because KiCad's API has no
+conditional delete. An edit made in KiCad in the moment between them is not seen.
+One KiCad undo brings the zone back.
 
 KiCad owns group membership there, and the deletion is one KiCad undo step.
 

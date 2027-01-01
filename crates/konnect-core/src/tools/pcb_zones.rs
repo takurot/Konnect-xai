@@ -7,6 +7,7 @@
 //! may go, so the list never offers a zone that the deletion refuses for its own
 //! state.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -14,6 +15,7 @@ use konnect_ipc::client::{IpcOutcomeUnknown, KiCadIpcClient};
 use konnect_ipc::gen::kiapi::common::types::DocumentSpecifier;
 use konnect_ipc::gen::kiapi::common::ApiStatusCode;
 use konnect_ipc::{is_transport_unreachable, ApiStatusError};
+use konnect_sexp::board::{uuid_index, UuidIndexEntry};
 use konnect_sexp::geometry::round6;
 use konnect_sexp::writer::{
     apply_edits, find_balanced_block, find_block_with_leading_whitespace,
@@ -128,6 +130,8 @@ enum ZoneLock {
 #[derive(Debug)]
 struct ZoneRecord {
     uuid: Option<String>,
+    /// Another item of the board has the same UUID.
+    shares_uuid: bool,
     kind: ZoneKind,
     name: String,
     net: Option<String>,
@@ -185,19 +189,13 @@ impl Extent {
     }
 }
 
-/// Why the zone at `index` cannot be deleted as it is.
-fn obstacle(zones: &[ZoneRecord], index: usize) -> Option<&'static str> {
-    let zone = &zones[index];
-    let Some(uuid) = &zone.uuid else {
+/// Why `zone` cannot be deleted as it is.
+fn obstacle(zone: &ZoneRecord) -> Option<&'static str> {
+    if zone.uuid.is_none() {
         return Some("the zone has no UUID, so it cannot be named; delete it in KiCad");
-    };
-    if zones
-        .iter()
-        .filter(|other| other.uuid.as_ref() == Some(uuid))
-        .count()
-        > 1
-    {
-        return Some("several zones share this UUID; delete the intended one in KiCad");
+    }
+    if zone.shares_uuid {
+        return Some("other items on the board share this UUID; delete the zone in KiCad");
     }
     match (zone.kind, zone.lock) {
         (ZoneKind::Teardrop, _) => Some(
@@ -220,11 +218,6 @@ fn select(
     expected: &str,
     source: BoardSource,
 ) -> Result<usize, CallToolResult> {
-    let mut matches = zones
-        .iter()
-        .enumerate()
-        .filter(|(_, zone)| zone.uuid.as_deref() == Some(uuid))
-        .map(|(index, _)| index);
     let (source_name, prefix) = match source {
         BoardSource::Live => ("live", LIVE_REVISION),
         _ => ("saved", SAVED_REVISION),
@@ -241,24 +234,24 @@ fn select(
             ),
         )
     };
-    let Some(index) = matches.next() else {
+    let Some(index) = zones
+        .iter()
+        .position(|zone| zone.uuid.as_deref() == Some(uuid))
+    else {
         return Err(stale(format!(
             "the {source_name} board has no zone of its own with UUID '{uuid}'"
         )));
     };
-    if matches.next().is_some() {
-        return Err(CallToolResult::error_kind(
-            ToolErrorKind::AmbiguousTarget {
-                target: format!("zone {uuid}"),
-                candidates: vec![uuid.to_string(); 2 + matches.count()],
-            },
-            format!(
-                "No zone was deleted: {}.",
-                obstacle(zones, index).unwrap_or("several zones share this UUID")
-            ),
-        ));
-    }
-    if let Some(reason) = obstacle(zones, index) {
+    if let Some(reason) = obstacle(&zones[index]) {
+        if zones[index].shares_uuid {
+            return Err(CallToolResult::error_kind(
+                ToolErrorKind::AmbiguousTarget {
+                    target: format!("zone {uuid}"),
+                    candidates: vec![uuid.to_string()],
+                },
+                format!("No zone was deleted: {reason}."),
+            ));
+        }
         return Err(CallToolResult::error_kind(
             ToolErrorKind::PlanBlocked {
                 operation: "delete_zone".to_string(),
@@ -409,7 +402,9 @@ impl<'a> BoardText<'a> {
     }
 
     fn zones(&self) -> Vec<ZoneRecord> {
-        self.with_head(&["zone"])
+        let identities = uuid_index(&self.tree);
+        let mut zones: Vec<ZoneRecord> = self
+            .with_head(&["zone"])
             .map(|(_, (start, _), node)| {
                 let uuid = identity(node).and_then(named);
                 // KiCad also writes `(locked yes)` on the members of a locked group.
@@ -422,7 +417,18 @@ impl<'a> BoardText<'a> {
                 };
                 zone_record(node, uuid, lock, self.revision(start))
             })
-            .collect()
+            .collect();
+        // The index covers `uuid` at any depth; older formats need the count.
+        let mut seen: HashMap<String, usize> = HashMap::new();
+        for uuid in zones.iter().filter_map(|zone| zone.uuid.clone()) {
+            *seen.entry(uuid).or_default() += 1;
+        }
+        for zone in &mut zones {
+            zone.shares_uuid = zone.uuid.as_ref().is_some_and(|uuid| {
+                seen[uuid] > 1 || matches!(identities.get(uuid), Some(UuidIndexEntry::Ambiguous))
+            });
+        }
+        zones
     }
 
     /// The hash of the zone at `start` without its fill, which KiCad computes
@@ -473,21 +479,26 @@ impl<'a> BoardText<'a> {
         let (start, end) = find_block_with_leading_whitespace(self.content, start)
             .ok_or("the zone's end could not be found")?;
         let mut edits = vec![SexpEdit::delete(start, end)];
-        let mut expected = children(&self.tree).to_vec();
+        let mut replaced = HashMap::new();
         let mut left = Vec::new();
         for (index, (start, _), group) in self.groups().filter(|(_, _, group)| holds(group, uuid)) {
             edits.extend(member_edits(self.content, start, uuid));
-            expected[index] = without_member(group, uuid);
+            let remaining = without_member(group, uuid);
             left.push(json!({
                 "name": group.get(1).and_then(SexpNode::as_str),
                 "uuid": identity(group),
-                "now_empty": members(&expected[index]).is_empty(),
+                "now_empty": members(&remaining).is_empty(),
             }));
+            replaced.insert(index, remaining);
         }
-        expected.remove(zone_index);
 
         let updated = apply_edits(self.content.to_string(), edits);
-        if parse_board(&updated)? != SexpNode::List(expected) {
+        let expected = children(&self.tree)
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| *index != zone_index)
+            .map(|(index, node)| replaced.get(&index).unwrap_or(node));
+        if !children(&parse_board(&updated)?).iter().eq(expected) {
             return Err("the planned text would change more than the zone".to_string());
         }
         Ok((updated, left))
@@ -589,15 +600,15 @@ fn zone_record(
                 .collect()
         })
         .unwrap_or_default();
-    let kind = if node.find("keepout").is_some() {
+    let kind = if layers.is_empty() {
+        ZoneKind::Unknown
+    } else if node.find("keepout").is_some() {
         ZoneKind::RuleArea
     } else if node
         .find("attr")
         .is_some_and(|attr| attr.find("teardrop").is_some())
     {
         ZoneKind::Teardrop
-    } else if layers.is_empty() {
-        ZoneKind::Unknown
     } else if layers.iter().any(|layer| layer.ends_with(".Cu")) {
         ZoneKind::Copper
     } else {
@@ -608,6 +619,7 @@ fn zone_record(
         .or_else(|| node.find("net").and_then(konnect_sexp::net::net_name));
     ZoneRecord {
         uuid,
+        shares_uuid: false,
         kind,
         name: node.find_str("name").unwrap_or_default().to_string(),
         net: net.filter(|_| kind == ZoneKind::Copper).and_then(named),
@@ -667,11 +679,10 @@ async fn handle_list_zones(args: &Value, ctx: &ToolContext) -> anyhow::Result<Ca
     };
     let listed: Vec<Value> = zones
         .iter()
-        .enumerate()
-        .filter(|(_, zone)| zone.kind != ZoneKind::Teardrop)
-        .map(|(index, zone)| {
+        .filter(|zone| zone.kind != ZoneKind::Teardrop)
+        .map(|zone| {
             let mut entry = zone.to_json();
-            entry["delete_blocked"] = json!(obstacle(&zones, index));
+            entry["delete_blocked"] = json!(obstacle(zone));
             entry
         })
         .collect();
