@@ -51,6 +51,10 @@ mod anchor;
 #[path = "sch_power_anchor_tests.rs"]
 mod anchor_tests;
 
+#[cfg(test)]
+#[path = "sch_power_rail_tests.rs"]
+mod rail_tests;
+
 const OPERATION: &str = "add_power_symbol";
 
 pub(super) fn tool() -> ToolDef {
