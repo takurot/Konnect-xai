@@ -6,6 +6,9 @@
 use crate::mcp::error::ToolErrorKind;
 use crate::mcp::protocol::CallToolResult;
 use crate::tool;
+use crate::tools::footprint_text::{
+    first_missing, inspect_texts, texts_arg, texts_schema, user_text_count,
+};
 use crate::tools::library_symbol_spec::{one_line, text_arg, SymbolProperties};
 use crate::tools::pad_spec::{
     chamfer_schema, drill_schema, fab_property_schema, margin_schema, pad_item_schema,
@@ -180,8 +183,9 @@ pub fn tools() -> Vec<ToolDef> {
                         "type": "string",
                         "enum": SILKSCREENS.map(|(_, name)| name),
                         "default": "outline",
-                        "description": "'outline' draws the outline, pin-1 dot and reference on F.SilkS. 'none' draws nothing there: the reference goes on F.Fab, where the cut corner still marks pin 1."
+                        "description": "'outline' draws the outline, pin-1 dot and reference on F.SilkS. 'none' draws none of these: the reference goes on F.Fab, where the cut corner still marks pin 1. Either way, `texts` go on the layer they name."
                     },
+                    "texts": texts_schema(),
                     "model": {
                         "type": "object",
                         "description": "Optional 3D model to associate with the footprint.",
@@ -406,7 +410,7 @@ pub fn tools() -> Vec<ToolDef> {
                     "footprint_path": { "type": "string", "description": "Path to .kicad_mod file, OR 'Library:Footprint' identifier" },
                     "project": { "type": "string", "description": "Path to the .kicad_pro file, or to the project directory that holds it, used to resolve project libraries (optional)" },
                     "include_pads": { "type": "boolean", "description": "Include typed pad geometry in footprint-local coordinates", "default": false },
-                    "include_graphics": { "type": "boolean", "description": "Include supported top-level footprint graphics in the response", "default": false },
+                    "include_graphics": { "type": "boolean", "description": "Include supported top-level footprint graphics and user text in the response", "default": false },
                     "graphics_layer": { "type": "string", "description": "Return graphics only from this canonical KiCad layer; implies include_graphics" }
                 },
                 "required": ["footprint_path"]
@@ -913,6 +917,14 @@ async fn handle_create_footprint(
         Ok(silkscreen) => silkscreen,
         Err(error) => return Ok(error),
     };
+    let texts = match texts_arg(args) {
+        Ok(texts) => texts,
+        Err(error) => return Ok(error),
+    };
+    let text_sexp: String = texts
+        .iter()
+        .map(|text| format!("\n  {}", text.to_sexp()))
+        .collect();
     let pad_geoms: Vec<PadGeom> = pads.iter().map(PadGeom::of).collect();
     let pad_sexp: String = pads
         .iter()
@@ -934,16 +946,22 @@ async fn handle_create_footprint(
     };
 
     let content = format!(
-        "(footprint \"{}\"\n  (version 20240108)\n  (generator \"konnect\")\n  (layer \"F.Cu\")\n  (descr \"{}\")\n  (attr {}){}{}{}\n)",
-        konnect_sexp::escaped_string(name), konnect_sexp::escaped_string(description), attr, pad_sexp, graphics, model_sexp
+        "(footprint \"{}\"\n  (version 20240108)\n  (generator \"konnect\")\n  (layer \"F.Cu\")\n  (descr \"{}\")\n  (attr {}){}{}{}{}\n)",
+        konnect_sexp::escaped_string(name), konnect_sexp::escaped_string(description), attr, pad_sexp, graphics, text_sexp, model_sexp
     );
 
     let read_back =
         parse_library_document(&content, "footprint", "output").and_then(|(tree, _)| {
             refuse_pads_that_differ(&tree, &pads)?;
-            Ok(written_courtyard_layers(&tree))
+            if let Some(index) = first_missing(&tree, &texts) {
+                return Err(invalid_library_argument(
+                    &format!("texts[{index}]"),
+                    "the generated text does not read back as requested; nothing was written",
+                ));
+            }
+            Ok((written_courtyard_layers(&tree), user_text_count(&tree)))
         });
-    let courtyard_layers = match read_back {
+    let (courtyard_layers, text_count) = match read_back {
         Ok(layers) => layers,
         Err(error) => return Ok(error),
     };
@@ -978,6 +996,7 @@ async fn handle_create_footprint(
             "footprint": name,
             "output": output.to_str().unwrap_or(""),
             "pad_count": pad_geoms.len(),
+            "text_count": text_count,
             "courtyard": !courtyard_layers.is_empty(),
             "courtyard_layers": courtyard_layers,
             "pin1_marked": !pad_geoms.is_empty(),
@@ -987,14 +1006,18 @@ async fn handle_create_footprint(
     ))
 }
 
+/// The courtyard layers a footprint draws a shape on. Text there is no courtyard.
 fn written_courtyard_layers(footprint: &SexpNode) -> Vec<&'static str> {
     let items = footprint.children().unwrap_or(&[]);
     ["F.CrtYd", "B.CrtYd"]
         .into_iter()
         .filter(|layer| {
-            items
-                .iter()
-                .any(|item| item.find_str("layer") == Some(layer))
+            items.iter().any(|item| {
+                matches!(
+                    item.head(),
+                    Some("fp_line" | "fp_arc" | "fp_rect" | "fp_circle" | "fp_poly" | "fp_curve")
+                ) && item.find_str("layer") == Some(layer)
+            })
         })
         .collect()
 }
@@ -4114,6 +4137,10 @@ mod library_outline_tests;
 mod library_symbol_tests;
 
 #[cfg(test)]
+#[path = "library_text_tests.rs"]
+mod library_text_tests;
+
+#[cfg(test)]
 #[path = "library_validation_tests.rs"]
 mod library_validation_tests;
 
@@ -5211,11 +5238,7 @@ pub(super) async fn handle_get_footprint_info(
         .iter()
         .filter(|node| node.head() == Some("pad"))
         .count();
-    let has_courtyard = footprint
-        .children()
-        .unwrap_or(&[])
-        .iter()
-        .any(|node| matches!(node.find_str("layer"), Some("B.CrtYd" | "F.CrtYd")));
+    let has_courtyard = !written_courtyard_layers(&footprint).is_empty();
     let has_3d = footprint.find("model").is_some();
 
     let mut response = json!({
@@ -5285,8 +5308,17 @@ pub(super) async fn handle_get_footprint_info(
                 return Ok(CallToolResult::error(reason));
             }
         };
+        let texts = match inspect_texts(&footprint, graphics_layer) {
+            Ok(texts) => texts,
+            Err(error) => return Ok(error),
+        };
+        let graphics = graphics
+            .iter()
+            .map(serde_json::to_value)
+            .chain(texts.into_iter().map(Ok))
+            .collect::<Result<Vec<_>, _>>()?;
         response["graphic_count"] = json!(graphics.len());
-        response["graphics"] = serde_json::to_value(graphics)?;
+        response["graphics"] = serde_json::Value::Array(graphics);
     }
 
     Ok(CallToolResult::json(&response))

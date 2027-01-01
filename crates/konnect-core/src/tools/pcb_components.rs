@@ -287,13 +287,15 @@ fn graphic_filled(node: &konnect_sexp::SexpNode) -> bool {
     matches!(node.find_str("fill"), Some("yes") | Some("solid"))
 }
 
-/// `(hide yes)` (modern) or a bare `hide` atom (legacy).
+/// `(hide yes)` (modern) or a bare `hide` atom (legacy). The atom comes after
+/// the keyword, the kind or name, and the content, which may read "hide".
 fn text_hidden(node: &konnect_sexp::SexpNode) -> bool {
     node.find_str("hide") == Some("yes")
         || node
             .children()
             .unwrap_or_default()
             .iter()
+            .skip(3)
             .any(|child| child.as_str() == Some("hide"))
 }
 

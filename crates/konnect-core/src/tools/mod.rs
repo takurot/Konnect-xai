@@ -20,6 +20,7 @@ mod footprint_fields;
 mod footprint_graphics;
 mod footprint_metadata;
 mod footprint_models;
+mod footprint_text;
 pub mod integration;
 mod jlcpcb_midpoints;
 mod lcsc_packages;
@@ -60,6 +61,11 @@ pub mod sch_batch;
 mod sch_batch_field_edit_tests;
 #[cfg(test)]
 mod sch_batch_outcome_tests;
+mod sch_block_items;
+mod sch_block_move;
+#[cfg(test)]
+mod sch_block_move_tests;
+mod sch_block_symbols;
 pub mod sch_bus;
 pub mod sch_components;
 pub(crate) mod sch_connectivity;

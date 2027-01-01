@@ -365,8 +365,8 @@ create_footprint(
 
 ### Existing Footprint Graphics
 
-Use `set_footprint_graphics` to add or change line, arc, rectangle, circle, or polygon
-primitives in an existing `.kicad_mod`. Never patch the file directly.
+Use `set_footprint_graphics` to add or change line, arc, rectangle, circle, polygon or text
+items in an existing `.kicad_mod`. Never patch the file directly.
 
 ```text
 set_footprint_graphics(
@@ -378,9 +378,13 @@ set_footprint_graphics(
 ```
 
 - `append` preserves existing supported graphics on the selected layer.
-- `replace` replaces all supported graphics on the selected layer in one atomic write.
-- `delete` removes all supported graphics on the selected layer.
-- Text, pads, properties, models, groups, and graphics on other layers are preserved.
+- `replace` swaps the kinds it lists on the selected layer in one atomic write: shapes
+  replace all its shapes, `text` items replace all its user text.
+- `delete` removes all shapes on the selected layer, not its text.
+- `text` items take `text`, `at`, and optionally `rotation`, `height_mm`, `width_mm`,
+  `thickness_mm` and `knockout`. `create_footprint` takes the same in `texts`, plus
+  `layer`. Text on a `B.*` layer is mirrored for you.
+- The reference and value, pads, properties, models, groups, and graphics on other layers are preserved.
 - Replacement/deletion stops with a conflict if a selected graphic belongs to a group;
   do not work around this by editing the file.
 - Polygons close automatically. Supply at least three distinct points; repeating the

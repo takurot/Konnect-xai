@@ -231,6 +231,9 @@ fn validate_user_text(text: &konnect_sexp::SexpNode) -> Result<()> {
                     bail!("fp_text user contains duplicate 'layer' clauses");
                 }
                 saw_layer = true;
+                if clause.get(2).and_then(konnect_sexp::SexpNode::as_str) == Some("knockout") {
+                    bail!("fp_text user 'knockout' is not supported losslessly");
+                }
                 if clause.children().map_or(0, |children| children.len()) != 2
                     || clause
                         .get(1)
