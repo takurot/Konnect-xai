@@ -94,6 +94,7 @@ Follow this sequence for a clean PCB workflow:
    replaces the outer outline and keeps closed line cutouts inside it. `add_board_outline`
    appends, so before reusing it for the outer outline, clear the old one with
    `delete_graphics(layer='Edge.Cuts')`; otherwise two overlapping outlines fail DRC.
+   For any other shape use `add_board_outline_path` on a board without an outline.
 2. **Update from schematic** — call `update_pcb_from_schematic` first with
    `dry_run: true`. Review `status`, `coverage`, `diagnostics`, and staged positions.
    Apply only with `dry_run: false` and the exact returned
@@ -372,6 +373,22 @@ add_zone(board, net_name, layer, points, clearance?, min_width?,
   numeric `x`/`y`, and a self-intersecting or zero-area outline. In file mode
   on a KiCad 10 board the net must already be carried by a pad, track or via;
   a name only another zone uses is refused too.
+
+### add_board_outline_path
+
+```
+add_board_outline_path(board, points)
+```
+
+- `points` are the corners in order, `{x, y}` in mm. The last is joined to the first.
+  `arc_through: {x, y}` in a corner makes the edge to the next one an arc through that
+  point. A circle is two corners with an arc each.
+- Get the dimensions of a card, enclosure or connector from the user or a drawing. Do not
+  write a standard shape from memory.
+- It refuses when `Edge.Cuts` already holds a shape. Look at it first with
+  `delete_graphics(layer='Edge.Cuts', dry_run=true)`: deleting it also deletes cutouts.
+- It draws no cutouts. Run DRC afterwards and refill zones.
+- `auto_place_from_schematic` needs a rectangular outline.
 
 ### add_rule_area
 
