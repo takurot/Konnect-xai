@@ -1142,3 +1142,82 @@ fn footprint_locks_round_trip_on_the_open_board() {
     assert!(items(&before) == items(&text()), "more than a lock changed");
     assert_eq!(std::fs::read(&board).unwrap(), before_file);
 }
+
+/// Move one pad of each footprint of the open board to another net, to a new
+/// net, to none and back. No footprint may end up different.
+#[test]
+#[ignore = "requires KiCad's PCB Editor holding KONNECT_LIVE_KICAD_BOARD"]
+fn pad_nets_round_trip_on_the_open_board() {
+    let board = std::path::PathBuf::from(
+        std::env::var("KONNECT_LIVE_KICAD_BOARD")
+            .expect("KONNECT_LIVE_KICAD_BOARD must name the open board"),
+    );
+    let socket = std::env::var("KICAD_API_SOCKET").expect("KICAD_API_SOCKET is required");
+    let before_file = std::fs::read(&board).unwrap();
+    // KiCad builds the teardrops of an edited pad anew, and they are zones.
+    let items = |kinds: &[&str]| -> Vec<SexpNode> {
+        let text = KiCadIpcClient::new(&socket)
+            .save_document_to_string()
+            .unwrap();
+        let board = parse_sexp(&text).unwrap();
+        let items = board.children().unwrap().iter();
+        items
+            .filter(|item| item.head().is_some_and(|head| kinds.contains(&head)))
+            .cloned()
+            .collect()
+    };
+    let copper = ["segment", "arc", "via"];
+    let (footprints, tracks) = (items(&["footprint"]), items(&copper));
+    let mut mcp = McpProcess::spawn(&socket);
+    mcp.tool("load_toolset", json!({"name": "pcb_components"}));
+    let mut call = |tool: &str, mut args: Value| -> Value {
+        args["board"] = json!(board);
+        let response = mcp.request("tools/call", json!({"name": tool, "arguments": args}));
+        let text = response["result"]["content"][0]["text"].as_str().unwrap();
+        serde_json::from_str(text).unwrap()
+    };
+    let listed = call("get_component_list", json!({}));
+    let components = listed["components"].as_array().unwrap().clone();
+    let unique = |component: &&Value| {
+        let same = |other: &&Value| other["reference"] == component["reference"];
+        components.iter().filter(same).count() == 1 && component["locked"] == false
+    };
+    let (mut turned, mut refused) = (0, 0);
+    let mut last_net = json!("KONNECT_LIVE_NET");
+    for component in components.iter().filter(unique) {
+        let reference = &component["reference"];
+        let pads = call("get_component_pads", json!({"reference": reference}));
+        let Some(pad) = pads["pads"].as_array().unwrap().iter().find(|pad| {
+            pad["net"].as_str().is_some_and(|net| !net.is_empty()) && pad["net"] != last_net
+        }) else {
+            continue;
+        };
+        let (number, was) = (&pad["number"], &pad["net"]);
+        for (net, new) in [
+            (&last_net, turned == 0),
+            (&json!(format!("KONNECT {reference}")), true),
+            (&json!(""), false),
+            (was, false),
+        ] {
+            let request =
+                json!({"reference": reference, "pad": number, "net": net, "create_net": new});
+            let edited = call("edit_component", request.clone());
+            if edited["error"]["kind"] == "plan_blocked" {
+                println!("LIVE_PAD_NET_REFUSED {}", edited["message"]);
+                refused += 1;
+                break;
+            }
+            assert_eq!(edited["source"], "ipc", "{request}: {edited}");
+            assert_eq!(edited["changed"], true, "{request}: {edited}");
+            assert_eq!(edited["net_created"], new, "{request}: {edited}");
+            assert_eq!(call("edit_component", request.clone())["changed"], false);
+            assert!(tracks == items(&copper), "{request}: a track changed");
+            turned += usize::from(net == was);
+        }
+        last_net = was.clone();
+    }
+    println!("LIVE_PAD_NETS round trips: {turned}, refused: {refused}");
+    assert!(turned > 0);
+    assert!(footprints == items(&["footprint"]), "a footprint changed");
+    assert_eq!(std::fs::read(&board).unwrap(), before_file);
+}

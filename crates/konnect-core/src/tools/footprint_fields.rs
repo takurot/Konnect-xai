@@ -1013,6 +1013,16 @@ fn file_difference(
     })
 }
 
+/// The footprint with the KIID `id` in a parsed board.
+fn footprint_by_id<'a>(
+    root: &'a konnect_sexp::SexpNode,
+    id: &str,
+) -> Option<&'a konnect_sexp::SexpNode> {
+    root.find_all("footprint")
+        .into_iter()
+        .find(|fp| fp.find_str("uuid").or_else(|| fp.find_str("tstamp")) == Some(id))
+}
+
 /// [`file_difference`] for the footprints `ids`, leaving out the clauses that
 /// `is_edited` names.
 fn clause_difference<'i>(
@@ -1030,17 +1040,13 @@ fn clause_difference<'i>(
         (Ok(b), Ok(a)) => (b, a),
         (Err(e), _) | (_, Err(e)) => return Some(e),
     };
-    fn by_id<'a>(root: &'a SexpNode, id: &str) -> Option<&'a SexpNode> {
-        root.find_all("footprint")
-            .into_iter()
-            .find(|fp| fp.find_str("uuid").or_else(|| fp.find_str("tstamp")) == Some(id))
-    }
     fn kept(footprint: &SexpNode, is_edited: impl Fn(&SexpNode) -> bool) -> Vec<&SexpNode> {
         let clauses = footprint.children().unwrap_or_default().iter();
         clauses.filter(|clause| !is_edited(clause)).collect()
     }
     for id in ids {
-        let (Some(was), Some(is)) = (by_id(&before, id), by_id(&after, id)) else {
+        let (Some(was), Some(is)) = (footprint_by_id(&before, id), footprint_by_id(&after, id))
+        else {
             return Some(format!(
                 "footprint {id} is missing from the saved board text"
             ));
@@ -1626,6 +1632,8 @@ fn run_file(
 mod file;
 #[path = "footprint_lock.rs"]
 pub(super) mod lock;
+#[path = "footprint_pad_net.rs"]
+pub(super) mod pad_net;
 
 #[cfg(test)]
 #[path = "footprint_fields_tests.rs"]
