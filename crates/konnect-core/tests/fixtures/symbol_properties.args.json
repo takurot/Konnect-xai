@@ -1,0 +1,19 @@
+{
+  "name": "Sensor",
+  "reference_prefix": "U",
+  "value": "Sensor",
+  "datasheet": "https://example.com/sensor.pdf",
+  "footprint": "Package_SO:SOIC-8_3.9x4.9mm_P1.27mm",
+  "description": "I2C sensor, \"wide\" range",
+  "keywords": "sensor i2c",
+  "fp_filters": ["SOIC*3.9x4.9mm*", "TSSOP*"],
+  "fields": {"MPN": "SENS-1", "LCSC": "C1234", "Notes": "C:\\parts (at 1 2)"},
+  "pins": [
+    {"number": "1", "name": "VDD", "type": "power_in", "x": -7.62, "y": 2.54, "angle": 0},
+    {"number": "2", "name": "GND", "type": "power_in", "x": -7.62, "y": -2.54, "angle": 0},
+    {"number": "3", "name": "GND", "type": "passive", "x": -7.62, "y": -2.54, "angle": 0, "hide": true},
+    {"number": "4", "name": "SDA", "type": "bidirectional", "x": 7.62, "y": 2.54, "angle": 180},
+    {"number": "5", "name": "VDDIO", "type": "power_in", "x": 7.62, "y": 0, "angle": 180, "hide": true},
+    {"number": "6", "name": "NC", "type": "no_connect", "x": 7.62, "y": -2.54, "angle": 180, "hide": true}
+  ]
+}
