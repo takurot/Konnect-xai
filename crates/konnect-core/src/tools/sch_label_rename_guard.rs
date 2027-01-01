@@ -671,9 +671,19 @@ impl SheetNets {
 
     /// The names of the sheet pins on the net of the label with this uuid.
     pub(crate) fn sheet_pins_on_label_net(&mut self, uuid: &str) -> Vec<String> {
-        let Some(root) = self.label_root(uuid) else {
-            return Vec::new();
-        };
+        match self.label_root(uuid) {
+            Some(root) => self.sheet_pins_of_root(root),
+            None => Vec::new(),
+        }
+    }
+
+    /// Every name on the net at `root`, through `analysis_net_name`.
+    pub(crate) fn names_of_root(&self, root: NetGraphRoot) -> BTreeSet<String> {
+        self.graph.aliases_of_root(root)
+    }
+
+    /// The names of the sheet pins on the net at `root`.
+    pub(crate) fn sheet_pins_of_root(&self, root: NetGraphRoot) -> Vec<String> {
         self.roots
             .iter()
             .filter(|(_, item_root)| **item_root == root)

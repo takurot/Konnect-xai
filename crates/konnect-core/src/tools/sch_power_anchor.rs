@@ -2,9 +2,9 @@
 //! with the symbol turned so its body extends away from the part (#37 slice
 //! A2, `docs/plans/issue-37-power-symbols.md`).
 
-use super::{placed_power_symbols, PlacedPower};
+use super::PlacedPower;
 use crate::mcp::protocol::CallToolResult;
-use crate::tools::sch_connectivity::analysis_net_name;
+use crate::tools::sch_connectivity::{analysis_net_name, NetRoot};
 use crate::tools::sch_label_rename_guard::SheetNets;
 use crate::tools::sch_values::{check_schematic_coord, schematic_coord, SCHEMATIC_COORD_LIMIT_MM};
 use crate::tools::sch_wiring::{ambiguous_reference_result, resolve_placed_pin};
@@ -117,17 +117,63 @@ impl PowerAnchor {
                 body,
             } => (reference, pin_number, *body),
         };
-        let [pin] = pins else {
-            return Err(invalid_arg(
-                "power_net",
-                &format!(
-                    "{lib_id} has {} pins where it is placed; a pin anchor needs a power symbol \
-                     with exactly one",
-                    pins.len()
-                ),
-            ));
-        };
-        let target = PinTarget::resolve(tree, reference, pin_number, body)?;
+        let pin = only_pin(lib_id, pins)?;
+        Placing::on_pin(
+            lib_id,
+            pin,
+            PinTarget::resolve(tree, reference, pin_number, body)?,
+        )
+    }
+
+    pub(super) fn to_json(&self, placing: &Placing) -> Value {
+        match (self, &placing.target) {
+            (
+                Self::Pin {
+                    reference,
+                    pin_number,
+                    ..
+                },
+                Some(target),
+            ) => json!({
+                "reference": reference,
+                "pin_number": pin_number,
+                "direction": target.direction,
+            }),
+            _ => Value::Null,
+        }
+    }
+}
+
+/// The one pin of a power symbol that goes on a named pin.
+pub(super) fn only_pin<'a>(lib_id: &str, pins: &'a [LibPin]) -> Result<&'a LibPin, CallToolResult> {
+    let [pin] = pins else {
+        return Err(invalid_arg(
+            "power_net",
+            &format!(
+                "{lib_id} has {} pins where it is placed; a pin anchor needs a power symbol \
+                 with exactly one",
+                pins.len()
+            ),
+        ));
+    };
+    Ok(pin)
+}
+
+/// Where the new symbol goes.
+pub(super) struct Placing {
+    pub(super) at: (f64, f64),
+    pub(super) rotation: f64,
+    pub(super) target: Option<PinTarget>,
+}
+
+impl Placing {
+    /// `lib_id`, whose one pin is `pin`, with that pin on `target` and its
+    /// body extending the way `target` says.
+    pub(super) fn on_pin(
+        lib_id: &str,
+        pin: &LibPin,
+        target: PinTarget,
+    ) -> Result<Self, CallToolResult> {
         let Some(rotation) = rotation_for(pin.rotation, target.body) else {
             return Err(invalid_arg(
                 "power_net",
@@ -155,50 +201,29 @@ impl PowerAnchor {
                 ),
             ));
         }
-        Ok(Placing {
+        Ok(Self {
             at: (x, y),
             rotation,
             target: Some(target),
         })
     }
-
-    pub(super) fn to_json(&self, placing: &Placing) -> Value {
-        match (self, &placing.target) {
-            (
-                Self::Pin {
-                    reference,
-                    pin_number,
-                    ..
-                },
-                Some(target),
-            ) => json!({
-                "reference": reference,
-                "pin_number": pin_number,
-                "direction": target.direction,
-            }),
-            _ => Value::Null,
-        }
-    }
-}
-
-/// Where the new symbol goes.
-pub(super) struct Placing {
-    pub(super) at: (f64, f64),
-    pub(super) rotation: f64,
-    pub(super) target: Option<PinTarget>,
 }
 
 /// The pin a pin anchor names, as the sheet places it.
+#[derive(Clone)]
 pub(super) struct PinTarget {
     pub(super) at: (f64, f64),
-    body: f64,
+    /// The way the new symbol's body extends, a Y-up quadrant.
+    pub(super) body: f64,
     direction: &'static str,
     pub(super) hidden: bool,
     pub(super) name: String,
+    /// The reference and uuid of the placement that owns the pin.
+    pub(super) placement: (String, Option<String>),
 }
 
 impl PinTarget {
-    fn resolve(
+    pub(super) fn resolve(
         tree: &SexpNode,
         reference: &str,
         pin_number: &str,
@@ -222,7 +247,7 @@ impl PinTarget {
             ambiguous_reference_result(&error)
                 .unwrap_or_else(|| invalid_arg("pin_number", &error.to_string()))
         })?;
-        let Some((pin, t)) = active_pin(tree, &library, reference, pin_number) else {
+        let Some((pin, instance)) = active_pin(tree, &library, reference, pin_number) else {
             return Err(invalid_arg(
                 "pin_number",
                 &format!(
@@ -230,6 +255,7 @@ impl PinTarget {
                 ),
             ));
         };
+        let t = instance.pin_transform();
         let body = body.unwrap_or_else(|| pin_outward_direction(&pin, t));
         let direction = BODY_DIRECTIONS
             .iter()
@@ -241,6 +267,7 @@ impl PinTarget {
             direction,
             hidden: pin.hidden,
             name: format!("{reference} pin {pin_number}"),
+            placement: (instance.reference, instance.uuid),
         })
     }
 }
@@ -296,14 +323,14 @@ fn body_direction(args: &Value) -> Result<Option<f64>, CallToolResult> {
 }
 
 /// The pin numbered `pin_number` in the unit and body style a placement of
-/// `reference` is drawn with, and the transform placing it. Ambiguity and a
+/// `reference` is drawn with, and that placement. Ambiguity and a
 /// missing part are refused before this by `resolve_placed_pin`.
 fn active_pin(
     tree: &SexpNode,
     library: &[&SexpNode],
     reference: &str,
     pin_number: &str,
-) -> Option<(LibPin, PinTransform)> {
+) -> Option<(LibPin, SymbolInstance)> {
     tree.find_all("symbol").into_iter().find_map(|placement| {
         let instance = extract_symbol_instance(placement).filter(|instance| {
             instance.reference == reference || instance.uuid.as_deref() == Some(reference)
@@ -312,30 +339,29 @@ fn active_pin(
         extract_lib_pins_for_placement(definition, placement, instance.unit)
             .into_iter()
             .find(|pin| pin.number == pin_number)
-            .map(|pin| (pin, instance.pin_transform()))
+            .map(|pin| (pin, instance))
     })
 }
 
-/// A `(power)` symbol already on the target pin's net in the file as read,
-/// by the name KiCad gives it: its placed Value names the rail, it has the
-/// new symbol's scope, and a pin of the new pin's electrical type on that
-/// net. Same-name joins count, as KiCad joins them on a sheet.
-pub(super) fn already_on_rail(
-    before: &str,
-    tree: &SexpNode,
+/// The `(power)` symbol of `placed` already on the net at `root` under the
+/// name KiCad gives it: its placed Value names the rail, it has the new
+/// symbol's scope, and a pin of the new pin's electrical type on that net.
+/// Same-name joins count, as KiCad joins them on a sheet.
+pub(super) fn already_on_rail<'a>(
+    nets: &mut SheetNets,
+    placed: &'a [PlacedPower],
     power_net: &str,
-    new: &PlacedPower,
-    target: &PinTarget,
-) -> Result<Option<PlacedPower>, String> {
-    let mut nets = SheetNets::with_power_pins(before)?;
-    let root = nets.root_at(target.at.0, target.at.1);
+    global: bool,
+    kind: &str,
+    root: NetRoot,
+) -> Option<&'a PlacedPower> {
     let rail = analysis_net_name(power_net);
-    Ok(placed_power_symbols(tree).into_iter().find(|symbol| {
+    placed.iter().find(|symbol| {
         analysis_net_name(&symbol.instance.value) == rail
-            && symbol.global == new.global
-            && symbol.pins.iter().any(|pin| {
-                new.pins.iter().any(|want| want.kind == pin.kind)
-                    && nets.root_at(pin.at.0, pin.at.1) == root
-            })
-    }))
+            && symbol.global == global
+            && symbol
+                .pins
+                .iter()
+                .any(|pin| pin.kind == kind && nets.root_at(pin.at.0, pin.at.1) == root)
+    })
 }
