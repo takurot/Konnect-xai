@@ -622,6 +622,7 @@ async fn an_edit_that_deletes_a_group_member_is_not_reversed() {
     assert_kind(&result, "mutation_outcome_uncertain");
     let message = message(&result);
     assert!(message.contains(&id(1)), "{message}");
+    assert!(message.contains("was in a group"), "{message}");
     assert!(message.contains("New items have these UUIDs"), "{message}");
     assert_eq!(live.held().commits.len(), 1, "no second commit");
 }

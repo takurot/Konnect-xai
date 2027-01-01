@@ -109,8 +109,15 @@ pub(super) fn edit_live(
     if found.other.is_empty() && found.nets.is_empty() {
         return Ok(LiveOutcome::Done(done(&plan, &before, &after)));
     }
-    if !found.other.is_empty() || !can_be_created_again(&before, &plan) {
+    if !found.other.is_empty() {
         return uncertain(format!("on read-back {}", some_of(&found.all())));
+    }
+    if !can_be_created_again(&before, &plan) {
+        return uncertain(format!(
+            "on read-back {}. The rest of the edit was done. It was not reversed, because a deleted \
+             item was in a group and would not return to it",
+            some_of(&found.nets)
+        ));
     }
     match edit.reverse(&before, &after, &plan, old) {
         Ok(()) => Ok(LiveOutcome::Refused(reversed(found.nets))),

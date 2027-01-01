@@ -73,7 +73,8 @@ pub(super) fn edit_tool() -> ToolDef {
          are refused. Added vias are through vias, and nets must exist on the board. An added \
          item that is already there is reported, not repeated. With KiCad (10.0.8 or newer) live \
          on this board the edit is one undo step there, and the board is read back: if KiCad \
-         moves copper back to the net of a connected pad, the edit is reversed and refused. \
+         moves copper back to the net of a connected pad, the edit is reversed and refused, \
+         or reported as uncertain if it deleted a member of a group. \
          Only when no live KiCad holds the board is the saved file edited, with a warning. \
          Clearance is not checked: refill the zones and run DRC afterwards.",
         json!({
