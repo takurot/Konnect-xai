@@ -109,12 +109,14 @@ fn requested_outline(args: &Value) -> Result<Outline, CallToolResult> {
         .map(|(index, value)| corner(index, value))
         .collect::<Result<Vec<_>, _>>()?;
     // A contour may also be given closed, with its first corner repeated.
-    if corners.len() > 2
-        && corners.first().map(|corner| corner.at) == corners.last().map(|corner| corner.at)
-        && corners
-            .last()
-            .is_some_and(|last| last.arc_through.is_none())
-    {
+    let repeats_the_first = match corners.as_slice() {
+        [first, _, .., last] => {
+            last.at == first.at
+                && (last.arc_through.is_none() || last.arc_through == first.arc_through)
+        }
+        _ => false,
+    };
+    if repeats_the_first {
         corners.pop();
     }
     Outline::closed(&corners).map_err(|reason| invalid_arg("points", &reason))
@@ -206,7 +208,12 @@ fn edge_of(kind: &str, node: &SexpNode) -> Option<Edge> {
     let (start, end) = (vertex("start")?, vertex("end")?);
     match kind {
         "line" => Some(Edge::Line { start, end }),
-        "arc" => Edge::arc(start, vertex("mid")?, end),
+        "arc" => {
+            // The middle point stays as stored: KiCad mirrors an arc whose middle
+            // point is near an end, so such an arc must not match a request.
+            let mid = vertex("mid")?;
+            Edge::arc(start, mid, end).map(|_| Edge::Arc { start, mid, end })
+        }
         _ => None,
     }
 }

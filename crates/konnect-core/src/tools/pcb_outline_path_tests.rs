@@ -161,6 +161,39 @@ async fn an_outline_kicad_saved_is_recognised() {
     assert_eq!(read(&path), saved);
 }
 
+/// KiCad draws an arc whose stored middle point is near an end on the wrong side,
+/// so that is not the requested arc although it lies on the same circle.
+#[tokio::test]
+async fn an_arc_kicad_would_mirror_is_not_the_requested_one() {
+    let d_shape = json!({ "points": [
+        { "x": 0, "y": 0, "arc_through": { "x": 5, "y": -5 } }, { "x": 10, "y": 0 }
+    ] });
+    let (_dir, path) = board(&bare());
+    ok(add(&path, d_shape.clone(), &offline()).await);
+    let written = read(&path);
+    let near_the_start = written.replace("(mid 5 -5)", "(mid 0.00001 -0.01)");
+    assert_ne!(near_the_start, written);
+    std::fs::write(&path, &near_the_start).unwrap();
+    assert_kind(&add(&path, d_shape, &offline()).await, "plan_blocked");
+    assert_eq!(read(&path), near_the_start);
+}
+
+/// The first corner may be repeated at the end, also when an arc starts there.
+#[tokio::test]
+async fn a_repeated_first_corner_closes_the_outline() {
+    let first = json!({ "x": 0, "y": 0, "arc_through": { "x": 5, "y": -5 } });
+    let second = json!({ "x": 10, "y": 0, "arc_through": { "x": 5, "y": 5 } });
+    let (_dir, path) = board(&bare());
+    let closed = json!({ "points": [first, second, first] });
+    assert_eq!(ok(add(&path, closed, &offline()).await)["arc_count"], 2);
+
+    let (_dir, path) = board(&bare());
+    let another = json!({ "x": 0, "y": 0, "arc_through": { "x": 5, "y": -4 } });
+    let contradicting = json!({ "points": [first, second, another] });
+    assert_refused(&add(&path, contradicting, &offline()).await, "points");
+    assert_eq!(read(&path), bare());
+}
+
 // ─── Refusals ────────────────────────────────────────────────────────────────
 
 fn bad_points() -> Vec<Value> {
