@@ -6,7 +6,7 @@
 use anyhow::Context;
 use konnect_sexp::geometry::{board_to_footprint_local, fmt_mm, transform_pad};
 use konnect_sexp::writer::{
-    apply_edits, find_block_starts, find_direct_child_blocks, find_direct_child_blocks_at, SexpEdit,
+    apply_edits, find_direct_child_blocks, find_direct_child_blocks_at, SexpEdit,
 };
 
 /// Where a footprint is, in mm and degrees.
@@ -48,21 +48,64 @@ pub(super) fn carry_zones(footprint: &str, from: Anchor, to: Anchor) -> anyhow::
 /// Where each point of a zone's outlines is in `zone`.
 fn zone_points(zone: &str) -> anyhow::Result<Vec<(usize, usize)>> {
     let mut points = Vec::new();
-    for pts in find_block_starts(zone, "pts") {
-        for (start, end) in find_direct_child_blocks_at(zone, pts) {
-            match konnect_sexp::parse_sexp(&zone[start..end])?.head() {
-                Some("xy") => points.push((start, end)),
-                Some("arc") => points.extend(find_direct_child_blocks_at(zone, start)),
-                other => anyhow::bail!("a footprint zone has an unknown outline item {other:?}"),
+    for polygon in named(zone, 0, &["polygon", "filled_polygon"])? {
+        for pts in named(zone, polygon, &["pts"])? {
+            for (start, end, head) in children(zone, pts)? {
+                match head.as_str() {
+                    "xy" => points.push((start, end)),
+                    "arc" => points.extend(arc_points(zone, start)?),
+                    other => {
+                        anyhow::bail!("a footprint zone has an unknown outline item '{other}'")
+                    }
+                }
             }
         }
     }
     Ok(points)
 }
 
+fn arc_points(zone: &str, arc: usize) -> anyhow::Result<Vec<(usize, usize)>> {
+    let (points, heads): (Vec<_>, Vec<_>) = children(zone, arc)?
+        .into_iter()
+        .map(|(start, end, head)| ((start, end), head))
+        .unzip();
+    anyhow::ensure!(
+        heads == ["start", "mid", "end"],
+        "a footprint zone has an arc without its start, mid and end"
+    );
+    Ok(points)
+}
+
+/// Where the child lists with one of these keywords start.
+fn named(source: &str, parent: usize, keywords: &[&str]) -> anyhow::Result<Vec<usize>> {
+    let children = children(source, parent)?.into_iter();
+    Ok(children
+        .filter(|(_, _, head)| keywords.contains(&head.as_str()))
+        .map(|(start, _, _)| start)
+        .collect())
+}
+
+/// The direct child lists of the list at `parent`, each with its keyword.
+fn children(source: &str, parent: usize) -> anyhow::Result<Vec<(usize, usize, String)>> {
+    find_direct_child_blocks_at(source, parent)
+        .into_iter()
+        .map(|(start, end)| {
+            let node = konnect_sexp::parse_sexp(&source[start..end])?;
+            let head = node
+                .head()
+                .context("a footprint zone has a list without a keyword")?;
+            Ok((start, end, head.to_string()))
+        })
+        .collect()
+}
+
 fn carry_point(point: &str, from: Anchor, to: Anchor) -> anyhow::Result<String> {
     let node = konnect_sexp::parse_sexp(point)?;
     let head = node.head().context("an outline point has no keyword")?;
+    anyhow::ensure!(
+        node.children().is_some_and(|items| items.len() == 3),
+        "{point} is not a point"
+    );
     let coordinate = |index| {
         let value = node.get_f64(index).filter(|value: &f64| value.is_finite());
         value.with_context(|| format!("{point} is not a point"))

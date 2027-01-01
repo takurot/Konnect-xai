@@ -108,6 +108,18 @@ fn moving_and_turning_a_footprint_carries_its_zones() {
 }
 
 #[test]
+fn a_zone_is_found_whatever_the_space_round_its_keywords() {
+    let placed = place(10.0, 20.0, 0.0).unwrap();
+    let spaced = placed
+        .replacen("(pts\n\t\t\t\t(xy 14", "( pts\n\t\t\t\t( xy 14", 1)
+        .replacen("(filled_polygon", "(\nfilled_polygon", 1);
+    assert_eq!(spaced.len(), placed.len() + 3);
+    let update = FootprintPlacementUpdate::Move { x: 100.0, y: 50.0 };
+    let moved = update_footprint_placement(&spaced, update).unwrap();
+    assert_eq!(vertices(&moved), UNTURNED);
+}
+
+#[test]
 fn a_zone_that_cannot_be_carried_is_refused() {
     let reason = place(2145.0, 0.0, 0.0).unwrap_err();
     assert!(reason.contains("zone"), "{reason}");
@@ -116,6 +128,8 @@ fn a_zone_that_cannot_be_carried_is_refused() {
         ("(xy 14 19)", "(xy 14)"),
         ("(xy 14 19)", "(xy 14 NaN)"),
         ("(arc ", "(curve "),
+        ("(mid ", "(middle "),
+        ("(xy 14 19)", "(xy 14 19 (pts (xy 1 2)))"),
     ] {
         let broken = placed.replacen(from, to, 1);
         assert_ne!(broken, placed, "{from}");

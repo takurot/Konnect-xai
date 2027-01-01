@@ -248,10 +248,13 @@ fn outline_arg(args: &Value, field: &str) -> Result<Vec<(f64, f64)>, CallToolRes
     if outline.len() < 3 {
         return Err(invalid_arg(field, "needs at least three different points"));
     }
-    // Whole numbers keep the crossing test exact.
+    // Small whole numbers keep the crossing test exact: nanometres from the
+    // first corner.
+    let nanometres = |mm: f64| (mm * NM_PER_MM).round();
+    let (x0, y0) = (nanometres(outline[0].0), nanometres(outline[0].1));
     let nanometres: Vec<_> = outline
         .iter()
-        .map(|(x, y)| ((x * NM_PER_MM).round(), (y * NM_PER_MM).round()))
+        .map(|&(x, y)| (nanometres(x) - x0, nanometres(y) - y0))
         .collect();
     if !super::pcb_board::is_simple_polygon(&nanometres) {
         return Err(invalid_arg(
