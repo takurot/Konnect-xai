@@ -465,6 +465,7 @@ fn malformed_or_repeated_modelled_clauses_are_refused_by_name() {
         ("thru_hole circle (at 0 0) (size 1 1) (drill (offset 1 0)) (layers \"*.Cu\")", "drill"),
         ("np_thru_hole circle (at 0 0) (size 1 1) (drill (offset 1 0)) (layers \"*.Cu\")", "drill"),
         ("thru_hole circle (at 0 0) (size 1 1) (drill 1 (offset 0 3000)) (layers \"*.Cu\")", "drill"),
+        ("thru_hole circle (at 0 0) (size 1 1) (drill 1 (offset 0 -2147.483648)) (layers \"*.Cu\")", "drill"),
         ("thru_hole circle (at 0 0) (size 1 1) (drill 1 (offset 0 0) (offset 1 1)) (layers \"*.Cu\")", "drill"),
         ("thru_hole circle (at 0 0) (size 1 1) (drill 1 (offset x 0)) (layers \"*.Cu\")", "drill"),
         ("thru_hole circle (at 0 0) (size 1 1) (drill 1) (layers \"*.Cu\") (remove_unused_layers maybe)", "remove_unused_layers"),

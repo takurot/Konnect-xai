@@ -241,7 +241,9 @@ pub(crate) fn read_drill(clause: &SexpNode) -> Result<Drill, PadRefusal> {
                     length_nm(item, 1, "drill", "pad drill offset is invalid")?,
                     length_nm(item, 2, "drill", "pad drill offset is invalid")?,
                 );
-                if i32::try_from(offset.0).is_err() || i32::try_from(offset.1).is_err() {
+                // The same magnitude on either sign, so a flip stays in range.
+                let limit = i32::MAX.unsigned_abs().into();
+                if offset.0.unsigned_abs() > limit || offset.1.unsigned_abs() > limit {
                     return Err(PadRefusal::new(
                         "drill",
                         "pad drill offset is outside KiCad's board range",

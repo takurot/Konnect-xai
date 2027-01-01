@@ -44,7 +44,9 @@ enclosed as if it lay flat.
 Live placement (`place_component`, `duplicate_component`, `place_array`,
 `update_footprints_from_library`, `update_pcb_from_schematic`) and
 `repair_corrupted_footprints` carry a drill offset. Before, they refused the
-pad. Placement reads the offsets back; one that differs is
+pad; repair still does for a part on the back side.
+
+Placement, refresh and sync read the offsets back; one that differs is
 `ipc_outcome_unknown` with `retry_safe: false`, naming the footprint, its KIID
 and each pad's sent and read offset. Inspect the board before retrying, since
 the footprint may already be there.

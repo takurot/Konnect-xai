@@ -3072,6 +3072,23 @@ fn merge_corrupted_footprint_candidate(
     }
 }
 
+/// Repair rebuilds pads as the front side has them. A back-side offset has the
+/// other sign in y, so the copper would move.
+fn refuse_back_side_offsets(
+    pads: Vec<konnect_ipc::IpcPadDefinition>,
+    layer: &str,
+) -> anyhow::Result<Vec<konnect_ipc::IpcPadDefinition>> {
+    if layer == "B.Cu" {
+        if let Some(pad) = pads.iter().find(|pad| pad.drill_offset.is_some()) {
+            anyhow::bail!(
+                "pad '{}': a drill offset cannot be repaired on the back side",
+                pad.number
+            );
+        }
+    }
+    Ok(pads)
+}
+
 struct CorruptedFootprintRepair {
     reference: String,
     footprint: String,
@@ -3214,7 +3231,9 @@ async fn handle_repair_corrupted_footprints(
                         continue;
                     }
                 };
-                let pads = match ipc_pad_definitions(&source) {
+                let pads = match ipc_pad_definitions(&source)
+                    .and_then(|pads| refuse_back_side_offsets(pads, &summary.layer))
+                {
                     Ok(pads) => pads,
                     Err(error) => {
                         diagnostics.push(json!({
@@ -5575,6 +5594,16 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(texts, ["custom-board-text"]);
+    }
+
+    #[test]
+    fn repair_refuses_a_back_side_pad_offset() {
+        let pads = || ipc_pad_definitions(SLOT_LIBRARY).unwrap();
+        assert_eq!(refuse_back_side_offsets(pads(), "F.Cu").unwrap().len(), 3);
+        let error = refuse_back_side_offsets(pads(), "B.Cu").unwrap_err();
+        assert!(error.to_string().contains("pad '1'"), "{error}");
+        let plain = pads().split_off(2);
+        assert_eq!(refuse_back_side_offsets(plain, "B.Cu").unwrap().len(), 1);
     }
 
     #[test]

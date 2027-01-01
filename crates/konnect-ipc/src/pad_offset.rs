@@ -26,27 +26,27 @@ pub struct FootprintPadOffsets(Vec<OffsetFootprint>);
 
 impl FootprintPadOffsets {
     pub fn from_items<'a>(items: impl IntoIterator<Item = &'a prost_types::Any>) -> Result<Self> {
-        let footprints = items
-            .into_iter()
-            .filter(|item| any_is(item, "kiapi.board.types.FootprintInstance"))
-            .map(|item| {
-                let footprint = decode(item)?;
-                Ok(OffsetFootprint {
+        let mut footprints = Vec::new();
+        for item in items {
+            if !any_is(item, "kiapi.board.types.FootprintInstance") {
+                continue;
+            }
+            let footprint = decode(item)?;
+            let pads = pad_offsets(&footprint)?;
+            if pads
+                .values()
+                .flatten()
+                .flatten()
+                .any(|offset| *offset != (0, 0))
+            {
+                footprints.push(OffsetFootprint {
                     id: footprint_id(&footprint).map(str::to_string),
                     reference: crate::client::footprint_reference(&footprint).to_string(),
-                    pads: pad_offsets(&footprint)?,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        Ok(Self(
-            footprints
-                .into_iter()
-                .filter(|footprint| {
-                    let mut offsets = footprint.pads.values().flatten().flatten();
-                    offsets.any(|offset| *offset != (0, 0))
-                })
-                .collect(),
-        ))
+                    pads,
+                });
+            }
+        }
+        Ok(Self(footprints))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -62,18 +62,32 @@ impl FootprintPadOffsets {
             .filter(|item| any_is(item, "kiapi.board.types.FootprintInstance"))
             .map(decode)
             .collect::<Result<Vec<_>>>()?;
+        let mut by_id: BTreeMap<&str, Vec<&FootprintInstance>> = BTreeMap::new();
+        let mut by_reference: BTreeMap<&str, Vec<&FootprintInstance>> = BTreeMap::new();
+        for footprint in &observed {
+            if let Some(id) = footprint_id(footprint) {
+                by_id.entry(id).or_default().push(footprint);
+            }
+            by_reference
+                .entry(crate::client::footprint_reference(footprint))
+                .or_default()
+                .push(footprint);
+        }
         for expected in &self.0 {
             let reference = &expected.reference;
-            let mut matching = observed.iter().filter(|footprint| match &expected.id {
-                Some(id) => footprint_id(footprint) == Some(id),
-                None => crate::client::footprint_reference(footprint) == reference,
-            });
-            let footprint = matching.next().with_context(|| {
-                format!("footprint '{reference}' is missing from the pad offset readback")
-            })?;
-            if matching.next().is_some() {
-                bail!("footprint '{reference}' is duplicated in the pad offset readback");
-            }
+            let matching = match &expected.id {
+                Some(id) => by_id.get(id.as_str()),
+                None => by_reference.get(reference.as_str()),
+            };
+            let footprint = match matching.map(Vec::as_slice) {
+                None | Some([]) => {
+                    bail!("footprint '{reference}' is missing from the pad offset readback")
+                }
+                Some([footprint]) => footprint,
+                Some(_) => {
+                    bail!("footprint '{reference}' is duplicated in the pad offset readback")
+                }
+            };
             let read = pad_offsets(footprint)?;
             let differences = expected
                 .pads
