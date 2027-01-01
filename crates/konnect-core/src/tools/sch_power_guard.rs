@@ -10,7 +10,7 @@ use konnect_sexp::geometry::round6;
 use konnect_sexp::schematic::{extract_wires, Wire};
 use konnect_sexp::SexpNode;
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A symbol the candidate adds: its uuid and where its pins land.
 pub(super) struct NewSymbol<'a> {
@@ -61,11 +61,8 @@ pub(super) fn join_guard(
         .any(|pin| pin.kind == "power_in");
     let rail = analysis_net_name(power_net);
     let shared = names_rail.then_some(rail.as_str());
-    let wires = extract_wires(before_tree);
-    let touched: Vec<BTreeSet<NetRoot>> = new
-        .iter()
-        .map(|symbol| touched_roots(before, &wires, symbol.pins))
-        .collect();
+    // Read only for a conflict, which most calls do not have.
+    let mut reach: Option<Reach> = None;
     let mut after = SheetNets::with_power_pins(candidate)?;
     let unlisted: BTreeSet<String> = before
         .unlisted()
@@ -86,7 +83,9 @@ pub(super) fn join_guard(
         if foreign.len() <= usize::from(requested.is_none()) {
             continue;
         }
-        let symbols = at_fault(foreign, &touched, before, shared);
+        let symbols = reach
+            .get_or_insert_with(|| Reach::of(before, before_tree, new))
+            .at_fault(foreign, before, shared);
         joins.push(Join {
             reason: merge
                 .change
@@ -103,13 +102,16 @@ pub(super) fn join_guard(
     // name, so the first of them stands for all. One that names nothing
     // carries no label and has no names to compare.
     let uuid = new.first().map_or("", |symbol| symbol.uuid);
-    let others: Vec<String> = after
+    let others: BTreeSet<String> = after
         .names_on_label_net(uuid)
         .into_iter()
         .filter(|name| *name != rail)
         .collect();
     if !others.is_empty() {
-        let symbols = at_fault(before.roots_named(&others), &touched, before, shared);
+        let origins = before.roots_named(&others);
+        let symbols = reach
+            .get_or_insert_with(|| Reach::of(before, before_tree, new))
+            .at_fault(origins, before, shared);
         let reason = format!(
             "the net at {} would carry '{rail}' and {}: two names on one net",
             at(new, &symbols),
@@ -129,7 +131,9 @@ pub(super) fn join_guard(
         .filter(|(name, _)| analysis_net_name(name) != rail)
         .unzip();
     if !pins.is_empty() {
-        let symbols = at_fault(origins, &touched, before, shared);
+        let symbols = reach
+            .get_or_insert_with(|| Reach::of(before, before_tree, new))
+            .at_fault(origins, before, shared);
         let reason = format!(
             "the net at {} leaves this sheet through sheet pin {}, and '{rail}' would rename \
              it on both sheets",
@@ -167,35 +171,70 @@ fn touched_roots(before: &mut SheetNets, wires: &[Wire], pins: &[PlacedPin]) -> 
         .collect()
 }
 
-/// The new symbols that reach one of the before groups `origins`. A group
-/// that already carries the `shared` name of the new symbols takes in all of
-/// them by name, and so does one that no symbol reaches directly.
-fn at_fault(
-    origins: impl IntoIterator<Item = NetRoot>,
-    touched: &[BTreeSet<NetRoot>],
-    before: &SheetNets,
-    shared: Option<&str>,
-) -> Vec<usize> {
-    let mut symbols = BTreeSet::new();
-    for root in origins {
-        let reaching: Vec<usize> = (0..touched.len())
-            .filter(|&symbol| touched[symbol].contains(&root))
-            .collect();
-        let by_name = shared.is_some_and(|name| before.names_of_root(root).contains(name));
-        if by_name || reaching.is_empty() {
-            return (0..touched.len()).collect();
+/// Which before groups the new symbols reach, for naming the ones at fault.
+struct Reach {
+    symbols: usize,
+    by_root: BTreeMap<NetRoot, Vec<usize>>,
+}
+
+impl Reach {
+    fn of(before: &mut SheetNets, before_tree: &SexpNode, new: &[NewSymbol]) -> Self {
+        let wires = extract_wires(before_tree);
+        let mut by_root: BTreeMap<NetRoot, Vec<usize>> = BTreeMap::new();
+        for (index, symbol) in new.iter().enumerate() {
+            for root in touched_roots(before, &wires, symbol.pins) {
+                by_root.entry(root).or_default().push(index);
+            }
         }
-        symbols.extend(reaching);
+        Self {
+            symbols: new.len(),
+            by_root,
+        }
     }
-    symbols.into_iter().collect()
+
+    /// The new symbols that join the before groups `origins`. Symbols that
+    /// share a name are on one net, so reaching one group is enough, and a
+    /// group that already carries the `shared` name takes in all of them, as
+    /// does one that no symbol reaches directly. Symbols that name nothing
+    /// join only by a junction, so one is at fault only where it reaches two
+    /// of the groups itself.
+    fn at_fault(
+        &self,
+        origins: impl IntoIterator<Item = NetRoot>,
+        before: &SheetNets,
+        shared: Option<&str>,
+    ) -> Vec<usize> {
+        let needed = if shared.is_some() { 1 } else { 2 };
+        let mut reached: BTreeMap<usize, usize> = BTreeMap::new();
+        for root in origins {
+            let by_name = shared.is_some_and(|name| before.names_of_root(root).contains(name));
+            match self.by_root.get(&root) {
+                Some(reaching) if !by_name => {
+                    for &symbol in reaching {
+                        *reached.entry(symbol).or_default() += 1;
+                    }
+                }
+                None if shared.is_none() => {}
+                _ => return (0..self.symbols).collect(),
+            }
+        }
+        let at_fault: Vec<usize> = reached
+            .into_iter()
+            .filter_map(|(symbol, groups)| (groups >= needed).then_some(symbol))
+            .collect();
+        if at_fault.is_empty() {
+            return (0..self.symbols).collect();
+        }
+        at_fault
+    }
 }
 
 fn at(new: &[NewSymbol], symbols: &[usize]) -> String {
     pins_at(symbols.iter().flat_map(|&symbol| new[symbol].pins))
 }
 
-fn quoted(names: &[String]) -> String {
-    let names: Vec<String> = names.iter().map(|name| format!("'{name}'")).collect();
+fn quoted<'a>(names: impl IntoIterator<Item = &'a String>) -> String {
+    let names: Vec<String> = names.into_iter().map(|name| format!("'{name}'")).collect();
     names.join(", ")
 }
 

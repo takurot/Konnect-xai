@@ -17,12 +17,14 @@ use crate::tools::sch_components::ComponentTargetUnit;
 use crate::tools::sch_connectivity::{schematic_point, NetRoot};
 use crate::tools::sch_hier_labels::Failures;
 use crate::tools::sch_hier_labels_args::{required_text, ItemError, Refusal};
-use crate::tools::sch_label_rename_guard::SheetNets;
+use crate::tools::sch_label_rename_guard::{splits_between, SheetNets};
 use crate::tools::sch_route_safety::allow_join;
-use crate::tools::{get_path, invalid_arg, mutation_outcome_uncertain, ToolContext, ToolDef};
+use crate::tools::{
+    get_path, invalid_arg, mutation_outcome_uncertain, needs_junction, ToolContext, ToolDef,
+};
 use konnect_sexp::geometry::round6;
 use konnect_sexp::schematic::{
-    extract_junctions, has_schematic_extension, write_schematic_if_unchanged,
+    extract_junctions, extract_wires, has_schematic_extension, write_schematic_if_unchanged,
 };
 use konnect_sexp::writer::read_consistent;
 use konnect_sexp::{parse_sexp, SexpNode};
@@ -31,6 +33,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 const OPERATION: &str = "batch_add_power_symbol";
+const SAVE_FIRST: &str = "a position on the sheet has more decimals than KiCad keeps, and \
+                          rounding it moves it; save the sheet in KiCad first";
 const ITEM_KEYS: [&str; 2] = ["reference", "pin_number"];
 
 pub(in crate::tools) fn tool() -> ToolDef {
@@ -457,6 +461,8 @@ fn lay_out<'a>(
     }
     let placed_tree = parse_sexp(&stage.sch.to_source())?;
     let mut placed = placed_power_symbols(&placed_tree);
+    let wires = extract_wires(&placed_tree);
+    let mut junctions = extract_junctions(&placed_tree);
     for single in &mut singles {
         let position = placed
             .iter()
@@ -466,10 +472,12 @@ fn lay_out<'a>(
         if let Some(refusal) = pin_outside_range(&stage.lib_id, &single.pins) {
             blame(&single.points, &refusal, failures);
         }
-        single.junctions =
-            crate::tools::pin_midwire_junctions(&placed_tree, &single.symbol.reference);
-        for &(x, y) in &single.junctions {
-            stage.sch.add_junction(x, y);
+        for pin in &single.pins {
+            if needs_junction(pin.at, &wires, &junctions) {
+                junctions.push(pin.at);
+                single.junctions.push(pin.at);
+                stage.sch.add_junction(pin.at.0, pin.at.1);
+            }
         }
     }
     Ok(singles)
@@ -506,8 +514,7 @@ fn check_on_rail<'a>(
                 pin.index,
                 "plan_blocked",
                 format!(
-                    "writing the file would leave {} off {}, because a position on the sheet has \
-                     more decimals than KiCad keeps; save the sheet in KiCad first",
+                    "writing the file would leave {} off {}; {SAVE_FIRST}",
                     named.name, rail.name
                 ),
             );
@@ -595,7 +602,13 @@ pub(crate) fn add_rail(
         &rail,
         &mut failures,
     );
-    if let Some(refusal) = refusal(&guard, request, &symbols, &singles, &mut failures) {
+    // Adding cannot split a net, but the rewrite rounds every position. No
+    // pin of the call need be involved, and allow_join does not cover it.
+    let splits = splits_between(&nets, &guard.after)
+        .iter()
+        .map(|split| format!("{}; {SAVE_FIRST}", split.reason_for("writing the file")))
+        .collect();
+    if let Some(refusal) = refusal(&guard, splits, request, &symbols, &singles, &mut failures) {
         return Ok(refuse(refusal, failures));
     }
     check_plan(&stage.embedded, candidate_tree, &singles)?;
@@ -623,32 +636,49 @@ pub(crate) fn add_rail(
     }
 }
 
-/// The refusal for the failures found and, unless the caller allowed joins,
-/// for the joins and the placements the guard could not see.
+/// The refusal for the failures found, for nets the rewrite would split and,
+/// unless the caller allowed joins, for the joins and the placements the
+/// guard could not see.
 fn refusal(
     guard: &Guard,
+    splits: Vec<String>,
     request: &RailRequest,
     symbols: &[NewSymbol],
     singles: &[Single],
     failures: &mut Failures,
 ) -> Option<CallToolResult> {
-    let only_joins = failures.is_empty();
-    let guarded = !request.allow_join;
-    if guarded {
+    let only_joins = failures.is_empty() && splits.is_empty();
+    let mut reasons = splits;
+    if !request.allow_join {
         for join in &guard.joins {
-            for index in join_indexes(join, singles) {
-                failures.add(index, "would_join_nets", join.reason.clone());
+            let pins = join_indexes(join, singles);
+            // One join can take in every pin of the call, so its reason goes
+            // in the message once rather than in each failure.
+            let reason = if pins.len() > 1 {
+                reasons.push(join.reason.clone());
+                format!(
+                    "one of {} pins of this call whose {} symbols would join nets; the message \
+                     describes the join",
+                    pins.len(),
+                    request.power_net
+                )
+            } else {
+                join.reason.clone()
+            };
+            for index in pins {
+                failures.add(index, "would_join_nets", reason.clone());
             }
         }
+        if only_joins && !guard.joins.is_empty() {
+            return Some(refuse_joins(OPERATION, &guard.joins, symbols));
+        }
+        if !guard.unlisted.is_empty() {
+            reasons.push(unlisted_reason(&guard.unlisted));
+        }
     }
-    if only_joins && guarded && !guard.joins.is_empty() {
-        return Some(refuse_joins(OPERATION, &guard.joins, symbols));
-    }
-    let mut reasons = failures.reasons("pins");
-    if guarded && !guard.unlisted.is_empty() {
-        reasons.push(unlisted_reason(&guard.unlisted));
-    }
-    (!reasons.is_empty()).then(|| plan_blocked(OPERATION, reasons))
+    let mut all = failures.reasons("pins");
+    all.append(&mut reasons);
+    (!all.is_empty()).then(|| plan_blocked(OPERATION, all))
 }
 
 fn join_indexes(join: &Join, singles: &[Single]) -> Vec<usize> {

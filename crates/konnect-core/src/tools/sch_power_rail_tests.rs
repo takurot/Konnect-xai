@@ -6,8 +6,8 @@
 
 use super::rail::{add_rail, RailRequest};
 use super::tests::{
-    assert_kind, body, ctx, fixture, junctions, kicad_erc_types, kicad_nets,
-    kicad_upgrade_is_stable, label, part, read, resistor, sheet, sheet_block, wire,
+    assert_kind, body, ctx, fixture, junctions, label, part, read, resistor, sheet, sheet_block,
+    wire,
 };
 use crate::mcp::protocol::CallToolResult;
 use crate::tools::{fail_next_committed_read, CommittedRead, ServerConfig, ToolDef};
@@ -18,7 +18,7 @@ use std::sync::Arc;
 const TOOL: &str = "batch_add_power_symbol";
 const FIXTURE: &str = include_str!("../../tests/fixtures/power_rows_kicad10.kicad_sch");
 
-fn kicad_fixture() -> (tempfile::TempDir, PathBuf) {
+pub(super) fn kicad_fixture() -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("power_rows_kicad10.kicad_sch");
     std::fs::write(&path, FIXTURE).unwrap();
@@ -37,7 +37,7 @@ async fn call(path: &Path, mut args: Value) -> CallToolResult {
     (served().handler)(&args, Arc::new(ctx())).await.unwrap()
 }
 
-fn rail(net: &str, pins: &[(&str, &str)]) -> Value {
+pub(super) fn rail(net: &str, pins: &[(&str, &str)]) -> Value {
     let pins: Vec<Value> = pins
         .iter()
         .map(|(reference, pin)| json!({ "reference": reference, "pin_number": pin }))
@@ -45,7 +45,7 @@ fn rail(net: &str, pins: &[(&str, &str)]) -> Value {
     json!({ "power_net": net, "pins": pins })
 }
 
-async fn wrote(path: &Path, args: Value) -> Value {
+pub(super) async fn wrote(path: &Path, args: Value) -> Value {
     let result = call(path, args).await;
     let body = body(&result);
     assert!(!result.is_error, "{body}");
@@ -216,7 +216,7 @@ async fn a_pin_mid_wire_on_another_requested_net_gets_its_junction() {
 
 /// Resistors at x = 101.6, 114.3 and 127 whose lower pins a wire each and a
 /// bar at y = 110.49 join, without a symbol.
-fn surviving_bar() -> Vec<String> {
+pub(super) fn surviving_bar() -> Vec<String> {
     let mut items = Vec::new();
     for (n, x) in [101.6, 114.3, 127.0].into_iter().enumerate() {
         items.push(resistor(&format!("R{}", n + 1), x, 101.6));
@@ -426,7 +426,43 @@ async fn a_flag_whose_junction_joins_two_requested_pins_is_refused() {
     ];
     let (_dir, path) = fixture(&sheet(&items));
     let args = rail("PWR_FLAG", &[("R1", "2"), ("R2", "2")]);
-    refused(&path, args, "would_join_nets").await;
+    let (body, failures) = refused(&path, args, "would_join_nets").await;
+    // R2 is on the wire's end, so its flag needs no junction and joins nothing.
+    assert_eq!(failures, failing(&[(0, "would_join_nets")]), "{body}");
+}
+
+/// Every pin is at fault here, and each failure says so without repeating
+/// what the message already says about all of them.
+#[tokio::test]
+async fn a_join_of_many_pins_is_described_once() {
+    const PINS: usize = 30;
+    let names: Vec<String> = (1..=PINS).map(|n| format!("R{n}")).collect();
+    let items: Vec<String> = names
+        .iter()
+        .enumerate()
+        .flat_map(|(n, name)| {
+            let x = 25.4 + 5.08 * n as f64;
+            [
+                resistor(name, x, 101.6),
+                label(&format!("SIG_{name}"), x, 105.41, &format!("l-{n}")),
+            ]
+        })
+        .collect();
+    let (_dir, path) = fixture(&sheet(&items));
+    let pins: Vec<(&str, &str)> = names.iter().map(|name| (name.as_str(), "2")).collect();
+    let (body, failures) = refused(&path, rail("GND", &pins), "would_join_nets").await;
+    assert_eq!(failures.len(), PINS, "{body}");
+    for failure in body["outcome"]["failures"].as_array().unwrap() {
+        let message = failure["message"].as_str().unwrap();
+        assert!(message.len() < 250, "{message}");
+    }
+    let message = body["message"].as_str().unwrap();
+    assert!(
+        names
+            .iter()
+            .all(|name| message.contains(&format!("SIG_{name}"))),
+        "{message}"
+    );
 }
 
 #[tokio::test]
@@ -499,6 +535,25 @@ async fn a_rewrite_that_moves_a_shared_wire_off_a_pin_is_refused() {
     let args = rail("GND", &[("R1", "2"), ("R2", "2")]);
     let (body, failures) = refused(&path, args, "plan_blocked").await;
     assert_eq!(failures, failing(&[(1, "plan_blocked")]), "{body}");
+}
+
+/// The same wire with only R1 requested: R2 would lose its net, and no item of
+/// the call names it. Allowing joins does not allow that.
+#[tokio::test]
+async fn a_rewrite_that_disconnects_an_unrequested_pin_is_refused() {
+    let items = [
+        resistor("R1", 90.0, 101.6),
+        resistor("R2", 100.0, 101.6),
+        wire(90.0, 105.41, 100.0000499, 105.41, "w-12"),
+    ];
+    let (_dir, path) = fixture(&sheet(&items));
+    for allow_join in [false, true] {
+        let mut args = rail("GND", &[("R1", "2")]);
+        args["allow_join"] = json!(allow_join);
+        let (body, failures) = refused(&path, args, "plan_blocked").await;
+        assert!(failures.is_empty(), "{body}");
+        assert!(body["message"].to_string().contains("R2"), "{body}");
+    }
 }
 
 #[tokio::test]
@@ -740,80 +795,4 @@ async fn the_served_dispatch_takes_a_rail() {
         .unwrap();
     assert_ne!(result["isError"], true, "{result}");
     assert_eq!(points(&path, "power:GND"), [(165.1, 105.41)]);
-}
-
-// ─── kicad-cli as the oracle ─────────────────────────────────────────────────
-
-fn on_net(nets: &[(String, Vec<String>)], name: &str) -> Vec<String> {
-    nets.iter()
-        .find(|(net, _)| net == name)
-        .map(|(_, nodes)| nodes.clone())
-        .unwrap_or_default()
-}
-
-/// Every requested pin on its rail in KiCad's own netlist, with the stacked
-/// pins behind one symbol. ERC adds nothing but undriven rails, and a resave
-/// by kicad-cli is stable.
-#[tokio::test]
-#[ignore = "needs an installed KiCad 10 kicad-cli"]
-async fn kicad_puts_every_requested_pin_on_its_rail() {
-    let (_dir, path) = kicad_fixture();
-    let erc_before = kicad_erc_types(&path);
-    let gnd = [
-        ("U1", "23"),
-        ("U1", "35"),
-        ("U1", "47"),
-        ("U1", "8"),
-        ("C1", "2"),
-        ("C2", "2"),
-        ("C3", "2"),
-    ];
-    wrote(&path, rail("GND", &gnd)).await;
-    wrote(&path, rail("VCC", &[("C1", "1"), ("C2", "1")])).await;
-    let nets = kicad_nets(&path);
-    assert_eq!(
-        on_net(&nets, "GND"),
-        ["C1:2", "C2:2", "C3:2", "U1:23", "U1:35", "U1:47", "U1:8"],
-        "{nets:?}"
-    );
-    assert_eq!(on_net(&nets, "VCC"), ["C1:1", "C2:1"], "{nets:?}");
-    let erc_after = kicad_erc_types(&path);
-    let count = |types: &[String], kind: &str| types.iter().filter(|k| *k == kind).count();
-    for kind in &erc_after {
-        assert!(
-            kind == "power_pin_not_driven" || count(&erc_after, kind) <= count(&erc_before, kind),
-            "{kind}: before {erc_before:?}, after {erc_after:?}"
-        );
-    }
-    assert_eq!(
-        count(&erc_before, "pin_not_connected") - count(&erc_after, "pin_not_connected"),
-        7,
-        "the stacked pins were reported once: {erc_after:?}"
-    );
-    kicad_upgrade_is_stable(&path);
-}
-
-#[tokio::test]
-#[ignore = "needs an installed KiCad 10 kicad-cli"]
-async fn kicad_puts_a_surviving_bar_back_on_its_rail() {
-    let (_dir, path) = fixture(&sheet(&surviving_bar()));
-    wrote(&path, rail("GND", &[("R1", "2"), ("R2", "2"), ("R3", "2")])).await;
-    let nets = kicad_nets(&path);
-    assert_eq!(on_net(&nets, "GND"), ["R1:2", "R2:2", "R3:2"], "{nets:?}");
-    kicad_upgrade_is_stable(&path);
-}
-
-/// The pins 0.005 mm apart: one symbol would have left R2 pin 2 off GND.
-#[tokio::test]
-#[ignore = "needs an installed KiCad 10 kicad-cli"]
-async fn kicad_keeps_pins_a_few_microns_apart_on_separate_points() {
-    let items = [
-        resistor("R1", 101.6, 101.6),
-        resistor("R2", 101.605, 101.6),
-        part("power:GND", "#PWR01", "GND", 101.6, 105.41),
-    ];
-    let (_dir, path) = fixture(&sheet(&items));
-    assert_eq!(on_net(&kicad_nets(&path), "GND"), ["R1:2"]);
-    wrote(&path, rail("GND", &[("R1", "2"), ("R2", "2")])).await;
-    assert_eq!(on_net(&kicad_nets(&path), "GND"), ["R1:2", "R2:2"]);
 }

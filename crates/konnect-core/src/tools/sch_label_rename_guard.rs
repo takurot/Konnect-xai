@@ -571,10 +571,19 @@ pub(crate) fn changes_between(
             });
         }
     }
-    for (root, items) in &before_groups {
+    changes.extend(splits_between(before, after));
+    Ok(changes)
+}
+
+/// The nets of `before` whose items are on more than one net in `after`.
+/// Every before item must still be present.
+pub(crate) fn splits_between(before: &SheetNets, after: &SheetNets) -> Vec<NetChange> {
+    let after_groups = after.groups();
+    let mut splits = Vec::new();
+    for (root, items) in &before.groups() {
         let targets: BTreeSet<NetGraphRoot> = items.iter().map(|item| after.roots[*item]).collect();
         if targets.len() > 1 {
-            changes.push(NetChange::Split {
+            splits.push(NetChange::Split {
                 before: before.describe(*root, items),
                 after: targets
                     .iter()
@@ -583,7 +592,7 @@ pub(crate) fn changes_between(
             });
         }
     }
-    Ok(changes)
+    splits
 }
 
 /// A merge found by [`merges_from_additions`], with the ids of the labels
@@ -675,7 +684,7 @@ impl SheetNets {
     }
 
     /// The groups of the labels and power symbols that carry one of `names`.
-    pub(crate) fn roots_named(&mut self, names: &[String]) -> BTreeSet<NetGraphRoot> {
+    pub(crate) fn roots_named(&mut self, names: &BTreeSet<String>) -> BTreeSet<NetGraphRoot> {
         let points: Vec<(f64, f64)> = self
             .labels
             .iter()

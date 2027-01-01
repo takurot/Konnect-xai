@@ -62,6 +62,10 @@ mod anchor_tests;
 #[path = "sch_power_rail_tests.rs"]
 mod rail_tests;
 
+#[cfg(test)]
+#[path = "sch_power_rail_kicad_tests.rs"]
+mod rail_kicad_tests;
+
 const OPERATION: &str = "add_power_symbol";
 
 pub(super) fn tool() -> ToolDef {
@@ -692,18 +696,13 @@ fn read_back(
     }
     let committed = cse::Schematic::from_source(path, committed)
         .map_err(|error| format!("saved schematic could not be parsed: {error}"))?;
-    placements
-        .iter()
-        .map(|placement| {
-            super::sch_components::placed_component_readback(path, &committed, placement, context)
-                .map_err(|error| {
-                    format!(
-                        "saved placement readback failed: {}",
-                        super::sch_components::tool_error_summary(&error)
-                    )
-                })
+    super::sch_components::placed_components_readback(path, &committed, placements, context)
+        .map_err(|error| {
+            format!(
+                "saved placement readback failed: {}",
+                super::sch_components::tool_error_summary(&error)
+            )
         })
-        .collect()
 }
 
 /// What KiCad ERC will flag, or the guard could not check, that is not refused.
