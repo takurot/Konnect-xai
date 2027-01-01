@@ -1,11 +1,12 @@
 //! The board's physical stackup, read from the board KiCad holds open (#716).
 //!
 //! Read-only by design. KiCad 10 declares `UpdateBoardStackup` but does not
-//! implement it, and #716 settled that Konnect will not write a stackup into a
-//! board file meanwhile: the answer names KiCad's Board Setup as the place to
-//! change one. There is no saved-file fallback either — reading the file's
-//! `(stackup …)` block would be a second parser of KiCad's format — so a board
-//! KiCad does not hold open is refused.
+//! implement it, and upstream #716 settled that Konnect will not edit a stackup
+//! in a board file meanwhile: the answer names KiCad's Board Setup as the place
+//! to change one. The one exception is `add_layer`, which writes the entries of
+//! a new inner copper pair into a closed board (#178, `add_layer_stackup`).
+//! There is no saved-file fallback here, so a board KiCad does not hold open is
+//! refused.
 
 use crate::mcp::error::ToolErrorKind;
 use crate::mcp::protocol::CallToolResult;
@@ -29,9 +30,10 @@ const THICKNESS_TOLERANCE_MM: f64 = 0.001;
 /// εr and loss tangent are compared to within this.
 const PROPERTY_TOLERANCE: f64 = 1e-6;
 
-const BOARD_SETUP_HINT: &str = "Konnect cannot change a stackup: KiCad 10 declares \
-     UpdateBoardStackup but does not implement it (#716). Change it in KiCad's Board Setup, \
-     under Board Stackup, then read it again.";
+const BOARD_SETUP_HINT: &str = "Konnect cannot change the values of a stackup: KiCad 10 \
+     declares UpdateBoardStackup but does not implement it (#716). Change them in KiCad's Board \
+     Setup, under Board Stackup, then read it again. Only add_layer writes stackup entries, for \
+     a new inner copper pair on a closed board.";
 
 /// KiCad's own default finish is "None" (`BOARD_STACKUP::BOARD_STACKUP`), and
 /// "None" is also a finish its list offers, so the answer cannot tell a board
@@ -48,7 +50,7 @@ pub(crate) fn tool() -> ToolDef {
          thickness and material, dielectric εr and loss tangent, the copper finish, impedance \
          control, edge settings, and the board thickness KiCad computes from the stack. \
          'findings' lists unspecified fabrication values and, given 'expected', every value \
-         that differs from it. Read-only; changes are made in Board Setup.",
+         that differs from it. Read-only; values are changed in Board Setup.",
         json!({
             "type": "object",
             "properties": {
@@ -155,7 +157,7 @@ fn mm(nm: i64) -> f64 {
 }
 
 /// Whether KiCad left a text parameter unset.
-fn unspecified(value: &str) -> bool {
+pub(super) fn unspecified(value: &str) -> bool {
     let value = value.trim();
     value.is_empty() || value.eq_ignore_ascii_case(NOT_SPECIFIED)
 }

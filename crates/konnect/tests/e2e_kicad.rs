@@ -892,6 +892,172 @@ fn outlines_of_any_shape_are_valid_boards_and_survive_kicad_upgrade() {
     }
 }
 
+/// Inner copper added to a board with a stackup (#178) is still one stack once
+/// KiCad has saved it: as many layers in the stackup as in the layer table, the
+/// values as given, and each thickness in the Gerber job file.
+#[test]
+#[ignore = "requires kicad-cli; run via e2e workflow"]
+fn added_inner_copper_keeps_the_stackup_whole() {
+    let kicad_cli = find_kicad_cli().expect("kicad-cli not found; set KICAD_CLI or install KiCad");
+    let area = tempfile::tempdir().unwrap();
+    let board = area.path().join("board.kicad_pcb");
+    let original = include_str!("../../konnect-sexp/tests/fixtures/ecc83-pp.kicad_pcb");
+    std::fs::write(&board, original).unwrap();
+    let mut mcp = Mcp::spawn_with_home(&kicad_cli, Some(&area.path().join("home")));
+    mcp.load("pcb_board");
+
+    let dielectric = |kind: &str, mm: f64, material: &str, er: f64, tan: f64| {
+        json!({"type": kind, "thickness_mm": mm, "material": material,
+               "epsilon_r": er, "loss_tangent": tan})
+    };
+    let four = json!({"board": board, "layer_name": "In1.Cu", "stackup": {
+        "dielectrics": [
+            dielectric("prepreg", 0.2104, "7628", 4.4, 0.02),
+            dielectric("core", 1.065, "FR4 \"TG155\"", 4.6, 0.015),
+            dielectric("prepreg", 0.2104, "7628", 4.4, 0.0),
+        ],
+        "copper_thickness_mm": [0.0152, 0.0175],
+    }});
+    let answer = body(&mcp.tool("add_layer", four));
+    assert_eq!(
+        answer["board_thickness_mm"],
+        json!({"old": 1.6, "new": 1.6085})
+    );
+    kicad_saves(&kicad_cli, &board);
+    let expected = [
+        ("F.Mask", 0.01),
+        ("F.Cu", 0.035),
+        ("dielectric 1", 0.2104),
+        ("In1.Cu", 0.0152),
+        ("dielectric 2", 1.065),
+        ("In2.Cu", 0.0175),
+        ("dielectric 3", 0.2104),
+        ("B.Cu", 0.035),
+        ("B.Mask", 0.01),
+    ]
+    .map(|(name, mm)| (name.to_string(), mm));
+    assert_eq!(saved_stack(&board), (4, 1.6085, expected.to_vec()));
+    assert_eq!(
+        job_file_stack(&kicad_cli, &board),
+        (4, 1.6085, expected.map(|(_, mm)| Some(mm)).to_vec())
+    );
+    let saved = std::fs::read_to_string(&board).unwrap();
+    for value in [
+        "(material \"FR4 \\\"TG155\\\"\")",
+        "(epsilon_r 4.6)",
+        "(loss_tangent 0.015)",
+        "(loss_tangent 0)",
+    ] {
+        assert!(saved.contains(value), "{value}");
+    }
+
+    // 4 -> 6 layers, with a second ply in a dielectric that stays.
+    let two_plies = saved.replacen(
+        "(loss_tangent 0.02)",
+        "(loss_tangent 0.02) addsublayer (thickness 0.1) (material \"1080\") (epsilon_r 4.2) (loss_tangent 0.02)",
+        1,
+    );
+    std::fs::write(&board, two_plies).unwrap();
+    let six = json!({"board": board, "layer_name": "In4.Cu", "stackup": {
+        "dielectrics": [
+            dielectric("prepreg", 0.1, "2116", 4.16, 0.02),
+            dielectric("core", 0.3, "FR4", 4.6, 0.02),
+            dielectric("prepreg", 0.1, "2116", 4.16, 0.02),
+        ],
+        "copper_thickness_mm": [0.0152, 0.0152],
+    }});
+    // 1.6085, plus the ply of 0.1, less 0.2104, plus 0.5 and 0.0304.
+    let answer = body(&mcp.tool("add_layer", six));
+    assert_eq!(answer["board_thickness_mm"]["new"], 2.0285);
+    kicad_saves(&kicad_cli, &board);
+    let (copper, total, stack) = saved_stack(&board);
+    assert_eq!((copper, total, stack.len()), (6, 2.0285, 13));
+    assert_eq!(stack[2], ("dielectric 1".to_string(), 0.3104));
+    let (copper, total, thicknesses) = job_file_stack(&kicad_cli, &board);
+    assert_eq!((copper, total), (6, 2.0285));
+    assert_eq!(thicknesses.len(), 14, "one for each ply: {thicknesses:?}");
+    assert!(thicknesses.iter().all(Option::is_some), "{thicknesses:?}");
+
+    // Control: the layer table alone. KiCad loads it and loses the stack.
+    let table_only = original.replacen(
+        "(2 \"B.Cu\"",
+        "(4 \"In1.Cu\" signal)\n\t\t(6 \"In2.Cu\" signal)\n\t\t(2 \"B.Cu\"",
+        1,
+    );
+    std::fs::write(&board, table_only).unwrap();
+    kicad_saves(&kicad_cli, &board);
+    let (copper, _, thicknesses) = job_file_stack(&kicad_cli, &board);
+    assert_eq!(copper, 4);
+    assert!(thicknesses.iter().all(Option::is_none), "{thicknesses:?}");
+}
+
+fn kicad_saves(kicad_cli: &str, board: &std::path::Path) {
+    let before = std::fs::read(board).unwrap();
+    let result = Command::new(kicad_cli)
+        .args(["pcb", "upgrade", "--force"])
+        .arg(board)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    assert_ne!(std::fs::read(board).unwrap(), before, "KiCad saved it");
+}
+
+/// Copper count, board thickness, and the thickness of each stackup entry that
+/// has one, a dielectric with all its plies.
+fn saved_stack(board: &std::path::Path) -> (usize, f64, Vec<(String, f64)>) {
+    let tree = konnect_sexp::parse_sexp(&std::fs::read_to_string(board).unwrap()).unwrap();
+    let stackup = tree.find("setup").unwrap().find("stackup").unwrap();
+    let stack = stackup
+        .find_all("layer")
+        .iter()
+        .filter(|entry| entry.find("thickness").is_some())
+        .map(|entry| {
+            let plies = entry.find_all("thickness");
+            let total = plies.iter().map(|ply| ply.get_f64(1).unwrap()).sum();
+            let name = entry.get(1).unwrap().as_str().unwrap();
+            (name.to_string(), konnect_sexp::geometry::round6(total))
+        })
+        .collect();
+    (
+        konnect_sexp::layers::copper_layer_count(&tree),
+        tree.find("general").unwrap().find_f64("thickness").unwrap(),
+        stack,
+    )
+}
+
+/// The same from the Gerber job file KiCad writes for the board, one thickness
+/// for each copper, mask and dielectric ply.
+fn job_file_stack(kicad_cli: &str, board: &std::path::Path) -> (u64, f64, Vec<Option<f64>>) {
+    let out = tempfile::tempdir().unwrap();
+    let result = Command::new(kicad_cli)
+        .args(["pcb", "export", "gerbers", "-o"])
+        .arg(out.path())
+        .arg(board)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let job = std::fs::read_dir(out.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|e| e == "gbrjob"))
+        .expect("a Gerber job file");
+    let job: Value = serde_json::from_slice(&std::fs::read(job).unwrap()).unwrap();
+    (
+        job["GeneralSpecs"]["LayerNumber"].as_u64().unwrap(),
+        job["GeneralSpecs"]["BoardThickness"].as_f64().unwrap(),
+        job["MaterialStackup"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|entry| {
+                let kind = entry["Type"].as_str();
+                matches!(kind, Some("Copper" | "Dielectric" | "SolderMask"))
+            })
+            .map(|entry| entry["Thickness"].as_f64())
+            .collect(),
+    )
+}
+
 /// The properties and hidden pins `create_symbol` writes keep their KiCad
 /// meaning, and a placed copy agrees with its library.
 #[test]

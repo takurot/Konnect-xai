@@ -65,7 +65,11 @@ design path.
 1. Establish guarded live copper-layer expansion through
    [#721](https://github.com/mixelpixx/Konnect/issues/721).
 2. Preserve and validate stackup, ground-plane, layer-role, and source evidence
-   before enabling broad stackup mutation.
+   before enabling broad stackup mutation. One exception exists: on a closed
+   board `add_layer` writes the stackup entries of a new inner copper pair, from
+   values the caller gives
+   ([fork #178](https://github.com/takurot/Konnect-xai/issues/178)). Everything
+   else waits for KiCad's `UpdateBoardStackup`.
 3. Correct the native Specctra-export selection boundary in
    [#670](https://github.com/mixelpixx/Konnect/issues/670).
 4. Expand the Freerouting round trip beyond its current two-layer boundary in

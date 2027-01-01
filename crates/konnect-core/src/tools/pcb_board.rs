@@ -1356,15 +1356,19 @@ pub fn tools() -> Vec<ToolDef> {
             "add_layer",
             "Add a new inner copper or technical layer to the board layer stack, numbered with \
              KiCad's ordinal for that name. Inner copper is added as the next pair in front of \
-             B.Cu so the copper count stays even; a layer already present, a layer_type that \
-             does not fit the layer, and a copper, mask, paste or silkscreen layer on a board \
-             that defines a stackup are refused.",
+             B.Cu so the copper count stays even. On a board that defines a stackup, inner \
+             copper needs 'stackup', the fabricator's values for the gap above B.Cu that the \
+             pair splits: its dielectric is replaced, the other entries stay, and the board \
+             thickness becomes the new total ('board_thickness_mm' old and new). A layer \
+             already present, a layer_type that does not fit the layer, and a mask, paste or \
+             silkscreen layer on a board that defines a stackup are refused.",
             json!({
                 "type": "object",
                 "properties": {
                     "board":       { "type": "string" },
                     "layer_name":  { "type": "string", "description": "KiCAD layer name (e.g. 'In1.Cu')" },
-                    "layer_type":  { "type": "string", "description": "KiCad layer type: signal, power, mixed or jumper for copper (default signal), user for every other layer (the default there)", "enum":["signal", "power", "mixed", "jumper", "user"] }
+                    "layer_type":  { "type": "string", "description": "KiCad layer type: signal, power, mixed or jumper for copper (default signal), user for every other layer (the default there)", "enum":["signal", "power", "mixed", "jumper", "user"] },
+                    "stackup":     add_layer_stackup::schema()
                 },
                 "required": ["board", "layer_name"]
             }),
@@ -2387,9 +2391,14 @@ async fn handle_add_layer(
         (Some(kind), _) => kind,
     };
 
+    let stackup_values = match PairStackup::from_args(args) {
+        Ok(values) => values,
+        Err(refusal) => return Ok(refusal),
+    };
+
     let content = std::fs::read_to_string(&board_path)?;
-    let layers_pos = match content.find("(layers") {
-        Some(p) => p,
+    let layers_pos = match add_layer_stackup::child(&content, &["layers"]) {
+        Some((start, _)) => start,
         None => return Ok(CallToolResult::error("No (layers) section found")),
     };
     // Close of the layers block, by paren balance. A probe for a literal
@@ -2406,6 +2415,10 @@ async fn handle_add_layer(
     let plan = match plan_add_layer(&tree, &layer_name, layer_type) {
         Ok(plan) => plan,
         Err(reason) => return Ok(CallToolResult::error(reason)),
+    };
+    let stackup = match plan_pair_stackup(&content, &tree, &plan, stackup_values) {
+        Ok(stackup) => stackup,
+        Err(refusal) => return Ok(refusal),
     };
 
     let starts = layer_entry_starts(&content, layers_pos, close);
@@ -2440,10 +2453,13 @@ async fn handle_add_layer(
                 .collect::<String>(),
         ),
     };
-    let new_content = apply_edits(content.clone(), vec![edit]);
-    if let Err(reason) = layer_table_reads_back(&new_content, &plan.table) {
+    let edits = std::iter::once(edit)
+        .chain(stackup.iter().flat_map(|stackup| stackup.edits.clone()))
+        .collect();
+    let new_content = apply_edits(content.clone(), edits);
+    if let Err(reason) = edit_reads_back(&new_content, &plan.table, stackup.as_ref()) {
         return Ok(CallToolResult::error(format!(
-            "The edited layer table did not read back as planned ({reason}); nothing was written."
+            "The edited board did not read back as planned ({reason}); nothing was written."
         )));
     }
     write_atomic_if_unchanged(&board_path, &content, &new_content)?;
@@ -2453,7 +2469,7 @@ async fn handle_add_layer(
         .iter()
         .find(|l| l.name == layer_name)
         .map(|l| l.id);
-    Ok(CallToolResult::json(&json!({
+    let mut answer = json!({
         "added_layer": layer_name,
         "id": requested,
         "type": layer_type,
@@ -2461,15 +2477,35 @@ async fn handle_add_layer(
             .map(|l| json!({"name": l.name, "id": l.id, "type": l.kind}))
             .collect::<Vec<_>>(),
         "copper_layer_count": konnect_sexp::layers::copper(&plan.table).len(),
-    })))
+    });
+    for (key, value) in stackup.into_iter().flat_map(|stackup| stackup.answer) {
+        answer[key] = value;
+    }
+    Ok(CallToolResult::json(&answer))
 }
 
+use super::add_layer_stackup::{self, PairStackup, StackupPlan};
 use konnect_sexp::layers::Layer;
 
-/// The non-copper layers a KiCad stackup lists (`BOARD_STACKUP::BuildDefaultStackupList`).
-const STACKUP_LAYERS: &[&str] = &[
-    "F.SilkS", "F.Paste", "F.Mask", "B.Mask", "B.Paste", "B.SilkS",
-];
+/// The stackup edit that goes with a new inner copper pair, `None` when the
+/// board has no stackup or the layer is not inner copper.
+fn plan_pair_stackup(
+    content: &str,
+    tree: &SexpNode,
+    plan: &AddLayerPlan,
+    values: Option<PairStackup>,
+) -> Result<Option<StackupPlan>, CallToolResult> {
+    let pair = match plan.added.as_slice() {
+        [upper, lower] if add_layer_stackup::of(tree).is_some() => [&*upper.name, &*lower.name],
+        _ if values.is_some() => return Err(add_layer_stackup::unused()),
+        _ => return Ok(None),
+    };
+    let values = values.ok_or_else(add_layer_stackup::missing)?;
+    let before = konnect_sexp::layers::layers(tree);
+    add_layer_stackup::plan(content, tree, &before, pair, &values)
+        .map(Some)
+        .map_err(CallToolResult::error)
+}
 
 /// What `add_layer` will write: the new entries, where they go, and the whole
 /// table as it must read back afterwards.
@@ -2489,7 +2525,8 @@ struct AddLayerPlan {
 /// KiCad will not load a board with an odd copper count, silently drops a
 /// repeated name or an inner layer past a gap, and keeps a written `(stackup …)`
 /// as it was, so a copper, mask, paste or silkscreen layer added to such a
-/// board is missing from its stackup. Konnect does not write stackups (#716).
+/// board is missing from its stackup. Konnect writes stackup entries for inner
+/// copper only, in the same edit (`add_layer_stackup`, #178).
 fn plan_add_layer(tree: &SexpNode, name: &str, kind: &str) -> Result<AddLayerPlan, String> {
     use konnect_sexp::layers::{
         canonical_id, copper, inner_copper_index, layers, numbering, LayerNumbering,
@@ -2514,8 +2551,8 @@ fn plan_add_layer(tree: &SexpNode, name: &str, kind: &str) -> Result<AddLayerPla
             odd.name, odd.id
         ));
     }
-    let in_stackup = STACKUP_LAYERS.contains(&name) || inner_copper_index(name).is_some();
-    if in_stackup && tree.find("setup").and_then(|s| s.find("stackup")).is_some() {
+    if add_layer_stackup::is_technical_stackup_layer(name) && add_layer_stackup::of(tree).is_some()
+    {
         return Err(format!(
             "The board defines a stackup, and Konnect cannot add '{name}' to it (#716). \
              Add the layer in KiCad's Board Setup, under Board Stackup. Nothing was written."
@@ -2620,20 +2657,23 @@ fn layer_entry_starts(content: &str, open_pos: usize, close: usize) -> Vec<usize
     starts
 }
 
-/// Re-read the edited file's layer table and compare it with the plan, so a
-/// misplaced insert is refused instead of written.
-fn layer_table_reads_back(new_content: &str, planned: &[Layer]) -> Result<(), String> {
+/// Re-read the edited file's layer table and stackup and compare them with the
+/// plan, so a misplaced insert is refused instead of written.
+fn edit_reads_back(
+    new_content: &str,
+    planned: &[Layer],
+    stackup: Option<&StackupPlan>,
+) -> Result<(), String> {
     let tree = parse_sexp(new_content).map_err(|e| format!("the board no longer parses: {e}"))?;
     let read = konnect_sexp::layers::layers(&tree);
     let key = |l: &Layer| (l.id, l.name.clone(), l.kind.clone());
-    if read.iter().map(key).eq(planned.iter().map(key)) {
-        Ok(())
-    } else {
-        Err(format!(
+    if !read.iter().map(key).eq(planned.iter().map(key)) {
+        return Err(format!(
             "read {:?}",
             read.iter().map(|l| &l.name).collect::<Vec<_>>()
-        ))
+        ));
     }
+    stackup.map_or(Ok(()), |stackup| stackup.reads_back(&tree, &read))
 }
 
 async fn handle_set_active_layer(
@@ -7266,3 +7306,7 @@ mod board_boundary_contract_tests {
 #[cfg(test)]
 #[path = "add_layer_tests.rs"]
 mod add_layer_tests;
+
+#[cfg(test)]
+#[path = "add_layer_stackup_tests.rs"]
+mod add_layer_stackup_tests;
