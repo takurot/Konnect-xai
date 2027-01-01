@@ -60,7 +60,8 @@ checks a request against that text for both, and one comparison checks the resul
 
 ### Revision
 
-SHA-256 of the text of all top-level segments, arcs and vias, with the prefix `live:` or
+SHA-256 of the text of all top-level segments, arcs and vias, and of the net table of an older
+board, with the prefix `live:` or
 `saved:`. One value covers the whole request, so a batch does not need a hash for each item. Any
 other change of routing makes it stale. A zone refill does not. A success returns the new
 revision, so calls can follow each other. It is required also when a call only adds: a repeated

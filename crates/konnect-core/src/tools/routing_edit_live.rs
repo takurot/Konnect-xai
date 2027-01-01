@@ -81,13 +81,14 @@ pub(super) fn edit_live(
     };
     let old = match edit.publish(&before, &plan) {
         Ok(old) => old,
+        // First: a stale commit that could not be dropped is both.
+        Err(error) if error.downcast_ref::<IpcOutcomeUnknown>().is_some() => {
+            return uncertain(format!("KiCad did not confirm the edit ({error:#})"))
+        }
         Err(error) if error.downcast_ref::<BoardChanged>().is_some() => {
             let reason = BoardChanged.to_string();
             let refusal = stale("routing".to_string(), &reason, BoardSource::Live);
             return Ok(LiveOutcome::Refused(refusal));
-        }
-        Err(error) if error.downcast_ref::<IpcOutcomeUnknown>().is_some() => {
-            return uncertain(format!("KiCad did not confirm the edit ({error:#})"))
         }
         Err(error) => return Err(error),
     };

@@ -6,7 +6,6 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use konnect_sexp::board::{uuid_index, UuidIndexEntry};
 use konnect_sexp::geometry::round6;
 use konnect_sexp::net::{names_nets_in_place, net_id, net_name};
 use konnect_sexp::writer::read_consistent;
@@ -147,15 +146,8 @@ pub(super) fn is_routing(node: &SexpNode) -> bool {
 pub(super) fn routing_items<'b>(board: &'b BoardText, nets: &Nets) -> Vec<RoutingItem<'b>> {
     let locked_members = members_below(board, is_locked);
     let generated_members = members_below(board, |group| group.head() == Some("generated"));
-    let index = uuid_index(board.tree());
-    // The index covers `uuid` at any depth; older formats need the count.
-    let mut seen: HashMap<&str, usize> = HashMap::new();
-    for uuid in board
-        .with_head(&HEADS)
-        .filter_map(|(_, _, node)| identity(node))
-    {
-        *seen.entry(uuid).or_default() += 1;
-    }
+    let mut uses = HashMap::new();
+    count_ids(board.tree(), &mut uses);
     board
         .with_head(&HEADS)
         .map(|(_, (start, _), node)| {
@@ -166,12 +158,7 @@ pub(super) fn routing_items<'b>(board: &'b BoardText, nets: &Nets) -> Vec<Routin
                 None => Some(Obstacle::Blocked(
                     "it has no UUID, so it cannot be named; edit it in KiCad",
                 )),
-                Some(uuid)
-                    if seen[uuid] > 1
-                        || matches!(index.get(uuid), Some(UuidIndexEntry::Ambiguous)) =>
-                {
-                    Some(Obstacle::SharedUuid)
-                }
+                Some(uuid) if uses[uuid] > 1 => Some(Obstacle::SharedUuid),
                 Some(_) if in_locked_group => Some(Obstacle::Blocked(
                     "it is in a locked group; unlock the group in KiCad first",
                 )),
@@ -193,6 +180,16 @@ pub(super) fn routing_items<'b>(board: &'b BoardText, nets: &Nets) -> Vec<Routin
             }
         })
         .collect()
+}
+
+/// How many items at any depth have each `uuid`, or `tstamp` in older formats.
+fn count_ids<'b>(node: &'b SexpNode, uses: &mut HashMap<&'b str, usize>) {
+    if let Some(id) = identity(node) {
+        *uses.entry(id).or_default() += 1;
+    }
+    for child in node.children().unwrap_or_default() {
+        count_ids(child, uses);
+    }
 }
 
 /// Every item in a group that `top` accepts, directly or through other groups.
@@ -217,17 +214,19 @@ pub(super) fn members_below<'b>(
     found
 }
 
-/// The hash of the text of all routing, in the order of the board.
+/// The hash of the text of all routing, in the order of the board, and of the
+/// net table that gives the names of its nets on older boards.
 pub(super) fn routing_revision(board: &BoardText) -> String {
     let mut hasher = Sha256::new();
-    for (_, (start, end), _) in board.with_head(&HEADS) {
+    for (_, (start, end), _) in board.with_head(&["net"]).chain(board.with_head(&HEADS)) {
         hasher.update(&board.content()[start..end]);
         hasher.update([0]);
     }
     format!("{}{:x}", board.revision_prefix(), hasher.finalize())
 }
 
-fn item_layers(node: &SexpNode) -> Vec<&str> {
+/// The layers of an item: two for a track with a solder mask opening.
+pub(super) fn item_layers(node: &SexpNode) -> Vec<&str> {
     ["layers", "layer"]
         .iter()
         .find_map(|tag| node.find(tag))

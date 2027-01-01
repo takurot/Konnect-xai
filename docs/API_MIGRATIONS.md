@@ -19,9 +19,10 @@ Behaviour to know:
   the next revision.
 - A locked item, a member of a locked group or tuning pattern, and a net that the board does
   not have refuse the whole call.
-- On an open board it needs KiCad 10.0.8. KiCad puts copper that is connected to a pad,
-  also through other copper, on the net of that pad. The edit is then reversed and refused as `plan_blocked`, which leaves two undo steps. If
-  the result cannot be proved or reversed, it is `mutation_outcome_uncertain`.
+- On an open board it needs KiCad 10.0.8. KiCad puts copper that is connected to a pad, also
+  through other copper, on the net of that pad. The edit is then reversed and refused as
+  `plan_blocked`, which leaves two undo steps. If the result cannot be proved or reversed, it
+  is `mutation_outcome_uncertain`.
 - In the saved file the result is not seen by KiCad, so it warns about pads and teardrops.
 - Clearance is not checked. Refill the zones and run DRC.
 

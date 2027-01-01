@@ -6,7 +6,7 @@
 //! board (`routing_edit_live.rs`) share both.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use konnect_sexp::geometry::fmt_mm;
@@ -21,11 +21,11 @@ use super::board_source::BoardSource;
 use super::pcb_board::{board_write_route, BoardWrite};
 use super::pcb_rule_areas::{copper_layers, to_mm, to_nm, FIRST_UUID_FORMAT, OLDEST_FORMAT};
 use super::pcb_zones::{
-    children, identity, members, unusable_board, BoardText, GroupsLeft, SAVED_REVISION,
+    children, identity, is_locked, members, unusable_board, BoardText, GroupsLeft, SAVED_REVISION,
 };
 use super::routing_edit_live::{edit_live, LiveOutcome};
 use super::routing_items::{
-    is_routing, routing_items, routing_revision, via_type, Nets, Obstacle, RoutingItem,
+    is_routing, item_layers, routing_items, routing_revision, via_type, Nets, Obstacle, RoutingItem,
 };
 use super::{
     checked_board_mm, get_path, invalid_arg, live_board, require_str, BoardAccess, ToolContext,
@@ -169,7 +169,7 @@ impl Shape {
         };
         match node.head()? {
             "segment" => Some(Self::Track {
-                layer: node.find_str("layer")?.to_string(),
+                layer: item_layers(node).first()?.to_string(),
                 width: to_nm(node.find_f64("width")?),
                 from: point("start")?,
                 to: point("end")?,
@@ -722,12 +722,6 @@ impl Plan {
         self.deletes.is_empty() && self.nets.is_empty() && self.adds.is_empty()
     }
 
-    fn touches(&self, uuid: &str) -> bool {
-        self.deletes.contains(uuid)
-            || self.nets.contains_key(uuid)
-            || self.adds.iter().any(|(added, _)| added == uuid)
-    }
-
     fn groups_left(&self, board: &BoardText) -> GroupsLeft {
         board.groups_without(&|member| self.deletes.contains(member))
     }
@@ -768,8 +762,12 @@ impl Plan {
                 some_of(&found)
             ));
         }
+        let added: HashSet<&str> = self.adds.iter().map(|(uuid, _)| uuid.as_str()).collect();
+        let touches = |uuid: &str| {
+            self.deletes.contains(uuid) || self.nets.contains_key(uuid) || added.contains(uuid)
+        };
         let is_kept = |node: &&SexpNode| {
-            let touched = is_routing(node) && identity(node).is_some_and(|uuid| self.touches(uuid));
+            let touched = is_routing(node) && identity(node).is_some_and(touches);
             !touched && !is_group(node)
         };
         let kept_before = children(board.tree()).iter().filter(is_kept);
@@ -916,7 +914,7 @@ pub(super) fn differences(before: &BoardText, after: &BoardText, plan: &Plan) ->
                 .push(format!("the new {head} {uuid} is missing")),
             Some(now) => {
                 let shape = Shape::from_node(now).map(Shape::undirected);
-                if shape != Some(item.shape.clone().undirected()) {
+                if shape != Some(item.shape.clone().undirected()) || is_locked(now) {
                     result
                         .other
                         .push(format!("the new {head} {uuid} is different"));
@@ -1071,8 +1069,7 @@ fn uncertain(board: &Path, reason: &str, new: &[String]) -> CallToolResult {
         },
         format!(
             "The board in KiCad may have changed: {reason}. Call list_tracks_and_vias with \
-             board_source='live' and compare before retrying; Undo in KiCad takes the edit \
-             back.{new}"
+             board_source='live' and look at the undo history in KiCad before retrying.{new}"
         ),
     )
 }

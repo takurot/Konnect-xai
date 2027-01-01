@@ -468,14 +468,16 @@ async fn bad_arguments_name_their_place_and_write_nothing() {
     }
 }
 
+const OLD_BOARD: &str = "(kicad_pcb (version 20221018) (generator pcbnew)\n  \
+    (layers\n    (0 \"F.Cu\" signal)\n    (31 \"B.Cu\" signal)\n  )\n  \
+    (net 0 \"\")\n  (net 1 \"GND\")\n  (net 2 \"/S G\")\n\n  \
+    (segment (start 1 1) (end 2 1) (width 0.25) (layer \"F.Cu\") (net 1) (tstamp aa-1))\n  \
+    (segment (start 3 1) (end 4 1) (width 0.25) (layer \"F.Cu\") (net 0) (tstamp aa-2))\n)\n";
+
 /// The form of KiCad 9 and older: nets by number, `tstamp` before KiCad 8.
 #[tokio::test]
 async fn older_boards_keep_their_own_form() {
-    let content = "(kicad_pcb (version 20221018) (generator pcbnew)\n  \
-        (layers\n    (0 \"F.Cu\" signal)\n    (31 \"B.Cu\" signal)\n  )\n  \
-        (net 0 \"\")\n  (net 1 \"GND\")\n  (net 2 \"/S G\")\n\n  \
-        (segment (start 1 1) (end 2 1) (width 0.25) (layer \"F.Cu\") (net 1) (tstamp aa-1))\n  \
-        (segment (start 3 1) (end 4 1) (width 0.25) (layer \"F.Cu\") (net 0) (tstamp aa-2))\n)\n";
+    let content = OLD_BOARD;
     let (_dir, path) = board(content);
     let ctx = offline();
     let listed = list(&path, json!({}), &ctx).await;
@@ -519,6 +521,45 @@ async fn a_zone_refill_keeps_the_revision_and_a_track_edit_does_not() {
         list(&path, json!({}), &ctx).await["routing_revision"],
         revision
     );
+}
+
+/// The list names nets through the net table of an older board.
+#[tokio::test]
+async fn a_renamed_net_of_an_older_board_changes_the_revision() {
+    let (_dir, path) = board(OLD_BOARD);
+    let ctx = offline();
+    let revision = list(&path, json!({}), &ctx).await["routing_revision"].clone();
+    let renamed = OLD_BOARD.replace("(net 1 \"GND\")", "(net 1 \"VCC\")");
+    std::fs::write(&path, &renamed).unwrap();
+    let args = json!({ "expected_routing_revision": revision, "delete": ["aa-1"] });
+    let result = call("edit_tracks_and_vias", &path, args, &ctx).await;
+    assert_kind(&result, "stale_target");
+    assert_eq!(read(&path), renamed);
+}
+
+#[tokio::test]
+async fn an_older_item_that_shares_its_id_with_another_kind_is_refused() {
+    let text = "  (gr_line (start 0 0) (end 1 0) (layer \"F.Cu\") (tstamp aa-1))\n)\n";
+    let content = OLD_BOARD.replace("\n)\n", &format!("\n{text}"));
+    let (_dir, path) = board(&content);
+    let result = edit(&path, json!({ "delete": ["aa-1"] }), &offline()).await;
+    assert_kind(&result, "ambiguous_target");
+    assert_eq!(read(&path), content);
+}
+
+#[tokio::test]
+async fn a_track_with_a_solder_mask_opening_is_already_present() {
+    let content = writable().replacen(
+        "(layer \"F.Cu\")\n\t\t(net \"GND\")",
+        "(layers \"F.Cu\" \"F.Mask\")\n\t\t(net \"GND\")",
+        1,
+    );
+    assert_ne!(content, writable());
+    let (_dir, path) = board(&content);
+    let same = json!({ "add_tracks": [{ "net_name": "GND", "layer": "F.Cu", "width": 0.25, "x1": 110, "y1": 110, "x2": 114, "y2": 110 }] });
+    let result = ok(edit(&path, same, &offline()).await);
+    assert_eq!(result["added_tracks"][0]["already_present"], true);
+    assert_eq!(read(&path), content);
 }
 
 #[tokio::test]

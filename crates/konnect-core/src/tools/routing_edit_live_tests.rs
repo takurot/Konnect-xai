@@ -44,6 +44,7 @@ struct Habits {
     rejects_updates: bool,
     /// Publishes the commit with this number and sends no status.
     loses_answer: Option<usize>,
+    refuses_to_drop: bool,
     /// Sends no text after the first commit.
     sends_no_text: bool,
 }
@@ -394,10 +395,15 @@ fn live(path: &Path, text: &str, habits: Habits) -> Live {
             )),
             _ => held.answer(&command, &habits),
         };
+        let status = if name == "EndCommit" && habits.refuses_to_drop {
+            ApiStatusCode::AsBadRequest
+        } else {
+            ApiStatusCode::AsOk
+        };
         let lost = name == "EndCommit" && habits.loses_answer == Some(held.published);
         ApiResponse {
             status: (!lost).then(|| ApiResponseStatus {
-                status: ApiStatusCode::AsOk as i32,
+                status: status as i32,
                 error_message: String::new(),
             }),
             header: None,
@@ -544,6 +550,19 @@ async fn a_board_that_changes_before_the_commit_is_stale() {
 }
 
 #[tokio::test]
+async fn a_stale_commit_that_cannot_be_dropped_is_uncertain() {
+    let habits = Habits {
+        edited_by_user: Some((1, "(at 130 110)", "(at 131 110)")),
+        refuses_to_drop: true,
+        ..Habits::default()
+    };
+    let (_dir, path) = board(FIXTURE);
+    let live = live(&path, FIXTURE, habits);
+    let result = edit(&path, everything(), &live.ctx).await;
+    assert_kind(&result, "mutation_outcome_uncertain");
+}
+
+#[tokio::test]
 async fn an_edit_kicad_rejects_is_dropped() {
     let habits = Habits {
         rejects_updates: true,
@@ -670,6 +689,7 @@ async fn what_cannot_be_proved_after_the_commit_is_uncertain() {
         assert_kind(&result, "mutation_outcome_uncertain");
         let message = message(&result);
         assert!(message.contains("may have changed"), "{message}");
+        assert!(message.contains("undo history"), "{message}");
         assert!(message.contains("New items have these UUIDs"), "{message}");
         assert_eq!(live.held().commits.len(), commits, "{message}");
         if user_edits {
@@ -747,4 +767,7 @@ fn a_plan_that_was_not_carried_out_counts() {
     assert_eq!(found(&adds, &via("0.6", "VCC")), (0, 0));
     assert_eq!(found(&adds, &via("0.6", "GND")), (1, 0));
     assert_eq!(found(&adds, &via("0.7", "VCC")), (0, 1));
+    // Somebody locked it, so a reversal must not delete it.
+    let locked = via("0.6", "GND").replace("(at 1 2)", "(at 1 2)\n\t\t(locked yes)");
+    assert_eq!(found(&adds, &locked), (0, 1));
 }
