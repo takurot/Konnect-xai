@@ -722,6 +722,8 @@ fn backticked_tool_names_in_prose_exist_in_the_registry() {
         "fiducial_global",
         "fiducial_local",
         "press_fit",
+        // `create_footprint` response key.
+        "courtyard_layers",
         // Structured MCP error discriminant, not a callable tool.
         "unsafe_file_fallback",
         "unsupported_capability",

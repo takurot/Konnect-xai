@@ -8,7 +8,7 @@ use crate::mcp::protocol::CallToolResult;
 use crate::tool;
 use crate::tools::pad_spec::{
     chamfer_schema, drill_schema, fab_property_schema, margin_schema, pad_item_schema,
-    paste_ratio_schema, round_ratio_schema, Hole, PadShape, PadSpec, AUTHORED_SHAPES,
+    paste_ratio_schema, round_ratio_schema, Hole, PadKind, PadShape, PadSpec, AUTHORED_SHAPES,
 };
 use crate::tools::{get_path, require_array, require_str, ToolContext, ToolDef};
 use konnect_ipc::builders::nm_to_mm;
@@ -114,6 +114,12 @@ pub fn tools() -> Vec<ToolDef> {
                     "body_height": { "type": "number", "description": "Physical component body height in mm (optional)." },
                     "package_type": { "type": "string", "description": "'smd' (0.25mm courtyard), 'through_hole' (0.5mm), 'small' (0.15mm, <0603), or 'bga' (1.0mm). Sets courtyard clearance when courtyard_clearance is not given." },
                     "courtyard_clearance": { "type": "number", "description": "Explicit courtyard clearance in mm (overrides package_type / auto-detection)." },
+                    "silkscreen": {
+                        "type": "string",
+                        "enum": SILKSCREENS.map(|(_, name)| name),
+                        "default": "outline",
+                        "description": "'outline' draws the outline, pin-1 dot and reference on F.SilkS. 'none' draws nothing there: the reference goes on F.Fab, where the cut corner still marks pin 1."
+                    },
                     "model": {
                         "type": "object",
                         "description": "Optional 3D model to associate with the footprint.",
@@ -529,6 +535,50 @@ impl PadGeom {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Silkscreen {
+    Outline,
+    None,
+}
+
+const SILKSCREENS: [(Silkscreen, &str); 2] =
+    [(Silkscreen::Outline, "outline"), (Silkscreen::None, "none")];
+
+fn silkscreen_arg(args: &serde_json::Value) -> Result<Silkscreen, CallToolResult> {
+    let Some(value) = args.get("silkscreen") else {
+        return Ok(Silkscreen::Outline);
+    };
+    SILKSCREENS
+        .iter()
+        .find(|(_, name)| value.as_str() == Some(name))
+        .map(|(silkscreen, _)| *silkscreen)
+        .ok_or_else(|| {
+            let names = SILKSCREENS.map(|(_, name)| name).join(" or ");
+            crate::tools::invalid_arg("silkscreen", &format!("must be {names}"))
+        })
+}
+
+/// The courtyard layers for the sides the pads' copper is on. A plated hole
+/// counts as front, as in KiCad's own libraries. An unplated hole has no
+/// copper, so it does not pull a back-side part's courtyard to the front.
+fn courtyard_layers(pads: &[PadSpec]) -> &'static [&'static str] {
+    let has_copper = |side: &str| {
+        pads.iter().any(|pad| match pad.kind {
+            PadKind::NpThruHole => false,
+            PadKind::ThruHole => side == "F.Cu",
+            PadKind::Smd | PadKind::Connect => pad
+                .layers
+                .iter()
+                .any(|layer| layer == side || layer == "*.Cu"),
+        })
+    };
+    match (has_copper("F.Cu"), has_copper("B.Cu")) {
+        (_, false) => &["F.CrtYd"],
+        (false, true) => &["B.CrtYd"],
+        (true, true) => &["F.CrtYd", "B.CrtYd"],
+    }
+}
+
 /// Axis-aligned bounding box `(min_x, min_y, max_x, max_y)` over the pads'
 /// copper and holes.
 fn pads_bbox(pads: &[PadGeom]) -> (f64, f64, f64, f64) {
@@ -677,7 +727,13 @@ fn build_model_sexp(args: &serde_json::Value) -> String {
 
 /// Build the courtyard, silkscreen, fab outline, reference/value text, and the
 /// pin-1 marker (silk dot + fab chamfer) for a footprint from its pad geometry.
-fn build_footprint_graphics(args: &serde_json::Value, name: &str, pads: &[PadGeom]) -> String {
+fn build_footprint_graphics(
+    args: &serde_json::Value,
+    name: &str,
+    pads: &[PadGeom],
+    courtyard_layers: &[&str],
+    silkscreen: Silkscreen,
+) -> String {
     let (pmin_x, pmin_y, pmax_x, pmax_y) = pads_bbox(pads);
 
     let body = match (args["body_width"].as_f64(), args["body_height"].as_f64()) {
@@ -725,16 +781,20 @@ fn build_footprint_graphics(args: &serde_json::Value, name: &str, pads: &[PadGeo
 
     let mut s = String::new();
 
-    // Courtyard rectangle (F.CrtYd) — required for DRC.
-    s.push_str(&format!(
-        "\n  (fp_rect (start {} {}) (end {} {}) (stroke (width 0.05) (type solid)) (fill none) (layer \"F.CrtYd\"))",
-        fmt_f64(cmin_x), fmt_f64(cmin_y), fmt_f64(cmax_x), fmt_f64(cmax_y)
-    ));
+    // Courtyard rectangle — required for DRC.
+    for layer in courtyard_layers {
+        s.push_str(&format!(
+            "\n  (fp_rect (start {} {}) (end {} {}) (stroke (width 0.05) (type solid)) (fill none) (layer \"{layer}\"))",
+            fmt_f64(cmin_x), fmt_f64(cmin_y), fmt_f64(cmax_x), fmt_f64(cmax_y)
+        ));
+    }
     // Silkscreen outline (F.SilkS).
-    s.push_str(&format!(
-        "\n  (fp_rect (start {} {}) (end {} {}) (stroke (width 0.12) (type solid)) (fill none) (layer \"F.SilkS\"))",
-        fmt_f64(smin_x), fmt_f64(smin_y), fmt_f64(smax_x), fmt_f64(smax_y)
-    ));
+    if silkscreen == Silkscreen::Outline {
+        s.push_str(&format!(
+            "\n  (fp_rect (start {} {}) (end {} {}) (stroke (width 0.12) (type solid)) (fill none) (layer \"F.SilkS\"))",
+            fmt_f64(smin_x), fmt_f64(smin_y), fmt_f64(smax_x), fmt_f64(smax_y)
+        ));
+    }
 
     if let Some(i1) = pin1_index(pads) {
         let p1 = &pads[i1];
@@ -768,10 +828,12 @@ fn build_footprint_graphics(args: &serde_json::Value, name: &str, pads: &[PadGeo
             let edge = if sign < 0.0 { smin_y } else { smax_y };
             (p1.x, edge + sign * 0.4)
         };
-        s.push_str(&format!(
-            "\n  (fp_circle (center {} {}) (end {} {}) (stroke (width 0.1) (type solid)) (fill solid) (layer \"F.SilkS\"))",
-            fmt_f64(dx), fmt_f64(dy), fmt_f64(dx + 0.15), fmt_f64(dy)
-        ));
+        if silkscreen == Silkscreen::Outline {
+            s.push_str(&format!(
+                "\n  (fp_circle (center {} {}) (end {} {}) (stroke (width 0.1) (type solid)) (fill solid) (layer \"F.SilkS\"))",
+                fmt_f64(dx), fmt_f64(dy), fmt_f64(dx + 0.15), fmt_f64(dy)
+            ));
+        }
     } else {
         // No pads to mark pin 1 against — plain fab rectangle.
         s.push_str(&format!(
@@ -780,10 +842,14 @@ fn build_footprint_graphics(args: &serde_json::Value, name: &str, pads: &[PadGeo
         ));
     }
 
-    // Reference (F.SilkS, above) and value (F.Fab, below).
+    // Reference (above) and value (F.Fab, below).
+    let reference_layer = match silkscreen {
+        Silkscreen::Outline => "F.SilkS",
+        Silkscreen::None => "F.Fab",
+    };
     let cx = (pmin_x + pmax_x) / 2.0;
     s.push_str(&format!(
-        "\n  (fp_text reference \"REF**\" (at {} {} 0) (layer \"F.SilkS\") (effects (font (size 1 1) (thickness 0.15))))",
+        "\n  (fp_text reference \"REF**\" (at {} {} 0) (layer \"{reference_layer}\") (effects (font (size 1 1) (thickness 0.15))))",
         fmt_f64(cx), fmt_f64(cmin_y.min(smin_y) - 1.0)
     ));
     s.push_str(&format!(
@@ -829,6 +895,10 @@ async fn handle_create_footprint(
             None => return Ok(crate::tools::invalid_arg("overwrite", "must be a boolean")),
         },
     };
+    let silkscreen = match silkscreen_arg(args) {
+        Ok(silkscreen) => silkscreen,
+        Err(error) => return Ok(error),
+    };
     let pad_geoms: Vec<PadGeom> = pads.iter().map(PadGeom::of).collect();
     let pad_sexp: String = pads
         .iter()
@@ -839,7 +909,7 @@ async fn handle_create_footprint(
     let graphics = if pad_geoms.is_empty() {
         String::new()
     } else {
-        build_footprint_graphics(args, name, &pad_geoms)
+        build_footprint_graphics(args, name, &pad_geoms, courtyard_layers(&pads), silkscreen)
     };
     let model_sexp = build_model_sexp(args);
 
@@ -854,11 +924,15 @@ async fn handle_create_footprint(
         konnect_sexp::escaped_string(name), konnect_sexp::escaped_string(description), attr, pad_sexp, graphics, model_sexp
     );
 
-    let read_back = parse_library_document(&content, "footprint", "output")
-        .and_then(|(tree, _)| refuse_pads_that_differ(&tree, &pads));
-    if let Err(error) = read_back {
-        return Ok(error);
-    }
+    let read_back =
+        parse_library_document(&content, "footprint", "output").and_then(|(tree, _)| {
+            refuse_pads_that_differ(&tree, &pads)?;
+            Ok(written_courtyard_layers(&tree))
+        });
+    let courtyard_layers = match read_back {
+        Ok(layers) => layers,
+        Err(error) => return Ok(error),
+    };
     let expected = match std::fs::read_to_string(&output) {
         Ok(content) if overwrite => Some(content),
         Ok(_) => {
@@ -890,12 +964,25 @@ async fn handle_create_footprint(
             "footprint": name,
             "output": output.to_str().unwrap_or(""),
             "pad_count": pad_geoms.len(),
-            "courtyard": !pad_geoms.is_empty(),
+            "courtyard": !courtyard_layers.is_empty(),
+            "courtyard_layers": courtyard_layers,
             "pin1_marked": !pad_geoms.is_empty(),
             "model": args.get("model").and_then(|m| m["path"].as_str()).unwrap_or("")
         }))
         .unwrap(),
     ))
+}
+
+fn written_courtyard_layers(footprint: &SexpNode) -> Vec<&'static str> {
+    let items = footprint.children().unwrap_or(&[]);
+    ["F.CrtYd", "B.CrtYd"]
+        .into_iter()
+        .filter(|layer| {
+            items
+                .iter()
+                .any(|item| item.find_str("layer") == Some(layer))
+        })
+        .collect()
 }
 
 /// Hold the pads of a generated footprint to what was asked for, before it is
@@ -3915,6 +4002,10 @@ mod library_drill_tests;
 #[cfg(test)]
 #[path = "library_fab_tests.rs"]
 mod library_fab_tests;
+
+#[cfg(test)]
+#[path = "library_outline_tests.rs"]
+mod library_outline_tests;
 
 #[cfg(test)]
 #[path = "library_validation_tests.rs"]
@@ -11180,6 +11271,8 @@ mod generated_geometry_contract_tests {
                 &json!({"body_width":2.0,"body_height":2.0}),
                 "Part",
                 &pads,
+                &["F.CrtYd"],
+                Silkscreen::Outline,
             );
             let root =
                 konnect_sexp::parse_sexp(&format!("(footprint \"Part\" {graphics})")).unwrap();

@@ -27,7 +27,7 @@ Line numbers are in `crates/konnect-core/src/tools/` unless a path is given.
 | G8 | Chamfered pad corners | Done in P3. Was partial: read and live were done by #14 (PR #65, `0d3813e9` … `2fae11d8`), authoring was open | Live: `pcb_components.rs:240-255`, `client.rs:4253-4281`, chamfer readback in `pcb_footprint_update.rs`. Authoring: `PAD_SHAPES` (`library.rs:23`) lacks `chamfered_rect`; `edit_footprint_pad` deletes `chamfer_ratio` / `chamfer` on any shape change (`library.rs:1427`) |
 | G9a | Footprint text items | Open | `create_footprint` writes only reference and value text (`library.rs:727-736`); `set_footprint_graphics` has line, arc, rect, circle and poly only (`footprint_graphics.rs:107-138`). Live already carries `fp_text user` (`library_footprint.rs:171-178`) |
 | G9b | Footprint keepout / rule area | Open | No writer. Live refuses a footprint `zone` child by name (`library_footprint.rs:162-164`); closed-board file placement keeps it |
-| G10 | `create_footprint` always draws silk; back-side pads get no `B.CrtYd` | Partial. A two-call workaround exists; `create_footprint` itself is unchanged | Unconditional `F.SilkS` rect (`library.rs:677-681`) and hard-coded `F.CrtYd` (`library.rs:672-676`). Afterwards, `set_footprint_graphics` (`91e99866`) can delete `F.SilkS` items (which also removes the pin-1 dot) and append `B.CrtYd` primitives |
+| G10 | `create_footprint` always draws silk; back-side pads get no `B.CrtYd` | Done in P4. Was partial: a two-call workaround existed | Unconditional `F.SilkS` rect (`library.rs:677-681`) and hard-coded `F.CrtYd` (`library.rs:672-676`). Afterwards, `set_footprint_graphics` (`91e99866`) can delete `F.SilkS` items (which also removes the pin-1 dot) and append `B.CrtYd` primitives |
 
 Other findings that the slices below must fix because they touch the same code:
 
@@ -532,9 +532,17 @@ their own worktree. Sizes count production and test lines together.
   `F.Fab`.
 - **Acceptance.** On a test board, `pcb drc` reports `courtyards_overlap` for
   two overlapping back-only footprints and none for a back-only footprint
-  under a front-only one, diffed against a frozen kicad-cli report. Today the
-  back-only footprint's courtyard sits on `F.CrtYd`, so it should give the
-  opposite result (inferred, confirmed in Red).
+  under a front-only one, diffed against a frozen kicad-cli report. Before
+  P4 both pairs were reported, since every courtyard sat on `F.CrtYd`
+  (measured in Red).
+- **Decided in P4.**
+  - `silkscreen: "none"` moves the reference text to `F.Fab`, since it was the
+    third `F.SilkS` item.
+  - Unplated holes and pads without copper do not choose a side, so locating
+    holes keep a back-only part's courtyard on the back. A footprint with no
+    pad that chooses keeps `F.CrtYd`.
+  - Two courtyards are the same rectangle, round all pads.
+  - Silk, fab and texts of a back-only footprint stay on the front layers.
 
 ### P5. Footprint text items (M, about 350 lines)
 
@@ -787,6 +795,8 @@ in its slice:
 - P3: live refusals over a pad name the pad, `get_footprint_info` pads have
   four more keys, and `shape: "roundrect"` on a chamfered pad with square
   corners sets the default ratio.
+- P4: the courtyard of a footprint with SMD pads on the back moves to, or is
+  repeated on, `B.CrtYd`, and the response has one more key.
 - S1: non-string `value` or `datasheet` and non-boolean pin-visibility flags
   sent directly to the handler are refused instead of defaulted.
 - S2/S3: one or two new tools in the `library` toolset (17 of 20 today);
