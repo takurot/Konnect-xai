@@ -7,10 +7,12 @@
 use crate::mcp::protocol::CallToolResult;
 use crate::tool;
 use crate::tools::board_source::{self, BoardSource};
+use crate::tools::footprint_fields::lock::{set_live_lock, LockOutcome};
 use crate::tools::footprint_zones::{carry_zones, Anchor, LIBRARY_ORIGIN};
 use crate::tools::library::{footprint_lib_nickname_for_dir, is_lib_id, resolve_footprint_path};
+use crate::tools::live_board;
 use crate::tools::pad_spec::{ipc_pad_definitions, saved_pad_info};
-use crate::tools::pcb_board::{attempt_ipc_write, BoardWrite};
+use crate::tools::pcb_board::{attempt_ipc_write, board_write_route, BoardWrite};
 use crate::tools::pcb_saved_reads;
 use crate::tools::placement_value;
 use crate::tools::{
@@ -1991,19 +1993,24 @@ pub fn tools() -> Vec<ToolDef> {
         .with_board_access(crate::tools::BoardAccess::LiveOnly),
         tool!(
             "edit_component",
-            "Set the Value of a placed footprint and report its reference, value and footprint. \
-             Uses live KiCAD IPC when the board is open; otherwise edits only the Value text of \
+            "Set the Value of a placed footprint, or lock or unlock it ('locked'), and report its \
+             reference, value, footprint and lock. One of the two per call. \
+             Uses live KiCAD IPC when the board is open; otherwise edits only that part of \
              the closed board file with revision checks ('source' says which, and 'changed' is \
-             false when the file already held that Value). Omit 'value' to read the footprint \
-             without editing. The edit is board-only: KiCad's 'Update PCB from Schematic' puts \
-             the schematic's Value back. To set the Reference, Datasheet, Description or a user \
-             field, use edit_footprint_fields with 'text'.",
+             false when the board already held that state). Omit both to read the footprint \
+             without editing. The placement planners hold a locked footprint and \
+             edit_footprint_fields refuses it; the move, rotate, flip, placement and delete \
+             tools do not check the lock. A lock on the group that holds a footprint is \
+             separate and is not changed. A Value edit is board-only: KiCad's 'Update PCB from \
+             Schematic' puts the schematic's Value back. To set the Reference, Datasheet, \
+             Description or a user field, use edit_footprint_fields with 'text'.",
             json!({
                 "type": "object",
                 "properties": {
                     "board":     { "type": "string" },
                     "reference": { "type": "string" },
-                    "value":     { "type": "string", "description": "New Value text (optional); no control characters" }
+                    "value":     { "type": "string", "description": "New Value text (optional); no control characters" },
+                    "locked":    { "type": "boolean", "description": "true locks the footprint, false unlocks it (optional; not with 'value')" }
                 },
                 "required": ["board", "reference"]
             }),
@@ -2046,7 +2053,7 @@ pub fn tools() -> Vec<ToolDef> {
         tool!(
             "find_component",
             "Find a footprint on the board by reference designator and return its value, \
-             library footprint, position, rotation and layer. Reads the board open in KiCad \
+             library footprint, position, rotation, layer and lock. Reads the board open in KiCad \
              and falls back to the saved file when no live KiCad holds it ('board_source' \
              selects; 'source' and 'source_evidence' say which was read). From the file, \
              'value' is null when the footprint has no Value field.",
@@ -2145,7 +2152,7 @@ pub fn tools() -> Vec<ToolDef> {
         tool!(
             "get_component_list",
             "List all footprints on the board with their values, library footprints, \
-             positions, rotations and layers. Reads the board open in KiCad and falls back to \
+             positions, rotations, layers and locks. Reads the board open in KiCad and falls back to \
              the saved file when no live KiCad holds it ('board_source' selects; 'source' and \
              'source_evidence' say which was read). From the file, 'value' is null when a \
              footprint has no Value field.",
@@ -2757,7 +2764,7 @@ enum LiveValueEdit {
     Sent,
 }
 
-async fn handle_edit_component(
+pub(super) async fn handle_edit_component(
     args: &serde_json::Value,
     ctx: &ToolContext,
 ) -> anyhow::Result<CallToolResult> {
@@ -2774,6 +2781,19 @@ async fn handle_edit_component(
         },
         Some(_) => return Ok(crate::tools::invalid_arg("value", "must be a string")),
     };
+    match args.get("locked") {
+        None | Some(serde_json::Value::Null) => {}
+        Some(serde_json::Value::Bool(_)) if value.is_some() => {
+            return Ok(crate::tools::invalid_arg(
+                "locked",
+                "cannot be combined with 'value'; make two calls",
+            ))
+        }
+        Some(serde_json::Value::Bool(locked)) => {
+            return edit_lock(ctx, &board, &reference, *locked).await
+        }
+        Some(_) => return Ok(crate::tools::invalid_arg("locked", "must be a boolean")),
+    }
     // Nothing to write: this is a read, and reads have their own source rule.
     let Some(value) = value else {
         return Ok(
@@ -2820,11 +2840,14 @@ async fn handle_edit_component(
         BoardWrite::Ipc(LiveValueEdit::Sent) => {
             Ok(confirm_live_value(ctx, &board, &reference, &value).await?)
         }
-        BoardWrite::File(reason) => match edit_closed_board_value(&board, &reference, &value) {
+        BoardWrite::File(reason) => match edit_closed_board(&board, |content| {
+            pcb_saved_reads::plan_value_edit(content, &reference, &value)
+        }) {
             Ok((footprint, changed)) => Ok(CallToolResult::json(&json!({
                 "reference": footprint.reference,
                 "value": footprint.value,
                 "footprint": footprint.footprint,
+                "locked": footprint.locked,
                 "changed": changed,
                 "source": "file",
                 "fallback_reason": reason.evidence(),
@@ -2839,11 +2862,56 @@ async fn handle_edit_component(
     }
 }
 
+/// Lock or unlock `reference`, live or in the saved board.
+async fn edit_lock(
+    ctx: &ToolContext,
+    board: &Path,
+    reference: &str,
+    locked: bool,
+) -> anyhow::Result<CallToolResult> {
+    let live_reference = reference.to_string();
+    let observed = live_board::observe(ctx, board, move |client, document| {
+        set_live_lock(client, document, &live_reference, locked)
+    })
+    .await?;
+    Ok(match board_write_route(board, "footprint lock", observed) {
+        BoardWrite::Refused(result) | BoardWrite::Ipc(LockOutcome::Refused(result)) => result,
+        BoardWrite::Ipc(LockOutcome::NotFound) => {
+            reference_not_on_board(reference, "the board open in KiCad")
+        }
+        BoardWrite::Ipc(LockOutcome::Ambiguous) => {
+            ClosedBoardError::ReferenceAmbiguous(reference.to_string()).into_result()
+        }
+        BoardWrite::Ipc(LockOutcome::Unverified(reason)) => crate::tools::ipc_uncertain_result(
+            &format!("the lock of '{reference}' was committed in KiCad, but {reason}"),
+        ),
+        BoardWrite::Ipc(LockOutcome::Held { footprint, changed }) => {
+            live_edit_result(&footprint, changed)
+        }
+        BoardWrite::File(reason) => match edit_closed_board(board, |content| {
+            pcb_saved_reads::plan_lock_edit(content, reference, locked)
+        }) {
+            Ok((footprint, changed)) => CallToolResult::json(&json!({
+                "reference": footprint.reference,
+                "value": footprint.value,
+                "footprint": footprint.footprint,
+                "locked": footprint.locked,
+                "changed": changed,
+                "source": "file",
+                "fallback_reason": reason.evidence(),
+                "warning": reason.warning()
+            })),
+            Err(error) => error.into_result(),
+        },
+    })
+}
+
 fn live_edit_result(fp: &konnect_ipc::IpcFootprint, changed: bool) -> CallToolResult {
     CallToolResult::json(&json!({
         "reference": fp.reference,
         "value": fp.value,
         "footprint": fp.footprint,
+        "locked": fp.locked,
         "changed": changed,
         "source": "ipc"
     }))
@@ -2880,15 +2948,14 @@ async fn confirm_live_value(
     )))
 }
 
-/// Set `reference`'s Value in the saved board.
+/// Edit one footprint of the saved board as `plan` says.
 /// Returns the footprint as the file now holds it and whether it was written.
-fn edit_closed_board_value(
+fn edit_closed_board(
     board_path: &Path,
-    reference: &str,
-    value: &str,
+    plan: impl FnOnce(&str) -> Result<pcb_saved_reads::FootprintEditPlan, ClosedBoardError>,
 ) -> Result<(pcb_saved_reads::SavedFootprint, bool), ClosedBoardError> {
     let content = read_consistent(board_path).map_err(|e| ClosedBoardError::Io(e.into()))?;
-    let plan = pcb_saved_reads::plan_value_edit(&content, reference, value)?;
+    let plan = plan(&content)?;
     match plan.updated {
         None => Ok((plan.footprint, false)),
         Some(updated) => {
@@ -3789,7 +3856,7 @@ fn live_footprint_json(fp: &konnect_ipc::IpcFootprint) -> serde_json::Value {
         "value": fp.value,
         "footprint": fp.footprint,
         "x": round6(fp.position.x), "y": round6(fp.position.y),
-        "rotation": fp.rotation, "layer": fp.layer
+        "rotation": fp.rotation, "layer": fp.layer, "locked": fp.locked
     })
 }
 

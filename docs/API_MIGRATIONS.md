@@ -32,6 +32,29 @@ On a symbol that extends another:
 Parts already on a schematic do not change. `update_symbols_from_library` refreshes
 their definition, and `edit_schematic_component` sets their fields.
 
+## Unreleased: set or clear a footprint lock (#37)
+
+`edit_component` takes an optional boolean `locked`: `true` locks the footprint, `false`
+unlocks it. It works on the board open in KiCad, and edits the saved file only when no
+live KiCad holds the board.
+
+- `locked` and `value` in one call are refused as `invalid_argument`. Make two calls.
+- On an open board, `plan_blocked` means that KiCad's API would delete a part of the
+  footprint: a component class, a point, a variant, or the units before KiCad 10.0.8.
+  Close the board and call again, or set the lock in KiCad. `stale_target` means that the
+  footprint changed during the call. Neither writes anything.
+- `ipc_outcome_unknown` means KiCad may have changed the lock. Read the footprint before
+  you retry.
+- The move, rotate, flip, placement and delete tools still do not check the lock.
+
+Changed results:
+
+- `find_component`, `get_component_list` and `edit_component` report `locked`. It is null
+  when KiCad sends no lock state.
+- `(locked)` and `(locked true)` in a board file now count as locked, as in KiCad. KiCad
+  reads these forms but never writes them. The placement planners hold such a footprint,
+  and `edit_footprint_fields` refuses it.
+
 ## Unreleased: footprint keepouts (#30)
 
 `create_footprint` takes `keepouts`, a list of rule areas. Each has `layers`
