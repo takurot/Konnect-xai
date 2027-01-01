@@ -364,6 +364,26 @@ create_footprint(
 - Reference (`%R`) on F.SilkS, readable at 1.0mm text height
 - Value on F.Fab layer
 
+### Keepouts
+
+Pass `keepouts` to `create_footprint` for areas that must stay clear wherever the
+part is placed, such as the board under an antenna:
+
+```text
+keepouts=[{
+  "layers": ["*.Cu"],
+  "points": [{"x": 6, "y": -4}, {"x": 12, "y": -4}, {"x": 12, "y": 4}, {"x": 6, "y": 4}],
+  "disallow": ["tracks", "vias", "pads", "copper_pour", "footprints"]
+}]
+```
+
+- `*.Cu` is every copper layer. KiCad reports `lib_footprint_mismatch` if a keepout
+  names an inner layer the board does not have, so name one only for a part that needs
+  that stackup.
+- `pads` also stops the footprint's own pads. Keep them outside the area.
+- Live placement refuses a footprint with a keepout. Place it with the board closed in
+  KiCad. Existing pours leave the area only when refilled.
+
 ### Existing Footprint Graphics
 
 Use `set_footprint_graphics` to add or change line, arc, rectangle, circle, polygon or text

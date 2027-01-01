@@ -728,6 +728,8 @@ fn backticked_tool_names_in_prose_exist_in_the_registry() {
         "height_mm",
         "width_mm",
         "thickness_mm",
+        // KiCad DRC rule.
+        "lib_footprint_mismatch",
         // `create_footprint` response key.
         "courtyard_layers",
         // Structured MCP error discriminant, not a callable tool.
