@@ -394,14 +394,7 @@ fn edited_drill_pads_survive_kicad_upgrade_unchanged() {
     let written = std::fs::read_to_string(&footprint).unwrap();
 
     let upgraded = area.path().join("Upgraded.pretty");
-    let result = Command::new(&kicad_cli)
-        .args(["fp", "upgrade", "--force", "--output"])
-        .arg(&upgraded)
-        .arg(&library)
-        .output()
-        .unwrap();
-    assert!(result.status.success(), "{result:?}");
-    let kicad = std::fs::read_to_string(upgraded.join("PadDrills.kicad_mod")).unwrap();
+    let kicad = upgraded_footprint(&kicad_cli, &library, &upgraded, "PadDrills.kicad_mod");
     assert_eq!(kicad, written, "KiCad rewrote a clause Konnect edited");
     assert_eq!(
         kicad,
@@ -424,7 +417,24 @@ fn upgraded_footprint(
         .output()
         .unwrap();
     assert!(result.status.success(), "{result:?}");
-    std::fs::read_to_string(upgraded.join(file)).unwrap()
+    kicad_text(&upgraded.join(file))
+}
+
+/// A file KiCad wrote, with the CRLF endings it uses on Windows read as LF.
+fn kicad_text(path: &std::path::Path) -> String {
+    std::fs::read_to_string(path).unwrap().replace("\r\n", "\n")
+}
+
+#[test]
+fn crlf_kicad_output_matches_its_lf_fixture() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../konnect-core/tests/fixtures/pad_drill_shapes_edited_kicad10.kicad_mod");
+    let frozen = std::fs::read_to_string(fixture).unwrap();
+    assert!(!frozen.contains('\r'));
+    let directory = tempfile::tempdir().unwrap();
+    let windows = directory.path().join("PadDrills.kicad_mod");
+    std::fs::write(&windows, frozen.replace('\n', "\r\n")).unwrap();
+    assert_eq!(kicad_text(&windows), frozen);
 }
 
 /// KiCad gives every item a new uuid on each upgrade.
