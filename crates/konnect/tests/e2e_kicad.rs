@@ -737,6 +737,85 @@ fn footprint_texts_survive_kicad_upgrade_and_read_right_on_the_back() {
     assert_eq!(drc().get(backwards), Some(&1));
 }
 
+/// Every keepout survives KiCad's rewrite, and KiCad enforces it where the
+/// footprint is: placed turned on a closed board, and after a move.
+#[test]
+#[ignore = "requires kicad-cli; run via e2e workflow"]
+fn footprint_keepouts_survive_kicad_upgrade_and_follow_the_footprint() {
+    let kicad_cli = find_kicad_cli().expect("kicad-cli not found; set KICAD_CLI or install KiCad");
+    let area = tempfile::tempdir().unwrap();
+    let fixtures =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../konnect-core/tests/fixtures");
+    let project = area.path().join("keepouts");
+    let board = empty_board_project(&project);
+    // Crosses where the antenna keepout of U1 will be.
+    let track = r#"  (segment (start 10 5) (end 20 5) (width 0.2) (layer "B.Cu") (net 0))"#;
+    let empty = std::fs::read_to_string(&board).unwrap();
+    let close = empty.rfind(')').unwrap();
+    std::fs::write(&board, format!("{}{track}\n)\n", &empty[..close])).unwrap();
+    let library = project.join("Conn.pretty");
+    let file = "Antenna_Module.kicad_mod";
+    let args = std::fs::read(fixtures.join("footprint_keepouts.args.json")).unwrap();
+    let mut args: Value = serde_json::from_slice(&args).unwrap();
+    args["output"] = json!(library.join(file));
+    let mut mcp = Mcp::spawn_with_home(&kicad_cli, Some(&area.path().join("home")));
+    mcp.load("library");
+    mcp.load("pcb_components");
+    let created = body(&mcp.tool("create_footprint", args));
+    assert_eq!(created["keepout_count"], 3);
+
+    let kicad = upgraded_footprint(&kicad_cli, &library, &area.path().join("Up.pretty"), file);
+    let expected = kicad_text(&fixtures.join("footprint_keepouts_kicad10.kicad_mod"));
+    assert_eq!(without_uuids(&kicad), without_uuids(&expected));
+    // Negative control: a restriction lost before the upgrade shows.
+    let lost = area.path().join("Lost.pretty");
+    std::fs::create_dir(&lost).unwrap();
+    let written = std::fs::read_to_string(library.join(file)).unwrap();
+    let without = written.replacen("(vias not_allowed)", "(vias allowed)", 1);
+    assert_ne!(without, written);
+    std::fs::write(lost.join(file), without).unwrap();
+    let kicad = upgraded_footprint(&kicad_cli, &lost, &area.path().join("LostUp.pretty"), file);
+    assert_ne!(without_uuids(&kicad), without_uuids(&expected));
+
+    let report = project.join("drc.json");
+    let drc = || {
+        let result = Command::new(&kicad_cli)
+            .args(["pcb", "drc", "--format", "json", "--severity-all", "-o"])
+            .arg(&report)
+            .arg(&board)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        drc_places(&serde_json::from_slice(&std::fs::read(&report).unwrap()).unwrap())
+    };
+    mcp.tool(
+        "place_component",
+        json!({
+            "board": board, "footprint": "Conn:Antenna_Module", "reference": "U1",
+            "x": 15, "y": 15, "rotation": 90
+        }),
+    );
+    let frozen = std::fs::read(fixtures.join("footprint_keepouts_drc_kicad10.json")).unwrap();
+    let frozen = drc_places(&serde_json::from_slice(&frozen).unwrap());
+    let rule = |rule: &str, places: &[(String, Vec<String>)]| {
+        places.iter().filter(|(name, _)| name == rule).count()
+    };
+    assert_eq!(rule("items_not_allowed", &frozen), 1);
+    // KiCad compares the placed zones with the library's as well.
+    assert_eq!(rule("lib_footprint_mismatch", &frozen), 0);
+    assert_eq!(drc(), frozen);
+    // Control: the keepout leaves the track with the footprint, and returns.
+    for (y, findings) in [(25, 0), (15, 1)] {
+        mcp.tool(
+            "move_component",
+            json!({"board": board, "reference": "U1", "x": 15, "y": y}),
+        );
+        let places = drc();
+        assert_eq!(rule("items_not_allowed", &places), findings, "{places:?}");
+        assert_eq!(rule("lib_footprint_mismatch", &places), 0, "{places:?}");
+    }
+}
+
 /// The properties and hidden pins `create_symbol` writes keep their KiCad
 /// meaning, and a placed copy agrees with its library.
 #[test]

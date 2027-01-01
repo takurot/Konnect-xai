@@ -12,8 +12,8 @@ live KiCad holds the board.
 - `locked` and `value` in one call are refused as `invalid_argument`. Make two calls.
 - On an open board, `plan_blocked` means that KiCad's API would delete a part of the
   footprint: a component class, a point, a variant, or the units before KiCad 10.0.8.
-  Close the board and call again, or set the lock in KiCad. `stale_target` means that the footprint
-  changed during the call. Neither writes anything.
+  Close the board and call again, or set the lock in KiCad. `stale_target` means that the
+  footprint changed during the call. Neither writes anything.
 - `ipc_outcome_unknown` means KiCad may have changed the lock. Read the footprint before
   you retry.
 - The move, rotate, flip, placement and delete tools still do not check the lock.
@@ -25,6 +25,30 @@ Changed results:
 - `(locked)` and `(locked true)` in a board file now count as locked, as in KiCad. KiCad
   reads these forms but never writes them. The placement planners hold such a footprint,
   and `edit_footprint_fields` refuses it.
+
+## Unreleased: footprint keepouts (#30)
+
+`create_footprint` takes `keepouts`, a list of rule areas. Each has `layers`
+(copper layer names, or `*.Cu` for all of them), `points` (a polygon that does
+not cross or touch itself) and `disallow` (one or more of `tracks`, `vias`,
+`pads`, `copper_pour` and `footprints`). The response adds `keepout_count`.
+
+- `footprints` needs `F.Cu` or `B.Cu` in `layers`, since KiCad never checks it
+  on inner layers alone.
+- Live placement still refuses a footprint with a keepout by name.
+
+Changed results, for every footprint with a zone, such as KiCad's own
+`ESP32-WROOM-32`:
+
+- Closed-board placement writes the zone's corners as board positions, which is
+  how KiCad reads them. Before, it copied the library's, so the keepout was near
+  the board's origin instead of at the part.
+- Closed-board moves and rotations carry the zone with the footprint. Before, it
+  stayed behind.
+- Both refuse a zone corner that would leave KiCad's board range.
+- A part placed by an earlier version keeps its misplaced keepout, and a move
+  does not repair it. Update it from its library in KiCad, or delete and place it
+  again.
 
 ## Unreleased: add a rule area (#37)
 

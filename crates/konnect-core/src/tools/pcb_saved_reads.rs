@@ -412,23 +412,25 @@ fn verify_lock_edit(
     locked: bool,
 ) -> Result<(), String> {
     let after = parse_board(updated)?;
-    let items = |board: &SexpNode| board.children().unwrap_or(&[]).to_vec();
-    let (before, after) = (items(before), items(&after));
+    let (before, after) = (
+        before.children().unwrap_or(&[]),
+        after.children().unwrap_or(&[]),
+    );
     if before.len() != after.len() {
         return Err("the number of board items changed".to_string());
     }
-    let unlocked = |node: &SexpNode| -> Vec<SexpNode> {
+    fn unlocked(node: &SexpNode) -> impl Iterator<Item = &SexpNode> {
         let children = node.children().unwrap_or(&[]).iter();
-        children.filter(|c| !is_lock_clause(c)).cloned().collect()
-    };
-    for (was, is) in before.iter().zip(&after) {
+        children.filter(|child| !is_lock_clause(child))
+    }
+    for (was, is) in before.iter().zip(after) {
         let target = was.head() == Some("footprint")
             && konnect_sexp::board::footprint_reference(was).as_deref() == Some(reference);
         if target {
             if konnect_sexp::board::footprint_locked(is) != locked {
                 return Err(format!("the lock of '{reference}' did not change"));
             }
-            if unlocked(was) != unlocked(is) {
+            if !unlocked(was).eq(unlocked(is)) {
                 return Err(format!("another clause of '{reference}' changed"));
             }
         } else if was != is {

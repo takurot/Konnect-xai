@@ -17,7 +17,7 @@ source-code license.
 `pcb_components` tests exercise live refusal with a named reference, library
 identifier and unsupported clause, zero IPC creation, and an unchanged board
 file. The closed-file placement test verifies the same clauses survive;
-ESP32's keepout polygon is checked in the saved board. ESP32 is refused at its
+ESP32's keepout polygon is checked in the saved board, at the part's position. ESP32 is refused at its
 first unsupported pad property before the later keepout is encountered.
 
 SHA-256 of the unchanged upstream files:

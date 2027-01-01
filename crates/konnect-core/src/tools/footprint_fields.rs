@@ -1035,22 +1035,18 @@ fn clause_difference<'i>(
             .into_iter()
             .find(|fp| fp.find_str("uuid").or_else(|| fp.find_str("tstamp")) == Some(id))
     }
-    let kept = |footprint: &SexpNode, id: &str| -> Vec<SexpNode> {
-        footprint
-            .children()
-            .unwrap_or_default()
-            .iter()
-            .filter(|clause| !is_edited(id, clause))
-            .cloned()
-            .collect()
-    };
+    fn kept(footprint: &SexpNode, is_edited: impl Fn(&SexpNode) -> bool) -> Vec<&SexpNode> {
+        let clauses = footprint.children().unwrap_or_default().iter();
+        clauses.filter(|clause| !is_edited(clause)).collect()
+    }
     for id in ids {
         let (Some(was), Some(is)) = (by_id(&before, id), by_id(&after, id)) else {
             return Some(format!(
                 "footprint {id} is missing from the saved board text"
             ));
         };
-        let (was, is) = (kept(was, id), kept(is, id));
+        let edited = |clause: &SexpNode| is_edited(id, clause);
+        let (was, is) = (kept(was, edited), kept(is, edited));
         if was.len() != is.len() {
             return Some(format!(
                 "footprint {id} has {} clauses in the saved board text, {} before",
