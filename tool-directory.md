@@ -357,7 +357,7 @@ and Windows servers do not.
 
 | Tool | Description |
 |------|-------------|
-| `create_footprint` | Create a new footprint (`.kicad_mod`) file from a pad layout description. Holes may be round or oval, with an optional copper offset. |
+| `create_footprint` | Create a new footprint (`.kicad_mod`) file from a pad layout description. Holes may be round or oval, with an optional copper offset. The courtyard goes on the side of the pad copper (`courtyard_layers` in the response); `silkscreen: "none"` leaves `F.SilkS` empty. |
 | `edit_footprint_pad` | Atomically edit or renumber matching pads, including valid circle/rect/oval/roundrect shape transitions, independent dimensions, the hole (round or oval, with an optional copper offset; a bare number sets a round hole's diameter and is refused on an oval one), and the pad's zone connection override. Edits only the pad's own tokens, so other bytes stay as KiCad wrote them. |
 | `set_footprint_graphics` | Atomically append, replace, or delete line, arc, rectangle, circle, and polygon primitives on one footprint layer. Replacement/deletion preserves unrelated source and rejects graphics referenced by a group. |
 | `set_footprint_metadata` | Atomically replace a footprint description, tags, or supported attributes while preserving unrelated source. Empty tags or attributes remove their block. |

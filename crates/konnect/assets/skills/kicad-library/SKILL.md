@@ -305,7 +305,16 @@ create_footprint(
 
 - Extend courtyard **0.25mm** beyond the outermost pad edges on all sides
 - This ensures minimum spacing between components during assembly
-- Use `F.CrtYd` layer, 0.05mm line width
+- 0.05mm line width, on the side of the pad copper: `create_footprint` uses
+  `F.CrtYd`, `B.CrtYd` for SMD pads on `B.Cu` only, or both for SMD pads on both
+  sides, and lists them in `courtyard_layers`. A plated through-hole pad counts
+  as front
+
+### Silkscreen
+
+`create_footprint` draws the outline, pin-1 dot and reference on `F.SilkS`. Pass
+`silkscreen="none"` for a part with no room for silk: the reference moves to
+`F.Fab`, whose cut corner still marks pin 1.
 
 ### Footprint Layers
 
@@ -319,6 +328,7 @@ create_footprint(
 | B.Paste    | Back solder paste (stencil openings)                  |
 | F.SilkS    | Front silkscreen (component outline, pin 1 marker)    |
 | F.CrtYd    | Front courtyard (assembly spacing)                    |
+| B.CrtYd    | Back courtyard (parts with back-side SMD pads)        |
 | F.Fab      | Front fabrication (true component dimensions)         |
 
 ### Footprint Layout Guidelines

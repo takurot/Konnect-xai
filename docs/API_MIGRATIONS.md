@@ -3,6 +3,24 @@
 Konnect's tool schemas are public API. This file records intentional argument
 removals and the supported replacement workflow.
 
+## Unreleased: silkscreen choice and back-side courtyards (#30)
+
+`create_footprint` takes `silkscreen`: `"outline"` (the default, drawn as
+before) or `"none"`. With `"none"` nothing is on `F.SilkS`. The reference text
+goes on `F.Fab`, whose outline has a cut corner at pin 1.
+
+Changed results:
+
+- The courtyard follows the side of the pad copper instead of always being on
+  `F.CrtYd`. SMD pads on `B.Cu` only give `B.CrtYd`; SMD pads on both sides
+  give both, each round all pads. A plated through-hole pad counts as front.
+  Unplated holes and pads without copper do not count, and a footprint with
+  nothing else keeps `F.CrtYd`.
+- The response adds `courtyard_layers`, such as `["B.CrtYd"]`.
+
+The silkscreen, fabrication outline and texts stay on the front layers for a
+back-only footprint.
+
 ## Unreleased: chamfered pads, fabrication properties and solder margins (#30)
 
 `create_footprint` pads and `edit_footprint_pad` take these new arguments:
