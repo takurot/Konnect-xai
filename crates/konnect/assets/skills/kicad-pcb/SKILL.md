@@ -254,6 +254,7 @@ geometry field is unavailable evidence, not a zero-size pad.
 | `route_trace`             | Manual segment-by-segment routing           |
 | `route_differential_pair` | Matched-length USB/LVDS/Ethernet pairs      |
 | `add_via`                 | Layer transition                            |
+| `edit_tracks_and_vias`    | Add, delete and re-net many items at once   |
 | `create_netclass`         | Define width/clearance rules for net groups |
 
 ### route_pad_to_pad
@@ -283,6 +284,23 @@ route_trace(board, net_name, layer, x1, y1, x2, y2, width?)
 - Use when auto-routing creates suboptimal paths
 - There is no waypoint list: call it once per segment to build a polyline
 - Coordinates are board-space mm
+
+### list_tracks_and_vias, edit_tracks_and_vias
+
+To replace a route, delete a via, or move copper to another net, list first and then send the
+whole change in one call:
+
+```
+list_tracks_and_vias(board, net_name?, layer?, type?)
+edit_tracks_and_vias(board, expected_routing_revision, add_tracks?, add_vias?, delete?, set_net?)
+```
+
+- Either all of it is done or the call is an error. An error can come after KiCad took the edit:
+  `mutation_outcome_uncertain` means list again before a retry
+- Each success returns the `routing_revision` for the next call
+- KiCad keeps copper that is connected to a pad, also through other copper, on the net of the
+  pad. Change the pad's net first
+- Clearance is not checked: refill the zones and run DRC afterwards
 
 ### route_differential_pair
 

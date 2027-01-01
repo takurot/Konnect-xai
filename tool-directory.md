@@ -13,7 +13,7 @@ Compatibility notes for removed or narrowed arguments are recorded in
 ## Overview
 
 - **21 toolsets** organized into 10 categories
-- **242 registered tools** + **7 always-visible meta-tools** = **249 total**
+- **244 registered tools** + **7 always-visible meta-tools** = **251 total**
 - **Discovery pattern**: the server pre-loads only the **starter kit** (`project`, `config`) so baseline `tools/list` costs ~2K tokens instead of ~23K. The LLM reads `list_toolboxes` → calls `load_toolset(name)` to expose additional tools on demand; `unload_toolset(name)` prunes them. `tools/list_changed` is notified on every mutation. If the LLM calls a tool whose toolset isn't loaded, the error names the owning toolset so recovery is a single `load_toolset` hop. `load_toolset` also accepts an array of names to load several toolsets with a single `tools/list` refresh.
 - **Live-only tools**: every tool registered with `BoardAccess::LiveOnly` serves a description that starts with "Requires KiCad running with the board open; there is no saved-file fallback." The server adds the sentence from `board_access` (`ToolDef::served_description`), so the tool sources do not repeat it.
 - **Observability**: every `tools/call` is recorded — ring buffer of the last 100 calls + per-tool counters + JSONL at `<konnect dir>/logs/calls.jsonl`. The LLM self-diagnoses via `get_recent_calls` and `server_stats`.
@@ -291,7 +291,7 @@ and Windows servers do not.
 | `duplicate_component` | Requires KiCad running with the board open; there is no saved-file fallback. Duplicate an existing footprint at a new position. |
 | `get_board_2d_view` | Render the board with kicad-cli and return a base64 PNG. This is the 3-D render viewed from the top, not a layer plot, and takes no layer selection — use `export_svg` for layer-aware output. |
 
-### `pcb_routing` · 16 tools
+### `pcb_routing` · 18 tools
 **Purpose:** Traces, vias, copper pours, net classes, differential pairs, and strict Specctra SES import.
 **Source:** [`crates/konnect-core/src/tools/pcb_routing.rs`](crates/konnect-core/src/tools/pcb_routing.rs)
 
@@ -308,6 +308,8 @@ and Windows servers do not.
 | `query_traces` | List straight trace segments on the board, optionally filtered by net and/or layer. Reads the live board, or the saved file when no live KiCad holds it (`board_source`; `source` says which). |
 | `get_nets_list` | Return every net on the PCB, excluding the unconnected pseudo-net. Reads the live board, or the saved file when no live KiCad holds it (`board_source`; `source` says which); a KiCad 10 file has no net numbers, so `netcode` is null there. |
 | `modify_trace` | Requires KiCad running with the board open; there is no saved-file fallback. Modify a trace segment by deleting and re-adding it with new parameters. |
+| `list_tracks_and_vias` | List the board's segments, arcs and vias with UUID, net, geometry and lock, filtered by net, layer or type. `edit_blocked` says why an item cannot be edited, and `routing_revision` is what `edit_tracks_and_vias` needs. Reads the live board, or the saved file when no live KiCad holds it (`board_source`; `source` says which). |
+| `edit_tracks_and_vias` | Add straight tracks and through vias, delete tracks, arcs and vias, and move them to another net: up to 2000 items in one transaction, all of it or none. Needs `expected_routing_revision`. Refuses locked items, members of a tuning pattern, and nets that the board does not have. On a board open in KiCad 10.0.8 or newer it is one undo step and is read back; if KiCad moves copper back to the net of a connected pad, the edit is reversed and refused. Edits the saved file only when no live KiCad holds the board. Does not check clearance. |
 | `create_netclass` | Create or update a netclass in the sibling `.kicad_pro`, including differential pair width and gaps. Updates change only the settings named. |
 | `delete_netclass` | Delete a non-Default class and remove its saved memberships from the sibling `.kicad_pro`. Surviving memberships and priorities are preserved. Nets with no surviving match fall back to Default. |
 | `get_netclasses` | Read every netclass with its settings, its `netclass_patterns` and the board nets those patterns match. Mixed-source: definitions and patterns come from the `.kicad_pro`, the board nets from a live KiCad where one holds the board and from the saved board file otherwise (`board_source` selects that), and `sources` names each. KiCad need not be running. Reports `Default` (marked) and any pattern naming a class that does not exist. |

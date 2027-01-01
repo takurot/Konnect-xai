@@ -29,9 +29,9 @@ use crate::tool;
 const NM_PER_MM: f64 = 1_000_000.0;
 
 /// KiCad 6, the first format whose rule areas can forbid pads and footprints.
-const OLDEST_FORMAT: i64 = 20_211_014;
+pub(super) const OLDEST_FORMAT: i64 = 20_211_014;
 /// KiCad 8, the first release that names a zone by `uuid`.
-const FIRST_UUID_FORMAT: i64 = 20_240_108;
+pub(super) const FIRST_UUID_FORMAT: i64 = 20_240_108;
 
 const DRC_NOTE: &str = "Items already inside the area were not changed; run DRC to find them.";
 const REFILL_NOTE: &str =
@@ -281,11 +281,11 @@ impl RuleArea {
     }
 }
 
-fn to_nm(mm: f64) -> i64 {
+pub(super) fn to_nm(mm: f64) -> i64 {
     (mm * NM_PER_MM).round() as i64
 }
 
-fn to_mm(nm: i64) -> f64 {
+pub(super) fn to_mm(nm: i64) -> f64 {
     nm as f64 / NM_PER_MM
 }
 
@@ -360,7 +360,7 @@ fn expand_layers(names: &[String], copper: &[String]) -> BTreeSet<String> {
 
 // ─── The area on a board ─────────────────────────────────────────────────────
 
-fn copper_layers(board: &BoardText) -> Vec<String> {
+pub(super) fn copper_layers(board: &BoardText) -> Vec<String> {
     layers::copper(&layers::layers(board.tree()))
         .into_iter()
         .map(|layer| layer.name.clone())
