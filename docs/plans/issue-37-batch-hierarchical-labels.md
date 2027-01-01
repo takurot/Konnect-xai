@@ -64,6 +64,7 @@ confirmed by a Red test before filing):
   `check_named_stub_route`'s alias check (`sch_route_safety.rs:120-160`).
   Inferred from the code; no test covers it
   (`sch_batch_route_safety_tests.rs` has five tests, none for it).
+  Confirmed, filed as #293 and fixed there.
 - F2. `batch_connect_to_net` reads the net with `opt_string`, not
   `sch_values::net_name`, so a name with a newline or tab is not refused.
 - F3. `batch_connect_to_net`'s handler does not check `label_type` against
