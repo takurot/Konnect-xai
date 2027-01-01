@@ -1021,6 +1021,95 @@ fn edited_symbol_properties_survive_kicad_upgrade_and_erc() {
     assert_eq!(mismatches(&erc()), 1);
 }
 
+/// What `edit_library_symbol` does to pins keeps its KiCad meaning, and the
+/// placed parts agree with the library once they are refreshed.
+#[test]
+#[ignore = "requires kicad-cli; run via e2e workflow"]
+fn edited_symbol_pins_survive_kicad_upgrade_and_erc() {
+    let kicad_cli = find_kicad_cli().expect("kicad-cli not found; set KICAD_CLI or install KiCad");
+    let area = tempfile::tempdir().unwrap();
+    let fixtures =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../konnect-core/tests/fixtures");
+    let project = area.path().join("p");
+    let library = project.join("Parts.kicad_sym");
+    let schematic = project.join("p.kicad_sch");
+    let mut mcp = Mcp::spawn_with_home(&kicad_cli, Some(&area.path().join("home")));
+    mcp.load("library");
+    mcp.load("sch_components");
+    mcp.tool("create_project", json!({"name": "p", "path": project}));
+    std::fs::copy(fixtures.join("symbol_pin_edit_source.kicad_sym"), &library).unwrap();
+    mcp.tool(
+        "register_symbol_library",
+        json!({"library_path": library, "nickname": "Parts", "scope": "project", "project": project}),
+    );
+    for (reference, symbol, unit, x) in [
+        ("U1", "Dual", 1, 50.8),
+        ("U1", "Dual", 2, 88.9),
+        ("U2", "DualX", 1, 127.0),
+        ("U3", "Solo", 1, 165.1),
+        ("U4", "SoloX", 1, 203.2),
+    ] {
+        mcp.tool(
+            "add_schematic_component",
+            json!({"schematic": schematic, "lib_id": format!("Parts:{symbol}"), "reference": reference, "unit": unit, "x": x, "y": 50.8}),
+        );
+    }
+    let erc = || {
+        let path = area.path().join("erc.json");
+        let result = Command::new(&kicad_cli)
+            .args(["sch", "erc", "--format", "json", "--severity-all", "-o"])
+            .arg(&path)
+            .arg(&schematic)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        erc_places(&serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap())
+    };
+    let mismatches = |places: &[(String, Vec<String>)]| {
+        let rules = places.iter().map(|(rule, _)| rule);
+        rules.filter(|rule| *rule == "lib_symbol_mismatch").count()
+    };
+    assert_eq!(mismatches(&erc()), 0);
+
+    let edits = std::fs::read(fixtures.join("symbol_pin_edit.args.json")).unwrap();
+    for mut args in serde_json::from_slice::<Vec<Value>>(&edits).unwrap() {
+        args["library_path"] = json!(library);
+        let response = body(&mcp.tool("edit_library_symbol", args));
+        let moved = response["moved_pins"].as_array().unwrap();
+        assert!(!moved.is_empty(), "{response}");
+    }
+    let output = area.path().join("Up.kicad_sym");
+    let result = Command::new(&kicad_cli)
+        .args(["sym", "upgrade", "--force", "--output"])
+        .arg(&output)
+        .arg(&library)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(
+        kicad_text(&output),
+        kicad_text(&fixtures.join("symbol_pin_edit_kicad10.kicad_sym"))
+    );
+
+    // KiCad compares pin positions and numbers of the two one-unit parts.
+    assert_eq!(mismatches(&erc()), 2);
+    let update = |mcp: &mut Mcp, allow: bool| {
+        body(&mcp.tool(
+            "update_symbols_from_library",
+            json!({"schematic": schematic, "allow_pin_moves": allow}),
+        ))
+    };
+    let refused = update(&mut mcp, false);
+    assert_eq!(refused["updated_count"], 0, "{refused}");
+    assert_eq!(refused["pins_moved"].as_array().unwrap().len(), 4);
+    assert_eq!(update(&mut mcp, true)["updated_count"], 4);
+    let frozen = std::fs::read(fixtures.join("symbol_pin_edit_erc_kicad10.json")).unwrap();
+    let frozen = erc_places(&serde_json::from_slice(&frozen).unwrap());
+    assert_eq!(mismatches(&frozen), 0);
+    assert!(!frozen.is_empty());
+    assert_eq!(erc(), frozen);
+}
+
 /// Each ERC violation's rule and places. Whether the footprint's library is
 /// installed depends on the host, so that rule is left out. Before 10.0.7 KiCad
 /// wrote these positions 100 times too small (`erc_coordinate_scale.README.md`).

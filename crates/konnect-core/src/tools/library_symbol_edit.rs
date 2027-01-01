@@ -1,8 +1,10 @@
 //! `edit_library_symbol`: set, remove and rename properties of one symbol in a
-//! `.kicad_sym` (issue #30). The whole call is planned on the symbol's text and
-//! checked, then written once. Only that symbol's own `property` clauses change.
+//! `.kicad_sym`, and edit its pins (issue #30). The whole call is planned on the
+//! symbol's text and checked, then written once. Only that symbol's own
+//! `property` and `pin` clauses change.
 
 use super::pad_edit::{item_ranges, leading_whitespace_start, replace_item};
+use super::symbol_pins::{self, PinEdit, PinPlan};
 use super::{
     descendants_of, extends_chain, invalid_library_argument, parse_library_document,
     require_library_extension,
@@ -33,6 +35,9 @@ const LEGACY_DESCRIPTION: &str = "ki_description";
 /// empty one.
 const KICAD_10_FORMAT: f64 = 20251024.0;
 
+const PLACED_SYMBOLS: &str = "Parts already on a schematic did not change. update_symbols_from_library refreshes their definition, and edit_schematic_component sets their fields.";
+const MOVED_PINS: &str = "Wires attach at pin positions, so update_symbols_from_library refuses a symbol whose pins moved unless allow_pin_moves is true. Reconnect the moved_pins afterwards.";
+
 pub(super) fn schema() -> Value {
     json!({
         "type": "object",
@@ -56,7 +61,8 @@ pub(super) fn schema() -> Value {
                 "minProperties": 1,
                 "additionalProperties": { "type": "string" },
                 "description": "User fields to rename as {old: new}, keeping value, position and visibility."
-            }
+            },
+            "pins": symbol_pins::schema()
         },
         "required": ["library_path", "symbol_name"]
     })
@@ -68,6 +74,7 @@ pub(super) struct SymbolEdit {
     /// Property name as KiCad stores it, and its new text.
     settings: Vec<(String, String)>,
     fields: FieldEditRequest,
+    pins: Vec<PinEdit>,
 }
 
 impl SymbolEdit {
@@ -90,15 +97,20 @@ impl SymbolEdit {
             }
         };
         let fields = FieldEditRequest::parse(args.get("remove_fields"), args.get("rename_fields"))?;
-        if settings.is_empty() && fields.is_none() {
+        let pins = PinEdit::parse(args.get("pins"))?;
+        if settings.is_empty() && fields.is_none() && pins.is_empty() {
             return Err(refuse(
-                "give at least one property to set, or use remove_fields or rename_fields",
+                "give at least one property to set, or use remove_fields, rename_fields or pins",
             ));
         }
         let fields = fields.unwrap_or_default();
         let set = given.and_then(|given| given["fields"].as_object());
         fields.check_against(set, None)?;
-        Ok(Self { settings, fields })
+        Ok(Self {
+            settings,
+            fields,
+            pins,
+        })
     }
 }
 
@@ -165,6 +177,7 @@ pub(super) struct SymbolEditPlan {
     set: Vec<String>,
     unchanged: Vec<String>,
     fields: FieldEditPlan,
+    pins: PinPlan,
     text_references: Vec<String>,
 }
 
@@ -204,6 +217,7 @@ impl SymbolEditPlan {
             .collect();
         names.sort();
         names.dedup();
+        names.extend(self.pins.disagreements(symbol));
         names
     }
 
@@ -232,8 +246,10 @@ impl SymbolEditPlan {
                     .collect()
             })
             .unwrap_or_default();
-        let derived: Vec<Value> = descendants_of(library, &self.symbol)
-            .into_iter()
+        let descendants = descendants_of(library, &self.symbol);
+        let derived: Vec<Value> = descendants
+            .iter()
+            .copied()
             .filter_map(|derived| {
                 let own = changed
                     .iter()
@@ -242,6 +258,15 @@ impl SymbolEditPlan {
                 (!own.is_empty()).then(|| json!({"name": symbol_name(derived), "own_copies": own}))
             })
             .collect();
+        let pins = self.pins.report(symbol);
+        let sharing = descendants
+            .iter()
+            .copied()
+            .filter(|_| !pins.changed.is_empty());
+        let placed = match pins.moved.is_empty() {
+            true => PLACED_SYMBOLS.to_owned(),
+            false => format!("{PLACED_SYMBOLS} {MOVED_PINS}"),
+        };
         let removed = self.fields.removed.iter().map(|(name, _)| name);
         let renamed = self.fields.renamed.iter();
         let renamed = renamed.map(|(from, to, _)| json!({"from": from, "to": to}));
@@ -264,7 +289,11 @@ impl SymbolEditPlan {
             "inherited_fields": inherited,
             "derived_symbols": derived,
             "text_variable_references": self.text_references,
-            "placed_symbols": "Parts already on a schematic did not change. update_symbols_from_library refreshes their definition, and edit_schematic_component sets their fields."
+            "changed_pins": pins.changed,
+            "unchanged_pins": pins.unchanged,
+            "moved_pins": pins.moved,
+            "pins_shared_with": sharing.map(symbol_name).collect::<Vec<_>>(),
+            "placed_symbols": placed
         })
     }
 }
@@ -447,6 +476,23 @@ pub(super) fn plan_edit(
             false => set.push((field.to_owned(), value.clone())),
         }
     }
+    let pins = match symbol.find("extends") {
+        Some(_) if !edit.pins.is_empty() => {
+            let root = chain.last().copied().unwrap_or(&symbol);
+            let owner = root.find_str("extends").unwrap_or(symbol_name(root));
+            Err(vec![format!(
+                "not_own_pins: '{name}' takes its pins from '{owner}'; edit '{owner}' instead"
+            )])
+        }
+        _ => {
+            let format = library.find("version").and_then(|node| node.get_f64(1));
+            PinPlan::new(block, &symbol, &edit.pins, format)
+        }
+    };
+    let mut pins = pins.unwrap_or_else(|reasons| {
+        refusals.reasons.extend(reasons);
+        PinPlan::default()
+    });
     if !refusals.reasons.is_empty() {
         let mut reasons = refusals.reasons;
         reasons.sort();
@@ -462,7 +508,9 @@ pub(super) fn plan_edit(
         let values = expected.remove(old).unwrap_or_default();
         expected.insert(new.clone(), values);
     }
-    let mut edited = apply_edits(block.to_owned(), std::mem::take(&mut plan.edits));
+    let mut edits = std::mem::take(&mut plan.edits);
+    edits.append(&mut pins.edits);
+    let mut edited = apply_edits(block.to_owned(), edits);
     for (field, value) in &set {
         edited = set_property(&edited, field, value)?;
         match removes_record(field, value) {
@@ -484,6 +532,7 @@ pub(super) fn plan_edit(
         set: set.into_iter().map(|(field, _)| field).collect(),
         unchanged,
         fields: plan,
+        pins,
         text_references,
     };
     let verified = parse_library_document(&plan.candidate, "kicad_symbol_lib", "library_path")

@@ -46,38 +46,38 @@ const LIB: &str = r#"(kicad_symbol_lib
 )
 "#;
 
-struct Library {
+pub(super) struct Library {
     _dir: tempfile::TempDir,
-    path: PathBuf,
+    pub(super) path: PathBuf,
 }
 
 impl Library {
-    fn new(source: &str) -> Self {
+    pub(super) fn new(source: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("Parts.kicad_sym");
         std::fs::write(&path, source).unwrap();
         Self { _dir: dir, path }
     }
 
-    fn text(&self) -> String {
+    pub(super) fn text(&self) -> String {
         std::fs::read_to_string(&self.path).unwrap()
     }
 
-    async fn call(&self, symbol: &str, args: serde_json::Value) -> CallToolResult {
+    pub(super) async fn call(&self, symbol: &str, args: serde_json::Value) -> CallToolResult {
         let mut args = args;
         args["library_path"] = json!(self.path);
         args["symbol_name"] = json!(symbol);
         handle_edit_library_symbol(&args, &ctx()).await.unwrap()
     }
 
-    async fn edit(&self, symbol: &str, args: serde_json::Value) -> serde_json::Value {
+    pub(super) async fn edit(&self, symbol: &str, args: serde_json::Value) -> serde_json::Value {
         let result = self.call(symbol, args).await;
         assert!(!result.is_error, "{}", body(&result));
         body(&result)
     }
 
     /// The reasons of a `plan_blocked` refusal that left the file alone.
-    async fn blocked(&self, symbol: &str, args: serde_json::Value) -> Vec<String> {
+    pub(super) async fn blocked(&self, symbol: &str, args: serde_json::Value) -> Vec<String> {
         let before = self.text();
         let result = self.call(symbol, args).await;
         let body = body(&result);

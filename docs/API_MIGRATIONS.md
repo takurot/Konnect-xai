@@ -3,6 +3,33 @@
 Konnect's tool schemas are public API. This file records intentional argument
 removals and the supported replacement workflow.
 
+## Unreleased: edit a library symbol's pins (#30)
+
+`edit_library_symbol` takes `pins`, alone or with the property arguments below. Each
+entry selects one pin as it is now by `number`, and by `unit`, `body_style` or `name`
+where the number repeats. Its `set` holds any of `number`, `name`, `type`, `style`,
+`x`, `y`, `angle`, `length` and `hide`, with the words of `create_symbol`.
+
+- The whole call is checked first, together with its property edits, and written once
+  or refused with every reason. A repeated call writes nothing.
+- A selector that names no pin or several is refused, listing the candidates.
+- A symbol that extends another is refused with a reason that starts with
+  `not_own_pins`, which names the symbol to edit.
+- A number that another pin drawn with this one has is refused, unless the symbol
+  allows duplicate numbers as jumpers.
+- A call that would change the pins again when repeated is refused, such as one that
+  swaps the numbers of two pins. Swap their names and types instead.
+- KiCad reads a space in a pin name or number as `_`, and stores lengths to 0.0001 mm.
+  The tool writes and reports those values. `~` or an empty name leaves a pin unnamed.
+- `x` and `y` are written as given, and the body does not follow.
+
+The response has four more keys. `changed_pins` has each pin as the file now holds it,
+with its old values in `was`, and `same_point_as` when it was moved onto other pins.
+`unchanged_pins` has the pins that already were as asked. `moved_pins` has the numbers
+of pins with a new position or number, for which `update_symbols_from_library` needs
+`allow_pin_moves: true`. `pins_shared_with` names the symbols that extend this one and
+so changed with it. All four are empty without pin edits.
+
 ## Unreleased: set a pad's net (#37)
 
 `edit_component` takes `pad` and `net` together, and an optional boolean `create_net`. Every
