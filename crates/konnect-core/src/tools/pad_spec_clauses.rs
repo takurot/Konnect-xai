@@ -223,7 +223,7 @@ pub(super) fn read_layers(clause: Option<&SexpNode>) -> Result<Vec<String>, PadR
     Ok(names)
 }
 
-pub(super) fn read_drill(clause: &SexpNode) -> Result<Drill, PadRefusal> {
+pub(crate) fn read_drill(clause: &SexpNode) -> Result<Drill, PadRefusal> {
     let items = clause.children().unwrap_or_default();
     let mut offset_nm = None;
     let mut numbers = Vec::new();
@@ -254,26 +254,28 @@ pub(super) fn read_drill(clause: &SexpNode) -> Result<Drill, PadRefusal> {
     }
     let hole = match (oval, numbers.as_slice()) {
         (false, [diameter]) | (false, [diameter, _]) if numbers.iter().all(|n| n == diameter) => {
-            Hole::Round {
+            Some(Hole::Round {
                 diameter_nm: *diameter,
-            }
+            })
         }
-        (true, [width]) => Hole::Oval {
+        (true, [width]) => Some(Hole::Oval {
             width_nm: *width,
             height_nm: *width,
-        },
-        (true, [width, height]) => Hole::Oval {
+        }),
+        (true, [width, height]) => Some(Hole::Oval {
             width_nm: *width,
             height_nm: *height,
-        },
+        }),
+        (false, []) if offset_nm.is_some() => None,
         _ => return Err(PadRefusal::new("drill", "pad drill is invalid")),
     };
     let positive = match hole {
-        Hole::Round { diameter_nm } => diameter_nm > 0,
-        Hole::Oval {
+        None => true,
+        Some(Hole::Round { diameter_nm }) => diameter_nm > 0,
+        Some(Hole::Oval {
             width_nm,
             height_nm,
-        } => width_nm > 0 && height_nm > 0,
+        }) => width_nm > 0 && height_nm > 0,
     };
     if !positive {
         return Err(PadRefusal::new(

@@ -3979,8 +3979,10 @@ async fn handle_place_array(
             .collect::<anyhow::Result<Vec<_>>>()?;
         let presentation = konnect_ipc::FootprintPresentation::from_items(&items)?;
         let chamfers = konnect_ipc::FootprintChamfers::from_items(&items)?;
+        let offsets = konnect_ipc::FootprintPadOffsets::from_items(&items)?;
         c.run_commit("Place footprint array", |c| c.create_items(items))?;
         c.verify_footprint_chamfers_in(document.clone(), &chamfers)?;
+        c.verify_footprint_pad_offsets_in(document.clone(), &offsets)?;
         c.verify_footprint_presentation_in(document, &presentation)?;
 
         let mut created = c
@@ -4311,6 +4313,19 @@ mod tests {
         crate::test_support::MockIpcServer,
         std::sync::Arc<std::sync::Mutex<PcbFidelity3State>>,
     ) {
+        live_components_storing(board, initial, |item| item)
+    }
+
+    /// As [`pcb_fidelity3_live_components`], with `store` deciding what the
+    /// board holds of each created item.
+    fn live_components_storing(
+        board: &Path,
+        initial: Vec<prost_types::Any>,
+        store: impl Fn(prost_types::Any) -> prost_types::Any + Send + 'static,
+    ) -> (
+        crate::test_support::MockIpcServer,
+        std::sync::Arc<std::sync::Mutex<PcbFidelity3State>>,
+    ) {
         use konnect_ipc::gen::kiapi;
         use std::sync::{Arc, Mutex};
         let state = Arc::new(Mutex::new(PcbFidelity3State {
@@ -4347,7 +4362,7 @@ mod tests {
                             item: Some(item),
                         })
                         .collect();
-                    state.items.extend(request.items);
+                    state.items.extend(request.items.into_iter().map(&store));
                     Some(konnect_ipc::builders::pack_any(
                         &kiapi::common::commands::CreateItemsResponse {
                             status: kiapi::common::types::ItemRequestStatus::IrsOk as i32,
@@ -4416,6 +4431,115 @@ mod tests {
                 }
             });
         (server, state)
+    }
+
+    const SLOT_LIBRARY: &str = r#"(footprint "Slots" (layer "F.Cu")
+        (fp_text reference "REF**" (at 0 -3) (layer "F.SilkS"))
+        (pad "1" thru_hole oval (at 0 0) (size 1.2 2.1) (drill oval 0.6 1.7 (offset 0.1 -0.2)) (layers "*.Cu" "*.Mask"))
+        (pad "2" smd rect (at 3 0) (size 1 1) (drill (offset 0.25 0)) (layers "F.Cu" "F.Mask"))
+        (pad "3" smd rect (at 6 0) (size 1 1) (layers "F.Cu" "F.Mask")))"#;
+
+    /// A created footprint as KiCad stores it: with its own KIID, and, when
+    /// `keep_offsets` is false, without the pad offsets.
+    fn stored_by_kicad(item: prost_types::Any, keep_offsets: bool) -> prost_types::Any {
+        use konnect_ipc::gen::kiapi;
+        let mut footprint =
+            kiapi::board::types::FootprintInstance::decode(item.value.as_slice()).unwrap();
+        footprint.id = Some(kiapi::common::types::Kiid {
+            value: "placed-kiid".into(),
+        });
+        for child in &mut footprint.definition.as_mut().unwrap().items {
+            if !child.type_url.ends_with("kiapi.board.types.Pad") {
+                continue;
+            }
+            let mut pad = kiapi::board::types::Pad::decode(child.value.as_slice()).unwrap();
+            if !keep_offsets {
+                pad.pad_stack.as_mut().unwrap().copper_layers[0].offset = None;
+            }
+            *child = konnect_ipc::builders::pack_any(&pad, "kiapi.board.types.Pad");
+        }
+        konnect_ipc::builders::pack_any(&footprint, "kiapi.board.types.FootprintInstance")
+    }
+
+    #[tokio::test]
+    async fn live_placement_sends_each_pad_offset_and_reads_it_back() {
+        let directory = tempfile::tempdir().unwrap();
+        let board = placement_fidelity_fixture(directory.path(), "Conn:Slots", SLOT_LIBRARY);
+        let (server, _) =
+            live_components_storing(&board, Vec::new(), |item| stored_by_kicad(item, true));
+        let ctx = ctx_talking_to(server.address().to_string());
+        let placed = handle_place_component(
+            &json!({"board": board, "footprint": "Conn:Slots", "reference": "J1", "x": 10.0, "y": 20.0, "rotation": 90.0}),
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert!(!placed.is_error, "{}", result_text(&placed));
+        assert_eq!(parsed(&placed)["source"], "ipc");
+
+        let pads = handle_get_component_pads(&json!({"board": board, "reference": "J1"}), &ctx)
+            .await
+            .unwrap();
+        let body = parsed(&pads);
+        let offset = |pad: usize| body["pads"][pad]["copper_layers"][0]["offset"].clone();
+        // KiCad keeps the offset in the pad's own frame at any rotation.
+        assert_eq!(offset(0), json!({"x": 0.1, "y": -0.2}), "{body}");
+        assert_eq!(offset(1), json!({"x": 0.25, "y": 0.0}), "{body}");
+        assert_eq!(body["pads"][0]["drill"]["shape"], "oval", "{body}");
+        assert!(body["pads"][1]["drill"].is_null(), "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_live_readback_that_lost_a_pad_offset_is_uncertain_and_names_it() {
+        for tool in ["place", "array"] {
+            let directory = tempfile::tempdir().unwrap();
+            let board = placement_fidelity_fixture(directory.path(), "Conn:Slots", SLOT_LIBRARY);
+            let before = std::fs::read(&board).unwrap();
+            let (server, state) =
+                live_components_storing(&board, Vec::new(), |item| stored_by_kicad(item, false));
+            let ctx = ctx_talking_to(server.address().to_string());
+            let result = if tool == "place" {
+                handle_place_component(
+                    &json!({"board": board, "footprint": "Conn:Slots", "reference": "J1", "x": 10.0, "y": 20.0}),
+                    &ctx,
+                )
+                .await
+            } else {
+                handle_place_array(
+                    &json!({"board": board, "footprint": "Conn:Slots", "start_x": 10.0, "start_y": 20.0,
+                        "count_x": 1, "count_y": 1, "spacing_x": 5.0, "ref_prefix": "J", "ref_start": 1}),
+                    &ctx,
+                )
+                .await
+            }
+            .unwrap();
+            assert!(result.is_error, "{tool}: {}", result_text(&result));
+            let error = parsed(&result)["error"].clone();
+            assert_eq!(error["kind"], "ipc_outcome_unknown", "{tool}: {error}");
+            assert_eq!(error["retry_safe"], false, "{tool}: {error}");
+            let reason = error["reason"].as_str().unwrap();
+            for expected in [
+                "'J1'",
+                "placed-kiid",
+                "pad '1'",
+                "(0.1, -0.2)",
+                "pad '2'",
+                "(0.25, 0)",
+                "(0, 0)",
+            ] {
+                assert!(reason.contains(expected), "{tool} {expected}: {reason}");
+            }
+            assert!(!reason.contains("pad '3'"), "{tool}: {reason}");
+            let creates = state
+                .lock()
+                .unwrap()
+                .writes
+                .iter()
+                .filter(|write| *write == "create")
+                .count();
+            assert_eq!(creates, 1, "{tool}: the placement must not be repeated");
+            assert_eq!(std::fs::read(&board).unwrap(), before, "{tool}");
+        }
     }
 
     #[tokio::test]
@@ -5910,7 +6034,6 @@ mod tests {
             ("pad", "(solder_paste_margin 0.1)"),
             ("pad", "(solder_paste_margin_ratio 0.1)"),
             ("pad", "(property pad_prop_bga)"),
-            ("pad", "(drill 0.5 (offset 0.1 0))"),
         ]
         .into_iter()
         .map(|(target, clause)| {

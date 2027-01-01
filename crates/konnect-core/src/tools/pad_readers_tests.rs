@@ -106,7 +106,7 @@ fn a_kicad_press_fit_pad_reads_its_fabrication_property() {
 fn the_live_pad_payload_refuses_a_kicad_pad_clause_it_cannot_carry() {
     for (fixture, clause) in [
         ("pad_zone_connect_kicad10.kicad_mod", "zone_connect"),
-        ("pad_drill_shapes_kicad10.kicad_mod", "nested drill"),
+        ("pad_drill_shapes_kicad10.kicad_mod", "'property'"),
         ("pad_fab_properties_kicad10.kicad_mod", "'property'"),
     ] {
         let source = std::fs::read_to_string(fixture_root().join(fixture)).unwrap();

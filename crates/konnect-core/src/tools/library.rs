@@ -6,7 +6,9 @@
 use crate::mcp::error::ToolErrorKind;
 use crate::mcp::protocol::CallToolResult;
 use crate::tool;
+use crate::tools::pad_spec::{drill_schema, pad_item_schema, PadSpec, AUTHORED_SHAPES};
 use crate::tools::{get_path, require_array, require_str, ToolContext, ToolDef};
+use konnect_ipc::builders::nm_to_mm;
 use konnect_schematic_editor::types::fmt_f64;
 use konnect_sexp::geometry::round6;
 use konnect_sexp::parser::{has_bare_list_root, parse_sexp, SexpNode};
@@ -18,12 +20,6 @@ use konnect_sexp::writer::{
 };
 use serde_json::json;
 use std::path::{Path, PathBuf};
-
-const PAD_TYPES: &[&str] = &["smd", "thru_hole", "np_thru_hole"];
-const PAD_SHAPES: &[&str] = &["circle", "rect", "oval", "roundrect"];
-const PAD_LAYERS: &[&str] = &[
-    "F.Cu", "B.Cu", "F.Paste", "B.Paste", "F.Mask", "B.Mask", "*.Cu", "*.Mask",
-];
 
 // ─── Tool definitions ─────────────────────────────────────────────────────────
 
@@ -109,35 +105,7 @@ pub fn tools() -> Vec<ToolDef> {
                     "pads": {
                         "type": "array",
                         "description": "Pad definitions",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "number": { "type": "string" },
-                                "type": { "type": "string", "enum": PAD_TYPES },
-                                "shape": { "type": "string", "enum": PAD_SHAPES },
-                                "x": { "type": "number" },
-                                "y": { "type": "number" },
-                                "width": { "type": "number", "exclusiveMinimum": 0 },
-                                "height": { "type": "number", "exclusiveMinimum": 0 },
-                                "drill": { "type": "number", "exclusiveMinimum": 0, "description": "Drill diameter for thru-hole pads" },
-                                "layers": {
-                                    "type": "array",
-                                    "items": { "type": "string" },
-                                    "description": "Explicit canonical KiCAD pad layers. Defaults to F.Cu/F.Paste/F.Mask for SMD and *.Cu/*.Mask otherwise."
-                                },
-                                "rotation": {
-                                    "type": "number",
-                                    "description": "Pad rotation in degrees (default 0)"
-                                },
-                                "roundrect_rratio": {
-                                    "type": "number",
-                                    "minimum": 0,
-                                    "maximum": 0.5,
-                                    "description": "Rounded-rectangle corner radius ratio (0..0.5)"
-                                }
-                            },
-                            "required": ["number", "type", "shape", "x", "y", "width", "height"]
-                        }
+                        "items": pad_item_schema()
                     },
                     "body_width": { "type": "number", "description": "Physical component body width in mm (optional; used for silk/fab outlines). Falls back to the pad envelope if omitted." },
                     "body_height": { "type": "number", "description": "Physical component body height in mm (optional)." },
@@ -175,10 +143,13 @@ pub fn tools() -> Vec<ToolDef> {
                     "height": { "type": "number", "exclusiveMinimum": 0, "description": "New pad height in mm (optional)" },
                     "shape": {
                         "type": "string",
-                        "enum": PAD_SHAPES,
+                        "enum": AUTHORED_SHAPES,
                         "description": "New standard pad shape (optional). roundrect gets a valid default corner ratio when needed."
                     },
-                    "drill": { "type": "number", "exclusiveMinimum": 0, "description": "New round drill diameter in mm (optional). An existing drill offset is kept; a pad with an oval hole, and an smd or connect pad (which has no hole), is refused. A thru-hole pad without a drill gets one before its layers, where KiCad writes it." },
+                    "drill": drill_schema(
+                        "New hole in mm (optional). A number sets a round hole's diameter and is refused on a pad with an oval hole; the object form replaces the hole whatever its shape. Either keeps an existing copper offset unless the object's offset is given ({x, y}, or null to remove it). An oval hole must fit in the pad's width and height. An smd or connect pad has no hole and is refused.",
+                        true,
+                    ),
                     "zone_connect": {
                         "type": "string",
                         "enum": ["inherited", "solid", "thermal", "none"],
@@ -479,6 +450,33 @@ struct PadGeom {
     y: f64,
     w: f64,
     h: f64,
+    /// Copper centre relative to `(x, y)`, turned with the pad.
+    offset: (f64, f64),
+}
+
+impl PadGeom {
+    fn of(pad: &PadSpec) -> Self {
+        let (x, y) = (nm_to_mm(pad.at.x_nm), nm_to_mm(pad.at.y_nm));
+        let (offset_x, offset_y) = pad
+            .drill
+            .and_then(|drill| drill.offset_nm)
+            .unwrap_or((0, 0));
+        Self {
+            number: pad.number.clone(),
+            pad_type: pad.kind.token().to_string(),
+            x,
+            y,
+            w: nm_to_mm(pad.size_nm.0),
+            h: nm_to_mm(pad.size_nm.1),
+            offset: konnect_sexp::geometry::transform_pad(
+                nm_to_mm(offset_x),
+                nm_to_mm(offset_y),
+                0.0,
+                0.0,
+                pad.at.rotation_deg,
+            ),
+        }
+    }
 }
 
 /// Axis-aligned bounding box `(min_x, min_y, max_x, max_y)` over pad extents.
@@ -488,10 +486,11 @@ fn pads_bbox(pads: &[PadGeom]) -> (f64, f64, f64, f64) {
     let mut max_x = f64::NEG_INFINITY;
     let mut max_y = f64::NEG_INFINITY;
     for p in pads {
-        min_x = min_x.min(p.x - p.w / 2.0);
-        min_y = min_y.min(p.y - p.h / 2.0);
-        max_x = max_x.max(p.x + p.w / 2.0);
-        max_y = max_y.max(p.y + p.h / 2.0);
+        let (x, y) = (p.x + p.offset.0, p.y + p.offset.1);
+        min_x = min_x.min(x - p.w / 2.0);
+        min_y = min_y.min(y - p.h / 2.0);
+        max_x = max_x.max(x + p.w / 2.0);
+        max_y = max_y.max(y + p.h / 2.0);
     }
     (min_x, min_y, max_x, max_y)
 }
@@ -760,13 +759,15 @@ async fn handle_create_footprint(
     };
     let description = args["description"].as_str().unwrap_or("");
 
-    let pads_val = match require_array(args, "pads") {
-        Ok(v) => v.clone(),
-        Err(e) => return Ok(e),
+    let pads = match require_array(args, "pads").and_then(|pads| {
+        pads.iter()
+            .enumerate()
+            .map(|(index, pad)| PadSpec::from_args(pad, &format!("pads[{index}]")))
+            .collect::<Result<Vec<_>, _>>()
+    }) {
+        Ok(pads) => pads,
+        Err(error) => return Ok(error),
     };
-    if let Err(error) = validate_footprint_pad_items(&pads_val) {
-        return Ok(error);
-    }
     let overwrite = match args.get("overwrite") {
         None => false,
         Some(value) => match value.as_bool() {
@@ -774,78 +775,11 @@ async fn handle_create_footprint(
             None => return Ok(crate::tools::invalid_arg("overwrite", "must be a boolean")),
         },
     };
-    let mut pad_geoms: Vec<PadGeom> = Vec::new();
-    let mut pad_sexp = String::new();
-    for pad in &pads_val {
-        // Safe after validate_footprint_pad_items: every schema-required field
-        // has the declared type, so no plausible-looking pad is invented.
-        let number = pad["number"].as_str().expect("validated").to_string();
-        let pad_type = pad["type"].as_str().expect("validated").to_string();
-        let shape = pad["shape"].as_str().expect("validated");
-        let x = pad["x"].as_f64().expect("validated");
-        let y = pad["y"].as_f64().expect("validated");
-        let w = pad["width"].as_f64().expect("validated");
-        let h = pad["height"].as_f64().expect("validated");
-
-        let layer_names = if let Some(layers) = pad["layers"].as_array() {
-            layers
-                .iter()
-                .map(|layer| layer.as_str().expect("validated"))
-                .collect()
-        } else if pad_type == "smd" {
-            vec!["F.Cu", "F.Paste", "F.Mask"]
-        } else {
-            vec!["*.Cu", "*.Mask"]
-        };
-        let layers = format!(
-            "(layers {})",
-            layer_names
-                .iter()
-                .map(|layer| format!("\"{layer}\""))
-                .collect::<Vec<_>>()
-                .join(" ")
-        );
-
-        let rotation = pad["rotation"].as_f64().unwrap_or(0.0);
-        let at = if rotation == 0.0 {
-            format!("(at {} {})", fmt_f64(x), fmt_f64(y))
-        } else {
-            format!("(at {} {} {})", fmt_f64(x), fmt_f64(y), fmt_f64(rotation))
-        };
-
-        let roundrect_ratio = if let Some(ratio) = pad["roundrect_rratio"].as_f64() {
-            format!("(roundrect_rratio {ratio})")
-        } else {
-            String::new()
-        };
-
-        let drill_sexp = if let Some(drill) = pad["drill"].as_f64() {
-            format!("(drill {})", fmt_f64(drill))
-        } else {
-            String::new()
-        };
-
-        pad_sexp.push_str(&format!(
-            "\n  (pad \"{}\" {} {} {} (size {} {}) {} {} {})",
-            konnect_sexp::escaped_string(&number),
-            pad_type,
-            shape,
-            at,
-            fmt_f64(w),
-            fmt_f64(h),
-            layers,
-            drill_sexp,
-            roundrect_ratio
-        ));
-        pad_geoms.push(PadGeom {
-            number,
-            pad_type,
-            x,
-            y,
-            w,
-            h,
-        });
-    }
+    let pad_geoms: Vec<PadGeom> = pads.iter().map(PadGeom::of).collect();
+    let pad_sexp: String = pads
+        .iter()
+        .map(|pad| format!("\n  {}", pad.to_sexp()))
+        .collect();
 
     // Courtyard, silk, fab, text, and pin-1 marker, derived from pad geometry.
     let graphics = if pad_geoms.is_empty() {
@@ -866,7 +800,9 @@ async fn handle_create_footprint(
         konnect_sexp::escaped_string(name), konnect_sexp::escaped_string(description), attr, pad_sexp, graphics, model_sexp
     );
 
-    if let Err(error) = parse_library_document(&content, "footprint", "output") {
+    let read_back = parse_library_document(&content, "footprint", "output")
+        .and_then(|(tree, _)| refuse_pads_that_differ(&tree, &pads));
+    if let Err(error) = read_back {
         return Ok(error);
     }
     let expected = match std::fs::read_to_string(&output) {
@@ -908,102 +844,29 @@ async fn handle_create_footprint(
     ))
 }
 
-fn checked_pad_dimension(value: f64, field: &str) -> Result<(), CallToolResult> {
-    if crate::tools::checked_mm(value, field)? <= 0.0 {
-        return Err(invalid_library_argument(
-            field,
-            "must remain greater than zero at KiCad's nanometre precision",
-        ));
-    }
-    Ok(())
-}
-
-/// Validate nested pad arguments before formatting their KiCad representation.
-fn validate_footprint_pad_items(pads: &[serde_json::Value]) -> Result<(), CallToolResult> {
-    for (index, pad) in pads.iter().enumerate() {
-        if !pad.is_object() {
-            return Err(invalid_library_argument(
-                &format!("pads[{index}]"),
-                "must be an object",
-            ));
-        }
-        for field in ["number", "type", "shape"] {
-            if pad[field].as_str().is_none() {
-                return Err(invalid_library_argument(
-                    &format!("pads[{index}].{field}"),
-                    "missing or not a string",
-                ));
-            }
-        }
-        for (field, allowed) in [("type", PAD_TYPES), ("shape", PAD_SHAPES)] {
-            let value = pad[field].as_str().expect("validated");
-            if !allowed.contains(&value) {
-                return Err(invalid_library_argument(
-                    &format!("pads[{index}].{field}"),
-                    format!("expected one of {}", allowed.join(", ")),
-                ));
-            }
-        }
-        for field in ["x", "y", "width", "height"] {
-            let key = format!("pads[{index}].{field}");
-            let value = pad[field]
-                .as_f64()
-                .ok_or_else(|| invalid_library_argument(&key, "missing or not a number"))?;
-            if matches!(field, "width" | "height") {
-                checked_pad_dimension(value, &key)?;
-            }
-        }
-        validate_pad_layers(pad, index)?;
-        if let Some(ratio) = pad.get("roundrect_rratio").filter(|ratio| !ratio.is_null()) {
-            let field = format!("pads[{index}].roundrect_rratio");
-            let ratio = ratio
-                .as_f64()
-                .ok_or_else(|| invalid_library_argument(&field, "must be a number"))?;
-            if !(0.0..=0.5).contains(&ratio) {
-                return Err(invalid_library_argument(
-                    &field,
-                    "roundrect_rratio must be between 0 and 0.5",
-                ));
-            }
-        }
-        if let Some(drill) = pad.get("drill") {
-            let field = format!("pads[{index}].drill");
-            let value = drill
-                .as_f64()
-                .ok_or_else(|| invalid_library_argument(&field, "must be a number"))?;
-            checked_pad_dimension(value, &field)?;
-        }
-    }
-    Ok(())
-}
-
-fn validate_pad_layers(pad: &serde_json::Value, index: usize) -> Result<(), CallToolResult> {
-    let Some(layers) = pad.get("layers").filter(|layers| !layers.is_null()) else {
-        return Ok(());
+/// Hold the pads of a generated footprint to what was asked for, before it is
+/// written.
+fn refuse_pads_that_differ(
+    footprint: &SexpNode,
+    planned: &[PadSpec],
+) -> Result<(), CallToolResult> {
+    let written = footprint.find_all("pad");
+    let differs = |(index, pad): (usize, &PadSpec)| {
+        let read = written.get(index).map(|node| PadSpec::from_sexp(node));
+        !matches!(read, Some(Ok((read, _))) if read == *pad)
     };
-    let field = format!("pads[{index}].layers");
-    let layers = layers
-        .as_array()
-        .ok_or_else(|| invalid_library_argument(&field, "must be an array of layer names"))?;
-    if layers.is_empty() {
-        return Err(invalid_library_argument(
-            &field,
-            "pad layers must not be empty",
-        ));
+    let first = planned
+        .iter()
+        .enumerate()
+        .position(differs)
+        .or((written.len() > planned.len()).then_some(planned.len()));
+    match first {
+        None => Ok(()),
+        Some(index) => Err(invalid_library_argument(
+            &format!("pads[{index}]"),
+            "the generated pad does not read back as requested; nothing was written",
+        )),
     }
-    for (position, layer) in layers.iter().enumerate() {
-        let field = format!("{field}[{position}]");
-        let layer = layer
-            .as_str()
-            .ok_or_else(|| invalid_library_argument(&field, "pad layers must contain strings"))?;
-        if !PAD_LAYERS.contains(&layer) {
-            return Err(invalid_library_argument(
-                &field,
-                format!("invalid pad layer: {layer}"),
-            ));
-        }
-    }
-    Ok(())
 }
 
 async fn handle_edit_footprint_pad(
@@ -1014,43 +877,13 @@ async fn handle_edit_footprint_pad(
     if let Err(error) = require_library_extension(&path, "kicad_mod", "footprint_path") {
         return Ok(error);
     }
-    for field in ["width", "height", "drill"] {
-        let dimension = match crate::tools::opt_positive_f64(args, field) {
-            Ok(dimension) => dimension,
-            Err(error) => return Ok(error),
-        };
-        if let Some(dimension) = dimension {
-            if let Err(error) = checked_pad_dimension(dimension, field) {
-                return Ok(error);
-            }
-        }
-    }
-    for field in ["x", "y"] {
-        if args
-            .get(field)
-            .is_some_and(|value| !value.is_null() && !value.is_number())
-        {
-            return Ok(invalid_library_argument(
-                field,
-                "must be a number when supplied",
-            ));
-        }
-    }
     let pad_number = match require_str(args, "pad_number") {
         Ok(v) => v,
         Err(e) => return Ok(e),
     };
-    let new_number = match args.get("new_number") {
-        None | Some(serde_json::Value::Null) => None,
-        Some(value) => match value.as_str() {
-            Some(number) => Some(number),
-            None => {
-                return Ok(invalid_library_argument(
-                    "new_number",
-                    "must be a string when supplied",
-                ))
-            }
-        },
+    let patch = match PadPatch::from_args(args) {
+        Ok(patch) => patch,
+        Err(error) => return Ok(error),
     };
     let match_all = match args.get("match_all") {
         None | Some(serde_json::Value::Null) => false,
@@ -1064,50 +897,6 @@ async fn handle_edit_footprint_pad(
             }
         },
     };
-    let shape = match args.get("shape") {
-        None | Some(serde_json::Value::Null) => None,
-        Some(value) => match value.as_str() {
-            Some(shape) if PAD_SHAPES.contains(&shape) => Some(shape),
-            Some(shape) => {
-                return Ok(invalid_library_argument(
-                    "shape",
-                    format!(
-                        "unsupported standard shape '{shape}'; expected circle, rect, oval, or roundrect"
-                    ),
-                ))
-            }
-            None => {
-                return Ok(invalid_library_argument(
-                    "shape",
-                    "must be a string when supplied",
-                ))
-            }
-        },
-    };
-    // Omission leaves the pad as it is; null is not a value the schema accepts, so it is refused here too.
-    let zone_connect = match args.get("zone_connect") {
-        None => None,
-        Some(value) => match value.as_str() {
-            Some(name) => match PadZoneConnect::parse(name) {
-                Some(zone_connect) => Some(zone_connect),
-                None => {
-                    return Ok(invalid_library_argument(
-                        "zone_connect",
-                        format!(
-                            "unsupported zone connection '{name}'; expected inherited, solid, thermal, or none"
-                        ),
-                    ))
-                }
-            },
-            None => {
-                return Ok(invalid_library_argument(
-                    "zone_connect",
-                    "must be a string when supplied",
-                ))
-            }
-        },
-    };
-
     let content = read_consistent(&path)?;
     let (_, document_start) = match parse_library_document(&content, "footprint", "footprint_path")
     {
@@ -1116,8 +905,7 @@ async fn handle_edit_footprint_pad(
     };
 
     let mut edits = Vec::new();
-    let mut matched_count = 0usize;
-    let mut observed_zone_connects = Vec::new();
+    let mut pads = Vec::new();
     for (start, end) in find_direct_child_blocks_at(&content, document_start) {
         let block = &content[start..end];
         let Ok(node) = parse_sexp(block) else {
@@ -1131,52 +919,50 @@ async fn handle_edit_footprint_pad(
             continue;
         }
 
-        matched_count += 1;
-        let mut edited = match edit_footprint_pad_block(block, args, new_number, shape) {
-            Ok(edited) => edited,
+        let edited = match patch
+            .apply(block)
+            .and_then(|edited| Ok((patch.read_back(&edited)?, edited)))
+        {
+            Ok((pad, edited)) => {
+                pads.push(pad);
+                edited
+            }
             Err(error) => return Ok(error),
         };
-        if let Some(zone_connect) = zone_connect {
-            edited = match set_pad_zone_connect(&edited, zone_connect) {
-                Ok(edited) => edited,
-                Err(error) => return Ok(error),
-            };
-            observed_zone_connects.push(
-                PadZoneConnect::of_pad(&edited).map_or("unrecognized", PadZoneConnect::as_str),
-            );
+        if edited != block {
+            edits.push(SexpEdit::replace(start, end, edited));
         }
-        edits.push(SexpEdit::replace(start, end, edited));
         if !match_all {
             break;
         }
     }
 
-    if matched_count == 0 {
+    if pads.is_empty() {
         return Ok(invalid_library_argument(
             "pad_number",
             format!("pad '{pad_number}' was not found"),
         ));
     }
 
-    let new_content = apply_edits(content.clone(), edits);
-    if let Err(error) = parse_library_document(&new_content, "footprint", "footprint_path") {
-        return Ok(error);
+    let updated_count = edits.len();
+    if updated_count > 0 {
+        let new_content = apply_edits(content.clone(), edits);
+        if let Err(error) = parse_library_document(&new_content, "footprint", "footprint_path") {
+            return Ok(error);
+        }
+        write_atomic_if_unchanged(&path, &content, &new_content)?;
     }
-    write_atomic_if_unchanged(&path, &content, &new_content)?;
 
     let mut response = json!({
         "success": true,
         "pad": pad_number,
-        "shape": shape,
-        "matched_count": matched_count,
-        "updated_count": matched_count
+        "shape": null,
+        "changed": updated_count > 0,
+        "matched_count": pads.len(),
+        "updated_count": updated_count
     });
-    // Read off the pads as written, not echoed from the request.
-    observed_zone_connects.dedup();
-    match observed_zone_connects.as_slice() {
-        [] => {}
-        [observed] => response["zone_connect"] = json!(observed),
-        disagreeing => response["zone_connect"] = json!(disagreeing),
+    for (field, value) in patch.report(&pads) {
+        response[field] = value;
     }
 
     Ok(CallToolResult::text(
@@ -4059,11 +3845,15 @@ mod library_path_tests;
 
 #[path = "library_pad_edit.rs"]
 mod pad_edit;
-use pad_edit::{edit_footprint_pad_block, set_pad_zone_connect, PadZoneConnect};
+use pad_edit::PadPatch;
 
 #[cfg(test)]
 #[path = "library_pad_edit_tests.rs"]
 mod library_pad_edit_tests;
+
+#[cfg(test)]
+#[path = "library_drill_tests.rs"]
+mod library_drill_tests;
 
 #[cfg(test)]
 #[path = "library_validation_tests.rs"]
@@ -6889,11 +6679,14 @@ mod tests {
         );
     }
 
+    fn edit(pad: &str, args: serde_json::Value) -> String {
+        PadPatch::from_args(&args).unwrap().apply(pad).unwrap()
+    }
+
     #[test]
     fn pad_shape_change_adds_and_removes_shape_specific_children() {
         let circle = r#"(pad "1" smd circle (at 0 0) (size 2 1) (layers "F.Cu" "F.Mask"))"#;
-        let rounded =
-            edit_footprint_pad_block(circle, &json!({}), None, Some("roundrect")).unwrap();
+        let rounded = edit(circle, json!({"shape": "roundrect"}));
         assert!(rounded.contains(r#"(pad "1" smd roundrect"#), "{rounded}");
         assert!(rounded.contains("(roundrect_rratio 0.25)"), "{rounded}");
         parse_sexp(&rounded).unwrap();
@@ -6906,7 +6699,7 @@ mod tests {
   (chamfer_ratio 0.2)
   (chamfer top_left)
 )"#;
-        let oval = edit_footprint_pad_block(chamfered, &json!({}), None, Some("oval")).unwrap();
+        let oval = edit(chamfered, json!({"shape": "oval"}));
         assert!(oval.contains(r#"(pad "1" smd oval"#), "{oval}");
         for removed in ["roundrect_rratio", "chamfer_ratio", "(chamfer "] {
             assert!(!oval.contains(removed), "left {removed} in {oval}");
@@ -6917,10 +6710,10 @@ mod tests {
     #[test]
     fn changing_one_pad_dimension_preserves_the_other() {
         let pad = r#"(pad "1" smd rect (at 0 0) (size 2 1) (layers "F.Cu"))"#;
-        let wider = edit_footprint_pad_block(pad, &json!({ "width": 3.5 }), None, None).unwrap();
+        let wider = edit(pad, json!({ "width": 3.5 }));
         assert!(wider.contains("(size 3.5 1)"), "{wider}");
 
-        let taller = edit_footprint_pad_block(pad, &json!({ "height": 4.5 }), None, None).unwrap();
+        let taller = edit(pad, json!({ "height": 4.5 }));
         assert!(taller.contains("(size 2 4.5)"), "{taller}");
     }
 
@@ -7073,6 +6866,8 @@ mod tests {
 
     #[test]
     fn zone_connect_follows_the_indentation_of_a_single_line_pad() {
+        use super::pad_edit::set_pad_zone_connect;
+        use crate::tools::pad_spec::PadZoneConnect;
         let pad = r#"(pad "1" smd rect (at 0 0) (size 2 1) (layers "F.Cu"))"#;
         let solid = set_pad_zone_connect(pad, PadZoneConnect::Solid).unwrap();
         assert_eq!(
@@ -7113,6 +6908,7 @@ mod tests {
             y,
             w,
             h,
+            offset: (0.0, 0.0),
         }
     }
 
@@ -11280,6 +11076,7 @@ mod generated_geometry_contract_tests {
             y,
             w: 1.0,
             h: 1.0,
+            offset: (0.0, 0.0),
         }
     }
 
