@@ -527,6 +527,93 @@ fn an_edit_outside_the_block_is_found() {
     assert!(edits(&[0]).is_empty());
 }
 
+// ─── Review findings ──────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn a_computed_corner_on_the_edge_of_the_box_is_inside() {
+    // 0.1 + 0.2 is above 0.3 in floating point.
+    let source = with_items("(sheet (at 0.1 0.1) (size 0.2 0.2) (uuid \"u-sheet\"))");
+    let (response, _) = moved(&source, [0.0, 0.0, 0.3, 0.3], 2.54, 2.54).await;
+    assert_eq!(response["items_moved"]["sheet"], 1, "{response}");
+}
+
+#[tokio::test]
+async fn an_offset_wider_than_half_the_range_is_allowed() {
+    let source = with_items("(text \"far\" (at -100000 10 0) (uuid \"u-far\"))");
+    let (_, after) = moved(&source, [-100_001.0, 0.0, -99_999.0, 20.0], 200_000.0, 0.0).await;
+    assert!(after.contains("(at 100000 10 0) (uuid \"u-far\")"));
+}
+
+#[tokio::test]
+async fn a_rule_area_whose_outline_cuts_the_box_blocks_the_move() {
+    let source = with_items(
+        "(rule_area (polyline (pts (xy 190 90) (xy 210 90) (xy 190 110)) (uuid \"u-area\"))) \
+         (text \"note\" (at 200 100 0) (uuid \"u-note\"))",
+    );
+    let reasons = blocked(&source, [198.0, 98.0, 202.0, 102.0], 0.0, 2.54).await;
+    assert_reason(&reasons, &["rule_area"]);
+}
+
+#[tokio::test]
+async fn an_unreadable_angle_or_missing_anchor_blocks_the_move() {
+    for angle in ["NaN", "sideways"] {
+        let odd = placed("Device:R", "R30", 203.2, 110.49)
+            .replace("110.49 0)", &format!("110.49 {angle})"));
+        let reasons = blocked(&with_items(&odd), BLOCK, 0.0, 50.8).await;
+        assert_reason(&reasons, &["symbol", "u-R30"]);
+    }
+    let field = "(property \"Intersheetrefs\" \"\" (at 200 100 0))";
+    let label = format!("(global_label \"Z\" {field} (uuid \"u-label\"))");
+    let reasons = blocked(&with_items(&label), BLOCK, 0.0, 50.8).await;
+    assert_reason(&reasons, &["global_label", "u-label", "position"]);
+}
+
+#[tokio::test]
+async fn a_field_written_before_the_anchor_is_not_the_anchor() {
+    let label = "(global_label \"Z\" (property \"Intersheetrefs\" \"\" (at 20 20 0)) \
+                 (at 200 100 0) (uuid \"u-label\"))";
+    let (response, after) = moved(&with_items(label), LOOSE, 0.0, 2.54).await;
+    assert_eq!(response["items_moved"]["global_label"], 1, "{response}");
+    assert!(after.contains("(at 20 22.54 0)) (at 200 102.54 0)"));
+}
+
+/// KiCad loads a point past its limit at the limit, so nothing read from the
+/// file says where such an item is.
+#[tokio::test]
+async fn an_item_out_of_kicads_range_blocks_the_move() {
+    let source = with_items(&wire(200_000.0, 0.0, 200_000.0, 20.0));
+    let reasons = blocked(&source, BLOCK, 0.0, 50.8).await;
+    assert_reason(&reasons, &["wire", "range"]);
+}
+
+/// KiCad rounds the anchor and the size of a bus entry on their own.
+#[tokio::test]
+async fn a_bus_entry_ends_where_kicad_loads_it() {
+    let source = with_items(&format!(
+        "{} (bus_entry (at 200.00004 100) (size 2.54004 2.54) (uuid \"u-entry\"))",
+        wire(202.54, 130.0, 202.54, 140.0)
+    ));
+    let reasons = blocked(&source, [199.0, 99.0, 204.0, 104.0], 0.0, 30.0).await;
+    assert_reason(&reasons, &["touch", "bus_entry", "(202.54, 132.54)"]);
+}
+
+#[tokio::test]
+async fn a_long_list_of_reasons_is_cut() {
+    let wires: String = (0..40)
+        .map(|n| {
+            wire(
+                195.0,
+                91.0 + f64::from(n) * 0.5,
+                230.0,
+                91.0 + f64::from(n) * 0.5,
+            )
+        })
+        .collect();
+    let reasons = blocked(&with_items(&wires), LOOSE, 0.0, 2.54).await;
+    assert_eq!(reasons.len(), 21, "{reasons:#?}");
+    assert!(reasons[20].contains("more"), "{reasons:#?}");
+}
+
 // ─── A5, A6, A8, A9: arguments and outcomes ───────────────────────────────────
 
 async fn refused_argument(args: Value) -> Value {
@@ -596,7 +683,8 @@ async fn the_advertised_include_values_are_the_accepted_ones() {
 async fn a_failed_reload_after_the_write_is_uncertain() {
     let (_directory, path) = saved(FIXTURE);
     fail_next_committed_read(CommittedRead::Reload, "injected post-write failure");
-    let result = call(request(&path, BLOCK, 0.0, 50.8)).await;
+    // The injected fault belongs to this thread; the handler moves the work off it.
+    let result = super::sch_block_move::move_block(&request(&path, BLOCK, 0.0, 50.8)).unwrap();
     let response = body(&result);
     assert!(result.is_error, "{response}");
     assert_eq!(

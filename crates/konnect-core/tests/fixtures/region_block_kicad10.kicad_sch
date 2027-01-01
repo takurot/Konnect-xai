@@ -913,14 +913,14 @@
 				)
 			)
 		)
-		(pin "1"
-			(uuid "d0663667-5daf-48fe-a195-30c9f8661a81")
-		)
 		(pin "2"
-			(uuid "eb4d017e-e674-4ef1-a707-f897e18c3ee0")
+			(uuid "25f01cd9-d04b-4886-951d-fb98b34c97fa")
+		)
+		(pin "1"
+			(uuid "1ed203c5-8f07-4a7c-ac9a-adae47d0f177")
 		)
 		(instances
-			(project ""
+			(project "region_block_kicad10"
 				(path "/37000000-0000-4000-8000-0000000000ff"
 					(reference "R1")
 					(unit 1)
@@ -991,10 +991,10 @@
 			)
 		)
 		(pin "1"
-			(uuid "d70f48ba-5c40-411d-8622-6da5a1f01a9e")
+			(uuid "8294282c-4552-4fbc-a6d9-dd762a40ad7a")
 		)
 		(instances
-			(project ""
+			(project "region_block_kicad10"
 				(path "/37000000-0000-4000-8000-0000000000ff"
 					(reference "#PWR01")
 					(unit 1)
@@ -1065,13 +1065,13 @@
 			)
 		)
 		(pin "1"
-			(uuid "deab1ebf-e174-4a30-aa53-6066a3c95a7f")
+			(uuid "b0ed2978-89ca-4ee0-a387-5d10945ab94f")
 		)
 		(pin "2"
-			(uuid "883cfc11-2b6b-463e-bf91-71e8b9d2e38a")
+			(uuid "e8792467-ddb4-45d7-8825-93d03522680d")
 		)
 		(instances
-			(project ""
+			(project "region_block_kicad10"
 				(path "/37000000-0000-4000-8000-0000000000ff"
 					(reference "R2")
 					(unit 1)
@@ -1142,10 +1142,10 @@
 			)
 		)
 		(pin "1"
-			(uuid "a46bf058-b226-4264-ba6e-aa5d089445ee")
+			(uuid "d9fbabf6-8609-45f4-acd6-ada53d66f7d3")
 		)
 		(instances
-			(project ""
+			(project "region_block_kicad10"
 				(path "/37000000-0000-4000-8000-0000000000ff"
 					(reference "#PWR02")
 					(unit 1)
@@ -1216,13 +1216,13 @@
 			)
 		)
 		(pin "2"
-			(uuid "d30c350d-455b-4330-a07f-3c51ac629a16")
+			(uuid "a00f202b-dbab-413b-8b19-16c9d323fc9d")
 		)
 		(pin "1"
-			(uuid "617e300a-6b2c-4d84-b491-f2352ee93edc")
+			(uuid "0dc8f49d-1765-47fc-9804-506b7aeff745")
 		)
 		(instances
-			(project ""
+			(project "region_block_kicad10"
 				(path "/37000000-0000-4000-8000-0000000000ff"
 					(reference "R3")
 					(unit 1)
@@ -1293,13 +1293,13 @@
 			)
 		)
 		(pin "1"
-			(uuid "dbf7c951-177a-40a0-8ce3-0f620ab4e8fb")
+			(uuid "15ad292f-3e6c-48d2-a81d-6dd1b1791f6d")
 		)
 		(pin "2"
-			(uuid "7f0bf94c-870d-43a8-812d-8de0b5f4dc8b")
+			(uuid "2a3cd39e-0ea0-473a-abaf-66aa6c2ec55e")
 		)
 		(instances
-			(project ""
+			(project "region_block_kicad10"
 				(path "/37000000-0000-4000-8000-0000000000ff"
 					(reference "R4")
 					(unit 1)
@@ -1370,10 +1370,10 @@
 			)
 		)
 		(pin "1"
-			(uuid "dca3f0ee-13a5-4cd1-b92d-e2bfc43e045e")
+			(uuid "e3884af6-b86a-4f4a-8cc6-cb684d3963f2")
 		)
 		(instances
-			(project ""
+			(project "region_block_kicad10"
 				(path "/37000000-0000-4000-8000-0000000000ff"
 					(reference "#PWR03")
 					(unit 1)
@@ -1444,13 +1444,13 @@
 			)
 		)
 		(pin "2"
-			(uuid "270c9c7d-d4d8-48ae-8bda-ffd9f98dcd86")
+			(uuid "45637c1c-2e3c-492e-b6a3-3e75ca1f3466")
 		)
 		(pin "1"
-			(uuid "601c366a-7c31-4c29-a970-ec52741bdda6")
+			(uuid "32d7c2f2-c6d9-44e3-a9d5-f20b9199a081")
 		)
 		(instances
-			(project ""
+			(project "region_block_kicad10"
 				(path "/37000000-0000-4000-8000-0000000000ff"
 					(reference "R9")
 					(unit 1)
@@ -1521,10 +1521,10 @@
 			)
 		)
 		(pin "1"
-			(uuid "f69f4f74-529e-4655-a8ac-846d4c56108b")
+			(uuid "5722f983-c66c-4c88-9361-c791a0caaee0")
 		)
 		(instances
-			(project ""
+			(project "region_block_kicad10"
 				(path "/37000000-0000-4000-8000-0000000000ff"
 					(reference "#PWR04")
 					(unit 1)
@@ -1595,13 +1595,13 @@
 			)
 		)
 		(pin "2"
-			(uuid "d7bbf06c-c91b-4bf0-8aae-6941430bf3a0")
+			(uuid "954bb3f1-0128-43c9-bdde-3bc3a6622e98")
 		)
 		(pin "1"
-			(uuid "47fedc86-a37c-4363-9f6f-09e6996105aa")
+			(uuid "cac150c1-b1ee-45a5-8bd8-6dd3679bf4d0")
 		)
 		(instances
-			(project ""
+			(project "region_block_kicad10"
 				(path "/37000000-0000-4000-8000-0000000000ff"
 					(reference "R10")
 					(unit 1)
@@ -1672,10 +1672,10 @@
 			)
 		)
 		(pin "1"
-			(uuid "d0549bfa-15bd-4d47-849f-a6b724148284")
+			(uuid "d2ea6b00-3977-4a49-8c18-b30bb210ecf4")
 		)
 		(instances
-			(project ""
+			(project "region_block_kicad10"
 				(path "/37000000-0000-4000-8000-0000000000ff"
 					(reference "#PWR05")
 					(unit 1)
@@ -1745,7 +1745,7 @@
 			)
 		)
 		(instances
-			(project ""
+			(project "region_block_kicad10"
 				(path "/37000000-0000-4000-8000-0000000000ff"
 					(page "2")
 				)

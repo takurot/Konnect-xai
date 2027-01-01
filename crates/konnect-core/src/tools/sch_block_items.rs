@@ -7,6 +7,7 @@
 //! over an item it cannot see.
 
 use super::sch_connectivity::schematic_point;
+use super::sch_values::SCHEMATIC_COORD_LIMIT_MM;
 use super::UNRESOLVED_PIN_GEOMETRY;
 use konnect_sexp::geometry::{arc_bbox, round6, transform_pin};
 use konnect_sexp::schematic::{
@@ -197,7 +198,9 @@ pub(super) struct SheetItem {
     pub(super) role: Role,
     pub(super) uuid: Option<String>,
     pub(super) unit: Option<PlacedUnit>,
-    /// Every position in the item, in file order; the first is its anchor.
+    /// The item's own position, or the first of its points.
+    pub(super) anchor: Point,
+    /// Every position in the item, in file order, fields included.
     pub(super) positions: Vec<Point>,
     /// Where the item can connect.
     pub(super) connections: Vec<Point>,
@@ -210,7 +213,7 @@ pub(super) struct SheetItem {
     drawn: Option<Extent>,
     /// A box nothing of the item can reach past, `None` when unknown.
     reach: Option<Extent>,
-    /// For a rule area, whether its outline is an axis-aligned rectangle.
+    /// For a sheet or rule area, whether its outline is its `extent`.
     rectangular: bool,
 }
 
@@ -263,7 +266,14 @@ fn read_item(
     }
     let unreadable = || format!("the position of {} cannot be read", named());
     let positions = positions_of(node).ok_or_else(unreadable)?;
-    let anchor = *positions.first().ok_or_else(unreadable)?;
+    // An item that lacks its own `at` must not pass off a field's position as
+    // its anchor.
+    let anchor = match role {
+        Role::Anchored | Role::AnchoredDrawing => own_pair(node, "at"),
+        _ if kind == "bus_entry" => own_pair(node, "at"),
+        _ => positions.first().copied(),
+    };
+    let anchor = anchor.ok_or_else(unreadable)?;
     let mut item = SheetItem {
         index,
         kind,
@@ -279,6 +289,7 @@ fn read_item(
         reach: None,
         rectangular: false,
         uuid: uuid.clone(),
+        anchor,
         positions,
     };
     let mut texts = Texts::of(node);
@@ -303,13 +314,18 @@ fn read_item(
         }
         "bus_entry" => {
             let (width, height) = own_pair(node, "size").ok_or_else(unreadable)?;
-            let far = (round6(anchor.0 + width), round6(anchor.1 + height));
+            // KiCad loads the anchor and the size as separate whole units.
+            let far = (
+                round6(kicad_unit(anchor.0) + kicad_unit(width)),
+                round6(kicad_unit(anchor.1) + kicad_unit(height)),
+            );
             item.segments = vec![(anchor, far)];
             item.connections = vec![anchor, far];
         }
         "sheet" => {
             item.extent = sized_box(node).ok_or_else(unreadable)?;
             item.drawn = Some(item.extent);
+            item.rectangular = true;
             let pins = node.find_all("pin").into_iter();
             let pins: Option<Vec<Point>> = pins.map(|pin| own_pair(pin, "at")).collect();
             item.connections = pins.ok_or_else(unreadable)?;
@@ -355,10 +371,20 @@ impl SheetItem {
             Some(uuid) => format!("{name} (uuid {uuid})"),
             None => format!(
                 "{name} at ({}, {})",
-                round6(self.positions[0].0),
-                round6(self.positions[0].1)
+                round6(self.anchor.0),
+                round6(self.anchor.1)
             ),
         }
+    }
+
+    /// A point KiCad would load somewhere else, because it clamps at its limit.
+    pub(super) fn out_of_range(&self) -> Option<Point> {
+        let limit = SCHEMATIC_COORD_LIMIT_MM;
+        self.positions
+            .iter()
+            .chain(&self.connections)
+            .find(|(x, y)| x.abs() > limit || y.abs() > limit)
+            .copied()
     }
 
     pub(super) fn side(&self, area: &Extent) -> Side {
@@ -367,8 +393,11 @@ impl SheetItem {
         }
         let across = match self.role {
             Role::Line => self.segments.iter().any(|&segment| area.meets(segment)),
-            // A sheet or rule area around the whole box simply stays.
-            Role::Solid => area.overlaps(&self.extent) && !self.extent.holds_all(area),
+            // A sheet or rule area around the whole box simply stays. The
+            // outline of any other shape may still cut the box.
+            Role::Solid => {
+                area.overlaps(&self.extent) && !(self.rectangular && self.extent.holds_all(area))
+            }
             Role::Drawing => area.overlaps(&self.extent),
             _ => false,
         };
@@ -438,6 +467,11 @@ fn is_on_line(point: (i64, i64), (from, to): (Point, Point)) -> bool {
         && (y1.min(y2) - reach..=y1.max(y2) + reach).contains(&y)
 }
 
+/// A length as KiCad loads it, in whole 0.0001 mm units.
+fn kicad_unit(mm: f64) -> f64 {
+    (mm * 10_000.0).round() / 10_000.0
+}
+
 // ─── Strict reading ───────────────────────────────────────────────────────────
 
 /// The item's own uuid. KiCad keeps a rule area's on its outline.
@@ -479,7 +513,7 @@ fn positions_of(node: &SexpNode) -> Option<Vec<Point>> {
 fn sized_box(node: &SexpNode) -> Option<Extent> {
     let (x, y) = own_pair(node, "at")?;
     let (width, height) = own_pair(node, "size")?;
-    Extent::around([(x, y), (x + width, y + height)])
+    Extent::around([(x, y), (round6(x + width), round6(y + height))])
 }
 
 fn is_rectangle(outline: &[Point], extent: &Extent) -> bool {
@@ -539,8 +573,12 @@ struct PlacedSymbol {
 
 impl PlacedSymbol {
     fn read(node: &SexpNode, library: &[&SexpNode]) -> Result<Self, String> {
+        // The extractor reads an unreadable angle as 0, which moves the pins.
+        let turned = node.find("at").and_then(|at| at.get(3));
+        let angle = turned.map_or(Some(0.0), |angle| angle.as_str()?.parse().ok());
         let instance = extract_symbol_instance(node)
-            .ok_or("it has no library id or position that can be read")?;
+            .filter(|_| angle.is_some_and(f64::is_finite))
+            .ok_or("it has no library id, position or angle that can be read")?;
         let unresolved = || {
             format!(
                 "{UNRESOLVED_PIN_GEOMETRY}: {} ({})",

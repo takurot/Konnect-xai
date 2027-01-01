@@ -488,10 +488,10 @@
 			)
 		)
 		(pin "1"
-			(uuid "cbee8f28-dc16-4be0-83ed-f42d593a71b0")
+			(uuid "e577e100-9ac0-4bd6-b6c0-922f4314882e")
 		)
 		(pin "2"
-			(uuid "78118a45-5865-428a-8a1c-990f571fadd4")
+			(uuid "6cb42d43-119c-442e-afbe-6c75b1791b51")
 		)
 		(instances
 			(project "region_block_kicad10"

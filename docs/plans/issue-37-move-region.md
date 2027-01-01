@@ -47,15 +47,16 @@ not land on top of other symbol bodies.
    snapped. All other bytes of the file stay the same.
 4. Refused with `plan_blocked`, one reason per item, file untouched:
    - **Unknown geometry**, checked first and for the whole sheet: a top-level
-     item kind not in the table; a position that cannot be read; a placed
-     symbol that cannot be read, has no embedded definition, whose definition
+     item kind not in the table; a position that cannot be read, or that lies
+     past KiCad's limit, where KiCad loads it somewhere else; a placed symbol
+     that cannot be read (its angle included), has no embedded definition, whose definition
      is an `extends` stub, or has a pin that does not parse. A symbol with no
      pins, such as a logo, is fine.
    - **Crossing the edge.** A wire, bus, bus entry, sheet or rule area partly
      inside the box, including a wire that passes through with both ends
      outside. The exact segment is tested, not its bounding box. A sheet or
-     rule area around the whole box does not cross it: it stays, and the two
-     checks below decide.
+     rectangular rule area around the whole box does not cross it: it stays,
+     and the two checks below decide.
    - **Attached to something outside.** Any block item that touches an item
      that stays, where the block is now ("would detach") or where it would
      land ("would touch").

@@ -160,6 +160,10 @@ impl BlockPlan {
             Ok(items) => items,
             Err(reasons) => return Ok(Err(refuse(reasons))),
         };
+        let clamped = clamped_items(&items);
+        if !clamped.is_empty() {
+            return Ok(Err(refuse(clamped)));
+        }
         let chosen = match choose(&items, area) {
             Ok(chosen) => chosen,
             Err(reasons) => return Ok(Err(refuse(reasons))),
@@ -210,8 +214,8 @@ impl BlockPlan {
                 placements.push(json!({
                     "reference": placed.reference,
                     "unit": placed.unit,
-                    "x": round6(after.positions[0].0),
-                    "y": round6(after.positions[0].1)
+                    "x": round6(after.anchor.0),
+                    "y": round6(after.anchor.1)
                 }));
             }
         }
@@ -222,8 +226,8 @@ impl BlockPlan {
             .map(|(item, after)| {
                 json!({
                     "uuid": item.uuid,
-                    "from": point_json(item.positions[0]),
-                    "to": point_json(after.positions[0])
+                    "from": point_json(item.anchor),
+                    "to": point_json(after.anchor)
                 })
             })
             .collect();
@@ -255,10 +259,9 @@ fn point_json((x, y): (f64, f64)) -> Value {
 }
 
 fn refuse(mut reasons: Vec<String>) -> CallToolResult {
-    let more = reasons.len().saturating_sub(REASON_LIMIT);
-    if more > 0 {
+    if reasons.len() > REASON_LIMIT {
         reasons.truncate(REASON_LIMIT);
-        reasons.push(format!("and {more} more"));
+        reasons.push("and more of the same kind".to_owned());
     }
     plan_blocked(OPERATION, reasons)
 }
@@ -348,17 +351,15 @@ fn words_from(source: &str, start: usize) -> impl Iterator<Item = (usize, usize)
 
 // ─── The checks on the candidate ──────────────────────────────────────────────
 
-/// KiCad clamps a point past its limit, pins included.
+/// The move must not take a point past KiCad's limit, pins included.
 fn check_range(after: &[SheetItem], block: &BTreeSet<usize>) -> Result<(), CallToolResult> {
-    for item in after.iter().filter(|item| block.contains(&item.index)) {
-        for &(x, y) in item.positions.iter().chain(&item.connections) {
-            let field = match (
-                x.abs() > SCHEMATIC_COORD_LIMIT_MM,
-                y.abs() > SCHEMATIC_COORD_LIMIT_MM,
-            ) {
-                (true, _) => "dx",
-                (_, true) => "dy",
-                _ => continue,
+    let moved = after.iter().filter(|item| block.contains(&item.index));
+    for item in moved {
+        if let Some((x, y)) = item.out_of_range() {
+            let field = if x.abs() > SCHEMATIC_COORD_LIMIT_MM {
+                "dx"
+            } else {
+                "dy"
             };
             return Err(invalid_arg(
                 field,
@@ -371,6 +372,22 @@ fn check_range(after: &[SheetItem], block: &BTreeSet<usize>) -> Result<(), CallT
         }
     }
     Ok(())
+}
+
+/// Items already past KiCad's limit: KiCad loads them at the limit, so their
+/// saved position does not say what they touch.
+fn clamped_items(items: &[SheetItem]) -> Vec<String> {
+    items
+        .iter()
+        .filter_map(|item| {
+            let (x, y) = item.out_of_range()?;
+            Some(format!(
+                "{} has a point at ({x}, {y}), outside KiCad's schematic range of \
+                 +-{SCHEMATIC_COORD_LIMIT_MM} mm, so KiCad loads it somewhere else",
+                item.describe()
+            ))
+        })
+        .collect()
 }
 
 /// Items whose positions in the candidate are not the planned ones.
@@ -386,7 +403,9 @@ fn misplaced(
     let units = |points: &[(f64, f64)]| -> Vec<(i64, i64)> {
         points.iter().map(|&(x, y)| schematic_point(x, y)).collect()
     };
-    let (dx, dy) = schematic_point(offset.dx, offset.dy);
+    // `schematic_point` clamps to the sheet, and an offset can be twice as wide.
+    let whole = |mm: f64| (mm * UNITS_PER_MM).round() as i64;
+    let (dx, dy) = (whole(offset.dx), whole(offset.dy));
     before
         .iter()
         .zip(after)
@@ -440,7 +459,8 @@ pub(super) fn outside_edits(
 }
 
 /// One reason per pair of a block item and an item that stays whose relation
-/// the move changes, or may change.
+/// the move changes, or may change. Stops once there are more than a refusal
+/// lists.
 fn connection_changes(
     before: &[SheetItem],
     after: &[SheetItem],
@@ -453,6 +473,9 @@ fn connection_changes(
     let mut reasons = Vec::new();
     for (item, landed) in &moving {
         for (other, other_after) in &staying {
+            if reasons.len() > REASON_LIMIT {
+                return reasons;
+            }
             if let Some((x, y)) = item.touches(other) {
                 reasons.push(format!(
                     "the move would detach {} from {} at ({}, {})",

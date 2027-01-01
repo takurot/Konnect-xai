@@ -19,7 +19,8 @@ per problem, and leaves the file as it was, when:
 - a wire, bus, bus entry, sheet or rule area crosses the edge of the box;
 - a block item touches an item that stays, where it is or where it would land;
 - a rule area may gain or lose an item;
-- the sheet has an item whose position, pins or kind cannot be read.
+- the sheet has an item whose position, pins or kind cannot be read, or that is
+  already outside KiCad's coordinate range.
 
 To recover, change the box or the offset. There is no override.
 
@@ -27,7 +28,8 @@ To recover, change the box or the offset. There is no override.
 an item would leave KiCad's coordinate range, the call is `invalid_argument`.
 
 The response adds `include`, `dx`, `dy`, `items_moved` (a count per item kind)
-and `drawings_left` (drawings only partly in the box, which stay).
+and `drawings_left` (drawings only partly in the box, which stay). Text and
+images go by their anchor, because the file does not hold their size.
 
 ## Unreleased: silkscreen choice and back-side courtyards (#30)
 

@@ -252,8 +252,9 @@ pub fn tools() -> Vec<ToolDef> {
              per kind. It is refused with plan_blocked and writes nothing when a wire, bus, \
              sheet or rule area crosses the edge of the box, when a block item touches an item \
              that stays (before or after the move), when a rule area may gain or lose an item, \
-             or when some geometry on the sheet cannot be read. A drawing partly in the box \
-             stays and is listed in drawings_left.",
+             or when some geometry on the sheet cannot be read. Text and images move when \
+             their anchor is in the box. Another drawing partly in the box stays and is listed \
+             in drawings_left.",
             json!({
                 "type": "object",
                 "properties": {
@@ -4242,7 +4243,12 @@ async fn handle_move_region(
     _ctx: &ToolContext,
 ) -> anyhow::Result<CallToolResult> {
     match Include::parse(args) {
-        Ok(Include::All) => return move_block(args),
+        Ok(Include::All) => {
+            let args = args.clone();
+            let work =
+                crate::tools::blocking_work::spawn_tracked_blocking(move || move_block(&args));
+            return work.await?;
+        }
         Ok(Include::Symbols) => {}
         Err(error) => return Ok(error),
     }
