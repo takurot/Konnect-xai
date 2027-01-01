@@ -257,11 +257,17 @@ impl FootprintText {
     fn from_sexp(node: &SexpNode) -> Result<Self, &'static str> {
         let content = node.get(2).and_then(SexpNode::as_str).ok_or("content")?;
         let at = node.find("at").ok_or("at")?;
-        let number = |index| at.get_f64(index).filter(|n| n.is_finite()).ok_or("at");
+        let finite = |clause: &SexpNode, index, name| {
+            let number = clause.get_f64(index).filter(|n| n.is_finite());
+            number.ok_or(name)
+        };
         let layer = node.find("layer").ok_or("layer")?;
         let effects = node.find("effects");
         let font = effects.and_then(|effects| effects.find("font"));
-        let size = font.and_then(|font| font.find("size"));
+        let optional = |name, index| {
+            let clause = font.and_then(|font| font.find(name));
+            clause.map(|clause| finite(clause, index, name)).transpose()
+        };
         // Skips the keyword, the kind and the content, which may read "hide".
         let atom = |node: Option<&SexpNode>, skip: usize, word: &str| {
             node.and_then(SexpNode::children)
@@ -269,19 +275,19 @@ impl FootprintText {
         };
         Ok(Self {
             text: content.to_string(),
-            at: (number(1)?, number(2)?),
+            at: (finite(at, 1, "at")?, finite(at, 2, "at")?),
             rotation: match at.get(3).map(SexpNode::as_str) {
                 None | Some(Some("unlocked")) => 0.0,
-                Some(_) => number(3)?,
+                Some(_) => finite(at, 3, "at")?,
             },
             layer: layer
                 .get(1)
                 .and_then(SexpNode::as_str)
                 .ok_or("layer")?
                 .to_string(),
-            height: size.and_then(|size| size.get_f64(1)),
-            width: size.and_then(|size| size.get_f64(2)),
-            thickness: font.and_then(|font| font.find_f64("thickness")),
+            height: optional("size", 1)?,
+            width: optional("size", 2)?,
+            thickness: optional("thickness", 1)?,
             knockout: atom(Some(layer), 2, "knockout"),
             mirrored: atom(effects.and_then(|e| e.find("justify")), 1, "mirror"),
             hidden: node.find_str("hide") == Some("yes")
@@ -343,16 +349,14 @@ pub(super) fn inspect_texts(
         .collect()
 }
 
-/// The index of the first planned text the written footprint does not hold.
+/// The index of the first planned text the written footprint does not hold,
+/// in the order planned.
 pub(super) fn first_missing<'a>(
     footprint: &SexpNode,
     planned: impl IntoIterator<Item = &'a FootprintText>,
 ) -> Option<usize> {
-    let mut written: Vec<_> = user_texts(footprint)
-        .filter_map(|node| FootprintText::from_sexp(node).ok())
-        .collect();
-    planned.into_iter().position(|text| {
-        let found = written.iter().position(|read| read == text);
-        found.map(|index| written.remove(index)).is_none()
-    })
+    let mut written = user_texts(footprint).filter_map(|node| FootprintText::from_sexp(node).ok());
+    planned
+        .into_iter()
+        .position(|text| !written.any(|read| read == *text))
 }

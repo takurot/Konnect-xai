@@ -329,6 +329,24 @@ async fn saved_text_forms_are_read() {
 }
 
 #[tokio::test]
+async fn a_malformed_saved_font_is_refused_not_reported_as_absent() {
+    for font in [
+        "(size 1)",
+        "(size 1 bad)",
+        "(size NaN 1)",
+        "(size 1 1) (thickness NaN)",
+        "(size 1 1) (thickness)",
+    ] {
+        let text =
+            format!("(fp_text user \"b\" (at 1 2) (layer \"F.Fab\") (effects (font {font})))");
+        let (_dir, path) = saved(&[&text]);
+        let args = json!({"footprint_path": path, "include_graphics": true});
+        let result = handle_get_footprint_info(&args, &ctx()).await.unwrap();
+        assert_eq!(refused_field(&result), "footprint_path", "{font}");
+    }
+}
+
+#[tokio::test]
 async fn text_on_a_courtyard_layer_is_not_a_courtyard() {
     let mut text = silk("T");
     text["layer"] = json!("F.CrtYd");
