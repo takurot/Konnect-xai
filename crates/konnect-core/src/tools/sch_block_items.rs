@@ -26,6 +26,10 @@ pub(super) const POSITION_TAGS: [&str; 6] = ["at", "xy", "start", "mid", "end", 
 /// KiCad units. kicad-cli 10.0.8 joins a label about 1.3 units off.
 const DIAGONAL_REACH: i128 = 5;
 
+/// More than the separate rounding of an origin and an offset on load can move
+/// an edge, in mm.
+const ROUNDING: f64 = 0.001;
+
 /// Font widths a drawn character takes at most.
 const WIDTH_PER_CHARACTER: f64 = 1.2;
 
@@ -109,6 +113,15 @@ impl Extent {
             min: (self.min.0.min(other.min.0), self.min.1.min(other.min.1)),
             max: (self.max.0.max(other.max.0), self.max.1.max(other.max.1)),
         }
+    }
+
+    fn corners(&self) -> [Point; 4] {
+        [
+            self.min,
+            (self.max.0, self.min.1),
+            self.max,
+            (self.min.0, self.max.1),
+        ]
     }
 
     fn grown(self, by: f64) -> Self {
@@ -200,6 +213,8 @@ pub(super) struct SheetItem {
     pub(super) connections: Vec<Point>,
     /// The stretches of wire or bus that others can connect to.
     segments: Vec<(Point, Point)>,
+    /// The lines that cross the edge of the box when the item does.
+    edges: Vec<(Point, Point)>,
     /// What decides whether the item is inside the box.
     extent: Extent,
     /// Parts KiCad certainly draws: connection points, symbol body, sheet
@@ -207,7 +222,7 @@ pub(super) struct SheetItem {
     drawn: Option<Extent>,
     /// A box nothing of the item can reach past, `None` when unknown.
     reach: Option<Extent>,
-    /// For a sheet or rule area, whether its outline is its `extent`.
+    /// For a rule area, whether its outline is its `extent`.
     rectangular: bool,
 }
 
@@ -275,6 +290,7 @@ fn read_item(
         unit: None,
         connections: Vec::new(),
         segments: Vec::new(),
+        edges: Vec::new(),
         extent: Extent {
             min: anchor,
             max: anchor,
@@ -305,7 +321,8 @@ fn read_item(
         "wire" | "bus" => {
             let points = own_points(node).filter(|points| points.len() > 1);
             let points = points.ok_or_else(unreadable)?;
-            item.segments = points.windows(2).map(|pair| (pair[0], pair[1])).collect();
+            item.segments = lines_through(&points);
+            item.edges = item.segments.clone();
             item.connections = points;
         }
         "bus_entry" => {
@@ -315,13 +332,13 @@ fn read_item(
                 round6(kicad_unit(anchor.0) + kicad_unit(width)),
                 round6(kicad_unit(anchor.1) + kicad_unit(height)),
             );
-            item.segments = vec![(anchor, far)];
+            item.edges = vec![(anchor, far)];
             item.connections = vec![anchor, far];
         }
         "sheet" => {
             item.extent = sized_box(node).ok_or_else(unreadable)?;
             item.drawn = Some(item.extent);
-            item.rectangular = true;
+            item.edges = closed(&item.extent.corners());
             let pins = node.find_all("pin").into_iter();
             let pins: Option<Vec<Point>> = pins.map(|pin| own_pair(pin, "at")).collect();
             item.connections = pins.ok_or_else(unreadable)?;
@@ -330,6 +347,7 @@ fn read_item(
             let outline = node.find("polyline").and_then(own_points);
             let outline = outline.ok_or_else(unreadable)?;
             item.extent = Extent::around(outline.iter().copied()).ok_or_else(unreadable)?;
+            item.edges = closed(&outline);
             item.rectangular = is_rectangle(&outline, &item.extent);
         }
         _ if role == Role::Anchored => item.connections = vec![anchor],
@@ -387,13 +405,8 @@ impl SheetItem {
             return Side::Inside;
         }
         let across = match self.role {
-            Role::Line => self.segments.iter().any(|&segment| area.meets(segment)),
-            // A sheet or rule area around the whole box simply stays. The
-            // outline of any other shape may still cut the box.
-            Role::Solid => {
-                let encloses = self.rectangular && self.extent.holds_all(area);
-                !encloses && !area.apart_from(&self.extent)
-            }
+            // A sheet or rule area around the whole box has no edge in it.
+            Role::Line | Role::Solid => self.edges.iter().any(|&line| area.meets(line)),
             Role::Drawing => !area.apart_from(&self.extent),
             _ => false,
         };
@@ -435,12 +448,12 @@ impl SheetItem {
         if self.rectangular
             && item
                 .drawn
-                .is_some_and(|drawn| self.extent.strictly_holds(&drawn))
+                .is_some_and(|drawn| self.extent.strictly_holds(&drawn.grown(ROUNDING)))
         {
             return Some(true);
         }
         item.reach
-            .is_some_and(|reach| self.extent.apart_from(&reach))
+            .is_some_and(|reach| self.extent.apart_from(&reach.grown(ROUNDING)))
             .then_some(false)
     }
 }
@@ -486,6 +499,15 @@ fn pair(node: &SexpNode) -> Option<Point> {
     (x.is_finite() && y.is_finite()).then_some((x, y))
 }
 
+/// The angle in the item's `at`, 0 when it gives none.
+fn angle_of(node: &SexpNode) -> Option<f64> {
+    let Some(angle) = node.find("at")?.get(3) else {
+        return Some(0.0);
+    };
+    let angle: f64 = angle.as_str()?.parse().ok()?;
+    angle.is_finite().then_some(angle)
+}
+
 fn own_pair(node: &SexpNode, tag: &str) -> Option<Point> {
     pair(node.find(tag)?)
 }
@@ -516,13 +538,19 @@ fn sized_box(node: &SexpNode) -> Option<Extent> {
     Extent::around([(x, y), (round6(x + width), round6(y + height))])
 }
 
+fn lines_through(points: &[Point]) -> Vec<(Point, Point)> {
+    points.windows(2).map(|pair| (pair[0], pair[1])).collect()
+}
+
+/// The lines around a shape, back to its first corner.
+fn closed(corners: &[Point]) -> Vec<(Point, Point)> {
+    let mut lines = lines_through(corners);
+    lines.extend(corners.last().copied().zip(corners.first().copied()));
+    lines
+}
+
 fn is_rectangle(outline: &[Point], extent: &Extent) -> bool {
-    let corners = [
-        extent.min,
-        (extent.max.0, extent.min.1),
-        extent.max,
-        (extent.min.0, extent.max.1),
-    ];
+    let corners = extent.corners();
     let open = match outline {
         [first, middle @ .., last] if first == last => &outline[..middle.len() + 1],
         _ => outline,
@@ -582,8 +610,6 @@ struct PlacedSymbol {
 impl PlacedSymbol {
     fn read(node: &SexpNode, library: &[&SexpNode]) -> Result<Self, String> {
         // The extractor reads an unreadable angle as 0, which moves the pins.
-        let turned = node.find("at").and_then(|at| at.get(3));
-        let angle = turned.map_or(Some(0.0), |angle| angle.as_str()?.parse().ok());
         // It also falls back to unit 1, whose pins may be other ones.
         let readable = |tag: &str| {
             node.find(tag).is_none_or(|selector| {
@@ -595,7 +621,7 @@ impl PlacedSymbol {
             return Err("its unit or body style cannot be read".to_owned());
         }
         let instance = extract_symbol_instance(node)
-            .filter(|_| angle.is_some_and(f64::is_finite))
+            .filter(|_| angle_of(node).is_some())
             .ok_or("it has no library id, position or angle that can be read")?;
         let unresolved = || {
             format!(
@@ -635,7 +661,9 @@ impl PlacedSymbol {
 /// Whether the file says where a library pin is, in a place KiCad keeps it.
 fn is_readable_pin(pin: &SexpNode) -> bool {
     let length = pin.find("length").map_or(Some(0.0), |node| node.get_f64(1));
-    length.is_some_and(f64::is_finite) && own_pair(pin, "at").is_some_and(|at| !is_past_limit(at))
+    length.is_some_and(f64::is_finite)
+        && angle_of(pin).is_some()
+        && own_pair(pin, "at").is_some_and(|at| !is_past_limit(at))
 }
 
 /// The definition's nodes with this tag, in it or in any of its units.

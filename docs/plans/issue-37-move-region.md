@@ -55,8 +55,8 @@ not land on top of other symbol bodies.
    - **Crossing the edge.** A wire, bus, bus entry, sheet or rule area partly
      inside the box, including a wire that passes through with both ends
      outside. The exact segment is tested, not its bounding box. A sheet or
-     rectangular rule area around the whole box does not cross it: it stays,
-     and the two checks below decide.
+     rule area around the whole box does not cross it: it stays, and the two
+     checks below decide.
    - **Attached to something outside.** Any block item that touches an item
      that stays, where the block is now ("would detach") or where it would
      land ("would touch").
