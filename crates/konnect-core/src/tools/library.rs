@@ -3071,6 +3071,21 @@ fn is_power_pin(p: &serde_json::Value) -> bool {
     matches!(p["type"].as_str(), Some("power_in") | Some("power_out"))
 }
 
+/// The number of the pin whose layout slot `pin` shares: its own, or that of
+/// the visible pin the caller stacked this hidden duplicate on.
+fn layout_slot<'a>(pin: &'a serde_json::Value, power: &'a [serde_json::Value]) -> &'a str {
+    let point = |pin: &serde_json::Value| Some((pin["x"].as_f64()?, pin["y"].as_f64()?));
+    let visible = power.iter().find(|host| {
+        pin_hidden(pin)
+            && !pin_hidden(host)
+            && is_named(host["name"].as_str().unwrap_or("~"))
+            && host["name"] == pin["name"]
+            && point(pin).is_some()
+            && point(host) == point(pin)
+    });
+    visible.unwrap_or(pin)["number"].as_str().unwrap_or("1")
+}
+
 /// Lay out power pins for a standalone rectangular power unit: vertical, V+/V-
 /// style — even-indexed pins enter from the top (pointing down), odd from the
 /// bottom (pointing up), matching KiCAD's multi-unit op-amp power unit. Any
@@ -3082,7 +3097,7 @@ fn layout_power_unit(power: &[serde_json::Value]) -> Vec<serde_json::Value> {
     // while distributing distinct physical pins between the two sides.
     let mut numbers = Vec::<&str>::new();
     for pin in power {
-        let number = pin["number"].as_str().unwrap_or("1");
+        let number = layout_slot(pin, power);
         if !numbers.contains(&number) {
             numbers.push(number);
         }
@@ -3094,7 +3109,7 @@ fn layout_power_unit(power: &[serde_json::Value]) -> Vec<serde_json::Value> {
         .map(|p| {
             let mut q = p.clone();
             if let Some(obj) = q.as_object_mut() {
-                let number = p["number"].as_str().unwrap_or("1");
+                let number = layout_slot(p, power);
                 let slot = numbers
                     .iter()
                     .position(|candidate| *candidate == number)
@@ -3143,6 +3158,11 @@ const PIN_STYLES: [&str; 9] = [
 /// The style of a pin that `parse_symbol_items` accepted.
 fn pin_style_token(style: Option<&str>) -> &str {
     style.unwrap_or(PIN_STYLES[0])
+}
+
+/// Whether a pin name says anything: KiCad draws nothing for `~`.
+fn is_named(name: &str) -> bool {
+    !matches!(name.trim(), "" | "~")
 }
 
 fn pin_hidden(pin: &serde_json::Value) -> bool {
@@ -4286,8 +4306,7 @@ impl ResolvedPin {
     /// Whether one pin of the pair is a hidden copy of the other, such as a
     /// second ground. Stacking them is how they are connected.
     fn is_hidden_duplicate(&self, other: &Self) -> bool {
-        let named = !matches!(self.name.trim(), "" | "~");
-        named && (self.hide || other.hide) && self.name == other.name
+        is_named(&self.name) && (self.hide || other.hide) && self.name == other.name
     }
 
     /// How far the pin was moved, or `None` when the caller named no position.
@@ -4392,8 +4411,8 @@ impl<'a> SymbolArgs<'a> {
     }
 }
 
-/// Bring the header of a library an older Konnect wrote up to the format of
-/// the symbol about to be added. Only the root's own clauses are edited.
+/// Bring an older library's header up to the format of the symbol about to be
+/// added. Only the root's own clauses are edited.
 fn symbol_library_header_edits(source: &str, root_start: usize) -> Vec<SexpEdit> {
     let header: Vec<_> = find_direct_child_blocks_at(source, root_start)
         .into_iter()

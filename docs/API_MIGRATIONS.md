@@ -27,8 +27,9 @@ Changed results:
   a pin `x`, `y`, `angle`, `length` or `style` of the wrong type or value.
 - A control character, such as a line break, is refused in `name`,
   `reference_prefix`, `value`, `datasheet` and a pin's `name` or `number`.
-- `power_pins` may place a hidden pin on another pin of the same name. Two
-  visible pins at one point are still refused.
+- `power_pins` may place a hidden pin on a visible pin of the same name, and
+  the automatic layout keeps the two together. Two visible pins at one point
+  are still refused.
 - Adding a symbol to an older library updates only the header's own `version`
   and `generator_version`. Before, the same text inside a property was
   rewritten too.

@@ -416,6 +416,30 @@ async fn a_hidden_power_pin_may_stack_on_the_visible_pin_of_the_same_name() {
     }
 }
 
+/// Without angles Konnect lays power pins out itself, and must not pull a
+/// hidden duplicate off the pin that connects it.
+#[tokio::test]
+async fn the_power_layout_keeps_a_hidden_duplicate_on_its_visible_pin() {
+    let power = |number: &str, name: &str, kind: &str, x: f64, hide: bool| json!({"number": number, "name": name, "type": kind, "x": x, "y": 0, "hide": hide});
+    let supplies = json!([
+        power("4", "GND", "power_in", 0.0, false),
+        power("9", "GND", "passive", 0.0, true),
+        power("8", "VCC", "power_in", 2.54, false),
+        power("7", "GND", "passive", 5.08, true),
+    ]);
+    let unit = json!({"pins": [pin("1", "input", json!({}))]});
+    let (response, _) = created(json!({"units": [unit], "power_pins": supplies})).await;
+    let pins = response["units"][1]["pins"].as_array().unwrap();
+    let at = |number: &str| {
+        let pin = pins.iter().find(|pin| pin["number"] == number).unwrap();
+        (pin["x"].as_f64().unwrap(), pin["y"].as_f64().unwrap())
+    };
+    assert_eq!(at("9"), at("4"), "{response}");
+    for (one, other) in [("8", "4"), ("7", "4"), ("7", "8")] {
+        assert_ne!(at(one), at(other), "{response}");
+    }
+}
+
 const ARGS: &str = include_str!("../../tests/fixtures/symbol_properties.args.json");
 
 /// The library `kicad-cli sym upgrade` wrote from the tool's output
