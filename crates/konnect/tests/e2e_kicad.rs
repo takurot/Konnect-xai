@@ -916,6 +916,111 @@ fn symbol_properties_and_hidden_pins_survive_kicad_upgrade_and_erc() {
     assert_eq!(net_of(["U1", "3"]), net_of(["U1", "2"]));
 }
 
+/// What `edit_library_symbol` writes keeps its KiCad meaning, and KiCad shows a
+/// parent's value where a derived symbol has none of its own.
+#[test]
+#[ignore = "requires kicad-cli; run via e2e workflow"]
+fn edited_symbol_properties_survive_kicad_upgrade_and_erc() {
+    let kicad_cli = find_kicad_cli().expect("kicad-cli not found; set KICAD_CLI or install KiCad");
+    let area = tempfile::tempdir().unwrap();
+    let fixtures =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../konnect-core/tests/fixtures");
+    let project = area.path().join("p");
+    let library = project.join("Parts.kicad_sym");
+    let schematic = project.join("p.kicad_sch");
+    let mut mcp = Mcp::spawn_with_home(&kicad_cli, Some(&area.path().join("home")));
+    mcp.load("library");
+    mcp.load("sch_components");
+    mcp.tool("create_project", json!({"name": "p", "path": project}));
+    std::fs::copy(fixtures.join("symbol_edit_source.kicad_sym"), &library).unwrap();
+    let edit = |mcp: &mut Mcp, mut args: Value| {
+        args["library_path"] = json!(library);
+        let response = body(&mcp.tool("edit_library_symbol", args));
+        assert_eq!(response["changed"], true, "{response}");
+        response
+    };
+    let edits = std::fs::read(fixtures.join("symbol_edit.args.json")).unwrap();
+    for args in serde_json::from_slice::<Vec<Value>>(&edits).unwrap() {
+        edit(&mut mcp, args);
+    }
+
+    let output = area.path().join("Up.kicad_sym");
+    let result = Command::new(&kicad_cli)
+        .args(["sym", "upgrade", "--force", "--output"])
+        .arg(&output)
+        .arg(&library)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(
+        kicad_text(&output),
+        kicad_text(&fixtures.join("symbol_edit_kicad10.kicad_sym"))
+    );
+
+    mcp.tool(
+        "register_symbol_library",
+        json!({"library_path": library, "nickname": "Parts", "scope": "project", "project": project}),
+    );
+    for (reference, symbol, x) in [("U1", "Base", 50.8), ("U2", "Derived", 101.6)] {
+        mcp.tool(
+            "add_schematic_component",
+            json!({"schematic": schematic, "lib_id": format!("Parts:{symbol}"), "reference": reference, "x": x, "y": 50.8}),
+        );
+    }
+    let erc = || {
+        let path = area.path().join("erc.json");
+        let result = Command::new(&kicad_cli)
+            .args(["sch", "erc", "--format", "json", "--severity-all", "-o"])
+            .arg(&path)
+            .arg(&schematic)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        erc_places(&serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap())
+    };
+    let mismatches = |places: &[(String, Vec<String>)]| {
+        let rules = places.iter().map(|(rule, _)| rule);
+        rules.filter(|rule| *rule == "lib_symbol_mismatch").count()
+    };
+    let frozen = std::fs::read(fixtures.join("symbol_edit_erc_kicad10.json")).unwrap();
+    let frozen = erc_places(&serde_json::from_slice(&frozen).unwrap());
+    assert!(!frozen.is_empty());
+    assert_eq!(mismatches(&frozen), 0);
+    assert_eq!(erc(), frozen);
+
+    // `Derived` has no `Manufacturer`, yet KiCad finds both copies out of date,
+    // until they are refreshed as the response says.
+    edit(
+        &mut mcp,
+        json!({"symbol_name": "Base", "properties": {"fields": {"Manufacturer": "Other"}}}),
+    );
+    assert_eq!(mismatches(&erc()), 2);
+    mcp.tool(
+        "update_symbols_from_library",
+        json!({"schematic": schematic}),
+    );
+    assert_eq!(erc(), frozen);
+    // Without its own copies `Derived` shows the same values from `Base`.
+    let response = edit(
+        &mut mcp,
+        json!({"symbol_name": "Derived", "properties": {"footprint": ""}, "remove_fields": ["MPN"]}),
+    );
+    assert_eq!(
+        response["inherited_fields"],
+        json!([
+            {"name": "Footprint", "value": "Package_DIP:DIP-8_W7.62mm", "from": "Base"},
+            {"name": "MPN", "value": "B-2", "from": "Base"}
+        ])
+    );
+    assert_eq!(erc(), frozen);
+    // An empty user field hides the parent's.
+    edit(
+        &mut mcp,
+        json!({"symbol_name": "Derived", "properties": {"fields": {"MPN": ""}}}),
+    );
+    assert_eq!(mismatches(&erc()), 1);
+}
+
 /// Each ERC violation's rule and places. Whether the footprint's library is
 /// installed depends on the host, so that rule is left out. Before 10.0.7 KiCad
 /// wrote these positions 100 times too small (`erc_coordinate_scale.README.md`).

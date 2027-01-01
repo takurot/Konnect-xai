@@ -354,8 +354,8 @@ and Windows servers do not.
 
 ## Library
 
-### `library` · 17 tools
-**Purpose:** Search, register, and author symbol and footprint libraries — create symbols and footprints, edit pads, graphics, metadata and 3D models.
+### `library` · 18 tools
+**Purpose:** Search, register, and author symbol and footprint libraries — create symbols and footprints, edit symbol properties, pads, graphics, metadata and 3D models.
 **Source:** [`crates/konnect-core/src/tools/library.rs`](crates/konnect-core/src/tools/library.rs)
 
 | Tool | Description |
@@ -368,6 +368,7 @@ and Windows servers do not.
 | `register_footprint_library` | Register an existing `.pretty` directory (absolute path) in the KiCAD global or project library table; `project` is the `.kicad_pro` or its directory. Reports `inserted`/`unchanged`/`updated`; a nickname bound to another URI fails with `state: "conflict"` and the table's `uri`. Set `replace_existing` to update a stale URI in place while preserving entry metadata. |
 | `list_footprint_libraries` | List all registered footprint libraries (global and/or project). |
 | `create_symbol` | Create a new KiCAD schematic symbol and append it to a `.kicad_sym` library, with its footprint, description, keywords, footprint filters, user fields and hidden pins. |
+| `edit_library_symbol` | Set, remove or rename the footprint, datasheet, description, keywords, footprint filters and user fields of one symbol in a `.kicad_sym` library. One call is written whole or refused whole, and a repeat writes nothing. On a symbol that `extends` another, removing or renaming a field it only inherits is refused (`not_own_field`); `inherited_fields` lists what now shows the parent's value, and `derived_symbols` who kept their own copy of an edited parent's property. Placed parts do not change. |
 | `delete_symbol` | Delete a symbol definition from a `.kicad_sym` library. |
 | `list_symbols_in_library` | List all symbol names defined in a `.kicad_sym` library file. |
 | `register_symbol_library` | Register an existing `.kicad_sym` file (absolute path) in the KiCAD global or project symbol table; `project` is the `.kicad_pro` or its directory. Reports `inserted`/`unchanged`/`updated`; a nickname bound to another URI fails with `state: "conflict"` and the table's `uri`. Set `replace_existing` to update a stale URI in place while preserving entry metadata. |

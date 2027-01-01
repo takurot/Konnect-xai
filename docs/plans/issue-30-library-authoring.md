@@ -18,7 +18,7 @@ Line numbers are in `crates/konnect-core/src/tools/` unless a path is given.
 | # | Gap | Status | Evidence |
 |---|---|---|---|
 | G1 | `create_symbol` writes empty `Footprint` and `Description`; no keywords, `ki_fp_filters` or custom fields | Done in S1. Was open: only `datasheet` was added (`1685de5e`, upstream PR #235) | `library.rs:4911-4913` still writes `hidden_property("Footprint", "")` and `hidden_property("Description", "")`. The schema (`library.rs:248-295`) has no `footprint`, `description`, `keywords`, `fp_filters` or `fields` |
-| G2 | No tool sets those properties on an existing library symbol | Open | No `set_symbol_properties` or other `.kicad_sym` editor: `git log -S set_symbol_properties` is empty, `tool-directory.md:353-374` lists only `create_symbol`, `delete_symbol` and readers. `edit_schematic_component` (`tool-directory.md:98`, #37 plan) edits placed instances, not the library |
+| G2 | No tool sets those properties on an existing library symbol | Done in S2. Was open | No `set_symbol_properties` or other `.kicad_sym` editor: `git log -S set_symbol_properties` is empty, `tool-directory.md:353-374` lists only `create_symbol`, `delete_symbol` and readers. `edit_schematic_component` (`tool-directory.md:98`, #37 plan) edits placed instances, not the library |
 | G3 | Hide individual pins | Done in S1. Was open | `emit_pin` (`library.rs:3446-3472`) never writes `(hide yes)`; `pin_item_schema` (`library.rs:58-90`) has no `hide`. Only symbol-wide `show_pin_names` / `show_pin_numbers` exist (`library.rs:4869-4884`) |
 | G4 | Edit a library symbol's pins in place | Open | No `edit_symbol_pin`: `git log -S edit_symbol_pin` is empty, not in `tool-directory.md` |
 | G5 | Oval (slot) drills | Done in P2. Was partial: read and live done, authoring open | Authoring: `create_footprint` schema `drill` is a number (`library.rs:119`), writer emits `(drill {d})` (`library.rs:842-846`). Read: `file_pad_drill` (`pcb_components.rs:3652-3667`). Live: `extract_pad_definitions` (`pcb_components.rs:272-288`) and `DsOblong` (`konnect-ipc/src/client.rs:4296-4300`), PR #65. **Defect found:** `edit_footprint_pad` with `drill` rewrites the clause by substring up to the first `)` (`library.rs:1554-1564`), so `(drill oval 1 2)` silently becomes `(drill 1)`, a round hole. With an offset, `(drill oval 1 2 (offset 0 1))`, the substring stops at the offset's `)` and the edited pad gains a stray `)`; the whole-document balance check (`parse_library_document`, `library.rs:1312-1345`) then refuses the write, so nothing is written, but the error blames a malformed `footprint_path` instead of the drill (both inferred from the code, not run) |
@@ -51,7 +51,7 @@ Other findings that the slices below must fix because they touch the same code:
   untyped `anyhow` error (`library.rs:793-810`, `833-837`), and writes the ratio
   unformatted.
 
-The `library` toolset holds 17 of its 20 tools (`router/registry.rs:107-112`,
+The `library` toolset holds 18 of its 20 tools (`router/registry.rs:107-112`,
 `router/mod.rs:359`).
 
 ## Data shapes
@@ -697,6 +697,24 @@ their own worktree. Sizes count production and test lines together.
   operation among three refuses all three with the file byte-identical;
   removing a parent-only field on a derived symbol is refused.
 
+- **Decided in S2.**
+  - The measurement used `sch erc`, since `sch export bom` reads the placed
+    part's fields and not the library's. KiCad 10.0.8 shows a parent's user
+    field on a derived symbol that has no copy of it, and a parent's built-in
+    property where the derived one is empty
+    (`symbol_edit_kicad10.README.md`). The response reports this as
+    `inherited_fields`.
+  - `derived_symbols` counts an empty built-in property as no copy, because it
+    follows the parent.
+  - `not_own_field` starts a reason of `plan_blocked`, so a call with several
+    refusals still lists them all.
+  - A new name that differs only in case from one on a parent or derived symbol
+    is refused, because both would show on one part.
+  - `Reference` and `Value` are not editable, and unknown names in `properties`
+    are refused.
+  - Conflict, readback and the library's other symbols are handled on the whole
+    file by `write_atomic_if_unchanged`. The header version is left alone.
+
 ### S3. Edit an existing library symbol's pins (L, about 650 lines)
 
 - **Scope.** Select a pin by `unit` (optional when the number is unique) and
@@ -849,8 +867,8 @@ in its slice:
   characters are refused in every text argument.
 - P6: closed-board placement, moves and rotations carry a footprint's zones, and
   the `create_footprint` response has one more key.
-- S2/S3: one or two new tools in the `library` toolset (17 of 20 today);
-  `ToolsetMeta.tool_count` and `tool-directory.md` change with them.
+- S2: one new tool, `edit_library_symbol`, in the `library` toolset (18 of 20).
+  S3 adds `pins` to it.
 
 ## Throughput checkpoint
 

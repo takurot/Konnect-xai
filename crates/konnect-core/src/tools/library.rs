@@ -5112,6 +5112,15 @@ fn extends_chain<'a>(root: &'a SexpNode, sym_node: &'a SexpNode) -> Vec<&'a Sexp
     chain
 }
 
+/// The symbols in `root` that extend `name`, directly or through others.
+fn descendants_of<'a>(root: &'a SexpNode, name: &str) -> Vec<&'a SexpNode> {
+    let named = |symbol: &SexpNode| symbol.get(1).and_then(SexpNode::as_str) == Some(name);
+    root.find_all("symbol")
+        .into_iter()
+        .filter(|symbol| !named(symbol) && extends_chain(root, symbol).into_iter().any(named))
+        .collect()
+}
+
 /// Resolve the effective pins of a symbol, following `(extends "BASE")` so
 /// derived symbols inherit pins from their base. A pin number declared on a
 /// derived symbol shadows the same number on a base.

@@ -2,6 +2,7 @@
 //! (issue #30, slice S2).
 
 use super::library_drill_tests::{body, ctx, refused_field};
+use super::library_symbol_tests::clauses;
 use super::symbol_edit::{commit, plan_edit, published, SymbolEdit};
 use super::*;
 
@@ -330,7 +331,10 @@ async fn a_field_a_derived_symbol_only_inherits_cannot_be_removed_or_renamed() {
 async fn a_new_name_may_not_differ_only_in_case_along_the_extends_chain() {
     let library = Library::new(&LIB.replace("\"MPN\" \"D-1\"", "\"Lot\" \"D-1\""));
     for (symbol, args) in [
-        ("Derived", json!({"properties": {"fields": {"vendor": "x"}}})),
+        (
+            "Derived",
+            json!({"properties": {"fields": {"vendor": "x"}}}),
+        ),
         ("Derived", json!({"rename_fields": {"Lot": "vendor"}})),
         ("Base", json!({"properties": {"fields": {"LOT": "x"}}})),
         ("Base", json!({"rename_fields": {"MPN": "lot"}})),
@@ -549,7 +553,11 @@ fn a_file_that_reads_back_differently_is_an_uncertain_outcome() {
     let good = plan.candidate().to_string();
     published(path, &plan, Ok(good.clone())).unwrap();
     for (case, observed, named) in [
-        ("lost text", good.replace("\"New\"", "\"\""), vec!["Description"]),
+        (
+            "lost text",
+            good.replace("\"New\"", "\"\""),
+            vec!["Description"],
+        ),
         (
             "original",
             LIB.to_string(),
@@ -587,5 +595,43 @@ async fn create_symbol_and_the_editor_share_one_property_vocabulary() {
     assert_eq!(edit["properties"]["additionalProperties"], false);
     for (name, schema) in properties {
         assert_eq!(create[name]["type"], schema["type"], "{name}");
+    }
+}
+
+const SOURCE: &str = include_str!("../../tests/fixtures/symbol_edit_source.kicad_sym");
+const EDITS: &str = include_str!("../../tests/fixtures/symbol_edit.args.json");
+
+/// The library `kicad-cli sym upgrade` wrote from the edited one
+/// (`symbol_edit_kicad10.README.md`).
+const KICAD: &str = include_str!("../../tests/fixtures/symbol_edit_kicad10.kicad_sym");
+
+#[tokio::test]
+async fn kicad_keeps_every_edited_property() {
+    let library = Library::new(SOURCE);
+    for mut args in serde_json::from_str::<Vec<serde_json::Value>>(EDITS).unwrap() {
+        let symbol = args["symbol_name"].take();
+        library.edit(symbol.as_str().unwrap(), args).await;
+    }
+    let written = library.text();
+    let kicad = clauses(KICAD);
+    assert_eq!(kicad.len(), 20);
+    assert_eq!(clauses(&written), kicad);
+    // KiCad also keeps the order the properties were written in.
+    for symbol in ["Base", "Derived"] {
+        assert_eq!(
+            property_names(&written, symbol),
+            property_names(KICAD, symbol)
+        );
+    }
+    // Negative controls: one lost or misplaced clause is a difference.
+    for (from, to) in [
+        ("(hide yes)", ""),
+        ("DIP*W7.62mm* ", ""),
+        ("2.54 -10.16 90", "0 0 0"),
+        ("\"Manufacturer\"", "\"Maker\""),
+    ] {
+        let without = written.replacen(from, to, 1);
+        assert_ne!(without, written, "{from}");
+        assert_ne!(clauses(&without), kicad, "{from}");
     }
 }

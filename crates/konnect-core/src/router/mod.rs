@@ -225,6 +225,8 @@ mod tests {
                         "batch_edit_schematic_components/properties/edits/items/properties/fields" |
                         "batch_edit_schematic_components/properties/edits/items/properties/rename_fields" |
                         "create_symbol/properties/fields" |
+                        "edit_library_symbol/properties/properties/properties/fields" |
+                        "edit_library_symbol/properties/rename_fields" |
                         "copy_routing_pattern/properties/net_map" |
                         "apply_template/properties/net_mappings" |
                         // A config value's object shape depends on key_path and
