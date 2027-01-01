@@ -3445,7 +3445,8 @@ fn glyph_geom(g: Glyph) -> GlyphGeom {
 
 /// Which of a glyph's two supply anchors each power pin takes, alternating in
 /// the caller's order, with a hidden duplicate on its visible pin's. `None`
-/// when pins of different names would share an anchor and so be connected.
+/// when unnamed pins or different names would share an anchor and so be
+/// connected.
 fn glyph_supply_slots(powers: &[&serde_json::Value]) -> Option<Vec<usize>> {
     let pins = || powers.iter().copied();
     let hosts: Vec<_> = pins()
@@ -3462,9 +3463,9 @@ fn glyph_supply_slots(powers: &[&serde_json::Value]) -> Option<Vec<usize>> {
         let mut names = pins()
             .zip(&slots)
             .filter(|(_, taken)| **taken == slot)
-            .map(|(pin, _)| &pin["name"]);
+            .filter_map(|(pin, _)| pin["name"].as_str());
         let first = names.next();
-        names.all(|name| Some(name) == first)
+        names.all(|name| is_named(name) && Some(name) == first)
     });
     agree.then_some(slots)
 }
@@ -4068,7 +4069,7 @@ fn distribute_rect_pins(pins: &[serde_json::Value], geoms: &mut [PinGeom]) {
         let mut numbers = Vec::new();
         for &i in &indices {
             if pins[i][axis].as_f64().is_none() {
-                let number = pins[i]["number"].as_str().unwrap_or("1");
+                let number = layout_slot(&pins[i], pins);
                 if !numbers.contains(&number) {
                     numbers.push(number);
                 }
@@ -4092,7 +4093,7 @@ fn distribute_rect_pins(pins: &[serde_json::Value], geoms: &mut [PinGeom]) {
             if pins[i][axis].as_f64().is_none() {
                 let slot = numbers
                     .iter()
-                    .position(|number| *number == pins[i]["number"].as_str().unwrap_or("1"))
+                    .position(|number| *number == layout_slot(&pins[i], pins))
                     .expect("omitted-coordinate pin owns a slot");
                 if vertical {
                     geoms[i].y = positions[slot];
@@ -4611,8 +4612,9 @@ async fn handle_create_symbol(
             && matches!(sym_glyph, Some(g) if g.is_triangular())
             && pins_val.iter().any(is_power_pin);
         // A hidden duplicate follows the supply it is stacked on.
-        let on_power_unit =
-            |pin: &serde_json::Value| is_power_pin(stack_host(pin, pins_val.iter()).unwrap_or(pin));
+        let on_power_unit = |pin: &serde_json::Value| {
+            is_power_pin(pin) || stack_host(pin, pins_val.iter()).is_some_and(is_power_pin)
+        };
         if sym_graphics.is_some() {
             if let Err(error) = validate_drawn_pin_coordinates(&pins_val, "pins") {
                 return Ok(error);

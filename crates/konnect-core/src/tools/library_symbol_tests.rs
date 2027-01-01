@@ -458,7 +458,7 @@ fn position(response: &serde_json::Value, number: &str) -> (u64, f64, f64) {
 }
 
 #[tokio::test]
-async fn glyphs_keep_a_hidden_duplicate_on_its_visible_supply() {
+async fn automatic_layouts_keep_a_hidden_duplicate_on_its_visible_supply() {
     let signals = |inputs: usize| {
         let mut pins: Vec<_> = (1..=inputs)
             .map(|n| pin(&n.to_string(), "input", json!({})))
@@ -482,15 +482,37 @@ async fn glyphs_keep_a_hidden_duplicate_on_its_visible_supply() {
         assert_eq!(at("9"), at("4"), "{response}");
         assert_ne!(at("9"), at("8"), "{response}");
     }
+    // A hidden supply named like a signal still gets the power unit.
+    let pins = json!([
+        supply("1", "input", "VREF", false),
+        pin("2", "output", json!({})),
+        supply("3", "power_in", "VREF", true),
+    ]);
+    let (response, _) = created(json!({"glyph": "buffer", "pins": pins})).await;
+    assert_eq!(position(&response, "3").0, 2, "{response}");
+    // A plain rectangle distributes pins without coordinates.
+    let pins = json!([
+        supply("1", "power_in", "VCC", false),
+        supply("2", "power_in", "GND", false),
+        supply("3", "passive", "GND", true),
+    ]);
+    let (response, _) = created(json!({"pins": pins})).await;
+    let at = |number: &str| position(&response, number);
+    assert_eq!(at("3"), at("2"), "{response}");
+    assert_ne!(at("3"), at("1"), "{response}");
     // A glyph has room for two supplies. A third used to land on the first.
-    let mut pins = signals(2);
-    pins.extend(["VCC", "GND", "VDDIO"].map(|name| {
-        let point = json!({"name": name, "y": name.len() as f64 * 2.54, "x": name.as_bytes()[1]});
-        pin(name, "power_in", point)
-    }));
-    let (response, _) = created(json!({"glyph": "and", "pins": pins})).await;
-    assert_eq!(response["units"][0]["body"], "rectangle", "{response}");
-    assert_ne!(position(&response, "VDDIO"), position(&response, "VCC"));
+    for names in [["VCC", "GND", "VDDIO"], ["~", "GND", "~"]] {
+        let mut pins = signals(2);
+        for (row, (number, name)) in ["8", "4", "5"].iter().zip(names).enumerate() {
+            let y = 7.62 + 2.54 * row as f64;
+            pins.push(pin(number, "power_in", json!({"name": name, "y": y})));
+        }
+        let (response, _) = created(json!({"glyph": "and", "pins": pins})).await;
+        assert_eq!(response["units"][0]["body"], "rectangle", "{response}");
+        for (one, other) in [("8", "4"), ("8", "5"), ("4", "5")] {
+            assert_ne!(position(&response, one), position(&response, other));
+        }
+    }
 }
 
 const ARGS: &str = include_str!("../../tests/fixtures/symbol_properties.args.json");
