@@ -4,6 +4,7 @@
 //! round-trip parsing.  Pin coordinate math still delegates to
 //! `konnect_sexp::geometry::transform_pin`.
 
+use super::sch_block_move::{move_block, Include, INCLUDE_VALUES};
 use super::sch_field_edit::{
     case_variant, current_values, library_value, plan_blocked, plan_field_edits,
     power_value_refusal, text_variable_references, FieldEditRequest,
@@ -239,16 +240,31 @@ pub fn tools() -> Vec<ToolDef> {
         ),
         tool!(
             "move_region",
-            "Move all symbol units whose origins are within a bounding box by a given offset. \
-             Does NOT adjust connected wires. Junction dots are re-judged once for the whole \
-             region where its pins moved, reported as junctions_pruned_count and \
-             junctions_added_count. No-connect flags travel with the pins they protect, \
+            "Move what is in a bounding box by a given offset. include \"symbols\" (default) moves \
+             only the symbol units, power symbols too, whose origins are in the box, each snapped \
+             to the 1.27mm grid. It does NOT adjust connected wires. Junction dots are re-judged \
+             once for the whole region where its pins moved, reported as junctions_pruned_count \
+             and junctions_added_count. No-connect flags travel with the pins they protect, \
              reported as no_connects_moved; the move is refused before writing when a pin \
-             cannot be followed one-to-one.",
+             cannot be followed one-to-one. include \"all\" moves everything in the box as one \
+             rigid block: symbols, wires, buses, junctions, labels, no-connects, sheets, rule \
+             areas and drawings, by exactly (dx, dy) without snapping, and reports items_moved \
+             per kind. It is refused with plan_blocked and writes nothing when a wire, bus, \
+             sheet or rule area crosses the edge of the box, when a block item touches an item \
+             that stays (before or after the move), when a rule area may gain or lose an item, \
+             or when some geometry on the sheet cannot be read. Text and images move when \
+             their anchor is in the box. Another drawing partly in the box stays and is listed \
+             in drawings_left.",
             json!({
                 "type": "object",
                 "properties": {
                     "schematic": { "type": "string" },
+                    "include": {
+                        "type": "string",
+                        "enum": INCLUDE_VALUES.map(|(name, _)| name),
+                        "default": INCLUDE_VALUES[0].0,
+                        "description": "'symbols' moves symbol units only; 'all' moves the whole block rigidly, or refuses."
+                    },
                     "x1": { "type": "number", "description": "Region bounding box min X" },
                     "y1": { "type": "number", "description": "Region bounding box min Y" },
                     "x2": { "type": "number", "description": "Region bounding box max X" },
@@ -4226,6 +4242,16 @@ async fn handle_move_region(
     args: &serde_json::Value,
     _ctx: &ToolContext,
 ) -> anyhow::Result<CallToolResult> {
+    match Include::parse(args) {
+        Ok(Include::All) => {
+            let args = args.clone();
+            let work =
+                crate::tools::blocking_work::spawn_tracked_blocking(move || move_block(&args));
+            return work.await?;
+        }
+        Ok(Include::Symbols) => {}
+        Err(error) => return Ok(error),
+    }
     let sch_path = get_path(args, "schematic")?;
     let x1 = match require_f64(args, "x1") {
         Ok(v) => v,

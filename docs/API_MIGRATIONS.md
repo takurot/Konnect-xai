@@ -33,6 +33,34 @@ Changed results:
 - Live placement keeps a text whose content is the word `hide`. Before, it took
   the word for KiCad's hidden flag and left the text out.
 
+## Unreleased: `move_region` moves a whole block (#37)
+
+`move_region` takes a new optional argument, `include`:
+
+- `"symbols"`, the default, is the behaviour of before. Calls without the
+  argument are unchanged.
+- `"all"` moves everything in the box by exactly `dx`, `dy`: symbols, wires,
+  buses, bus entries, junctions, no-connects, all label kinds, sheets, rule
+  areas and drawings, with their field text. Nothing is snapped to the grid.
+
+`"all"` never changes a connection. It returns `plan_blocked` with one reason
+per problem, and leaves the file as it was, when:
+
+- a wire, bus, bus entry, sheet or rule area crosses the edge of the box;
+- a block item touches an item that stays, where it is or where it would land;
+- a rule area may gain or lose an item;
+- the sheet has an item whose position, pins or kind cannot be read, or that is
+  already outside KiCad's coordinate range.
+
+To recover, change the box or the offset. There is no override.
+
+`dx` and `dy` must be multiples of 0.0001 mm and not both 0. Otherwise, or when
+an item would leave KiCad's coordinate range, the call is `invalid_argument`.
+
+The response adds `include`, `dx`, `dy`, `items_moved` (a count per item kind)
+and `drawings_left` (drawings only partly in the box, which stay). Text and
+images go by their anchor, because the file does not hold their size.
+
 ## Unreleased: silkscreen choice and back-side courtyards (#30)
 
 `create_footprint` takes `silkscreen`: `"outline"` (the default, drawn as
