@@ -95,7 +95,7 @@ fn pin_item_schema(type_desc: &str, require_xy: bool) -> serde_json::Value {
             "hide": {
                 "type": "boolean",
                 "default": false,
-                "description": "Hide this pin, such as a duplicate ground stacked on the visible one. A hidden pin connects where it sits, except 'power_in': KiCad also joins it to the global net named after the pin, without a wire."
+                "description": "Hide this pin, such as a duplicate ground stacked on the visible one: give both the same name and x/y, or neither x/y. A hidden pin connects where it sits, except 'power_in': KiCad also joins it to the global net named after the pin, without a wire."
             }
         },
         "required": required
@@ -4091,9 +4091,10 @@ fn distribute_rect_pins(pins: &[serde_json::Value], geoms: &mut [PinGeom]) {
         }
         for i in indices {
             if pins[i][axis].as_f64().is_none() {
+                let key = layout_slot(&pins[i], pins);
                 let slot = numbers
                     .iter()
-                    .position(|number| *number == layout_slot(&pins[i], pins))
+                    .position(|number| *number == key)
                     .expect("omitted-coordinate pin owns a slot");
                 if vertical {
                     geoms[i].y = positions[slot];

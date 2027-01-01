@@ -231,7 +231,8 @@ user `fields`. Set those on the placed part with `edit_schematic_component`.
 ### Hidden Pins
 
 Set `hide: true` on a pin to hide it, such as a duplicate ground. Give it the
-same name and position as the visible pin, which connects the two. A hidden
+same name, `x`, `y`, `angle` and `length` as the visible pin, which connects the
+two. With no `x` and `y` on either pin, `create_symbol` stacks them by name. A hidden
 `power_in` pin is different: KiCad also joins it to the global net named after
 the pin, without a wire. Use `passive` for a hidden duplicate unless you want
 that.
