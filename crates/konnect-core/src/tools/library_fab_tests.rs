@@ -241,6 +241,46 @@ async fn an_edit_sets_replaces_and_removes_each_clause() {
     assert!(response.as_object().unwrap().contains_key("fab_property"));
 }
 
+/// The corner radius an edit leaves, for pads the model cannot read or KiCad
+/// would read differently.
+#[tokio::test]
+async fn an_edit_of_an_odd_pad_leaves_the_corners_it_says() {
+    let corner = json!({"ratio": 0.3, "corners": ["top_left"]});
+    let mut wrong = Vec::new();
+    for (before, args, after) in [
+        // KiCad refuses the `chamfered_rect` token, so a corner edit mends it.
+        (
+            smd("chamfered_rect", " (chamfer_ratio 0.2) (chamfer top_left)"),
+            json!({"chamfer": corner}),
+            smd("roundrect", " (chamfer_ratio 0.3) (chamfer top_left)"),
+        ),
+        // KiCad keeps this ratio, which the model refuses.
+        (
+            smd(
+                "roundrect",
+                " (roundrect_rratio 0) (chamfer_ratio 0.7) (chamfer top_left)",
+            ),
+            json!({"shape": "roundrect"}),
+            smd("roundrect", " (roundrect_rratio 0.25)"),
+        ),
+        // KiCad ignores the ratio of a rect pad.
+        (
+            smd("rect", " (roundrect_rratio 0.4)"),
+            json!({"shape": "chamfered_rect", "chamfer": corner}),
+            smd(
+                "roundrect",
+                " (roundrect_rratio 0) (chamfer_ratio 0.3) (chamfer top_left)",
+            ),
+        ),
+    ] {
+        let (_, written) = edited(&before, args.clone()).await;
+        if written != format!("(footprint \"X\"\n  {after}\n)\n") {
+            wrong.push(format!("{before} {args} -> {written}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 #[tokio::test]
 async fn an_edit_reports_what_the_written_pad_holds() {
     let args = json!({

@@ -70,19 +70,19 @@ pub(crate) fn drill_schema(description: &str, clearable: bool) -> Value {
     json!({ "description": description, "anyOf": forms })
 }
 
-pub(crate) fn round_ratio_schema() -> Value {
+pub(crate) fn round_ratio_schema(chamfered_default: &str) -> Value {
     json!({
         "type": "number",
         "minimum": 0,
         "maximum": 0.5,
-        "description": "Corner radius over the pad's shorter side (0..0.5); roundrect and chamfered_rect pads only. A chamfered_rect pad has square corners (0) unless it is given."
+        "description": format!("Corner radius over the pad's shorter side (0..0.5); roundrect and chamfered_rect pads only. {chamfered_default}")
     })
 }
 
 pub(crate) fn chamfer_schema() -> Value {
     json!({
         "type": "object",
-        "description": "Cut corners of a chamfered_rect pad, in the pad's own frame.",
+        "description": "Cut corners in the pad's own frame. Needs shape chamfered_rect, and a new chamfered_rect pad needs it.",
         "properties": {
             "ratio": {
                 "type": "number",
@@ -135,7 +135,7 @@ pub(crate) fn paste_ratio_schema(clearable: bool) -> Value {
         "type": "number",
         "minimum": -MAX_PASTE_RATIO,
         "maximum": MAX_PASTE_RATIO,
-        "description": "Solder paste margin per side as a fraction of the pad's width and height, added to solder_paste_margin: -0.1 leaves 80% of each. A fraction, not a percentage."
+        "description": "Solder paste margin per side as a fraction of the pad's width and height, added to solder_paste_margin: -0.1 leaves 80% of each. A fraction, not a percentage. 0 is refused where KiCad drops it: in a new footprint, and in a file older than format 20240202."
     });
     clearable_schema(schema, clearable)
 }
@@ -164,7 +164,7 @@ pub(crate) fn pad_item_schema() -> Value {
                 "type": "number",
                 "description": "Pad rotation in degrees (default 0)"
             },
-            "roundrect_rratio": round_ratio_schema(),
+            "roundrect_rratio": round_ratio_schema("Without it a chamfered_rect pad's other corners are square."),
             "chamfer": chamfer_schema(),
             "fab_property": fab_property_schema(false),
             "solder_mask_margin": margin_schema("Solder mask opening past the copper edge in mm, overriding the footprint's and the board's; negative shrinks it, and 0 is refused (KiCad drops it from a new footprint)", false),

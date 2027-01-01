@@ -149,7 +149,7 @@ pub fn tools() -> Vec<ToolDef> {
                         "enum": AUTHORED_SHAPES,
                         "description": "New standard pad shape (optional). roundrect gets a valid default corner ratio when needed. chamfered_rect needs `chamfer` unless the pad already has one."
                     },
-                    "roundrect_rratio": round_ratio_schema(),
+                    "roundrect_rratio": round_ratio_schema("Without it a rounded pad keeps its ratio, also when it becomes chamfered_rect; pass 0 for square corners."),
                     "chamfer": chamfer_schema(),
                     "fab_property": fab_property_schema(true),
                     "solder_mask_margin": margin_schema("Solder mask opening past the copper edge in mm; negative shrinks it, null removes the pad's override", true),

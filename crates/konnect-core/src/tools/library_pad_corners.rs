@@ -64,6 +64,12 @@ impl PadPatch {
                 "the pad has no corner ratio; pass shape: \"roundrect\" as well",
             ));
         }
+        if (self.chamfer.is_some() || self.round_ratio.is_some())
+            && item(&pad, 3) == Some("chamfered_rect")
+        {
+            // KiCad refuses a footprint with this token.
+            pad = replace_item(&pad, 3, "roundrect").unwrap_or(pad);
+        }
         let held = held_spec(&pad);
         let (held_ratio, held_chamfer) = held
             .as_ref()
@@ -101,6 +107,10 @@ fn is_chamfered(pad_block: &str) -> bool {
             .any(|((start, end), _)| item(&pad_block[start..end], 1).is_some())
 }
 
+fn is_zero(ratio_clause: &str) -> bool {
+    item(ratio_clause, 1).and_then(|ratio| ratio.parse::<f64>().ok()) == Some(0.0)
+}
+
 /// Give the pad the shape the tools call `shape`, removing what only another
 /// shape has. A rounded pad keeps its corner ratio, except that one chamfered
 /// with square corners gets the default when it becomes a roundrect.
@@ -111,13 +121,12 @@ pub(super) fn set_pad_shape(pad_block: &str, shape: &str) -> Result<String, Call
         other => (other, None),
     };
     let chamfering = shape == "chamfered_rect";
-    let squared = !chamfering
-        && is_chamfered(pad_block)
-        && held_spec(pad_block).is_some_and(|spec| spec.shape.corner_cuts().0 == Some(0.0));
-    let keep_ratio = default_ratio.is_some()
-        && !squared
-        && (chamfering && is_rounded(pad_block)
-            || editable_child(pad_block, "roundrect_rratio", "shape")?.is_some());
+    let keep_ratio = match shape {
+        "chamfered_rect" => is_rounded(pad_block),
+        "roundrect" => editable_child(pad_block, "roundrect_rratio", "shape")?
+            .is_some_and(|clause| !(is_chamfered(pad_block) && is_zero(clause))),
+        _ => false,
+    };
     let mut pad = replace_item(pad_block, 3, token)
         .ok_or_else(|| invalid_library_argument("shape", "could not locate the pad shape token"))?;
     for head in SHAPE_SPECIFIC_CHILDREN {
