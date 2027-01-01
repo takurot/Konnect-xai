@@ -392,7 +392,12 @@ fn place<'a>(
             Layout::Single { .. } => middle.clone(),
             Layout::Bar(bar) => middle.clone().moved_to(bar.symbol_at()),
         };
-        let placing = only_pin(&stage.lib_id, &stage.pins)
+        let in_range = match &layout {
+            Layout::Bar(bar) => bar.check_range(),
+            Layout::Single { .. } => Ok(()),
+        };
+        let placing = in_range
+            .and_then(|()| only_pin(&stage.lib_id, &stage.pins))
             .and_then(|pin| Placing::on_pin(&stage.lib_id, pin, target));
         match placing {
             Ok(placing) => {
@@ -689,7 +694,7 @@ fn check_plan(embedded: &SexpNode, candidate: SexpNode, groups: &[Group]) -> any
         .map(|&(x, y)| schematic_point(x, y))
         .collect();
     let ends = |((x1, y1), (x2, y2)): Segment| (schematic_point(x1, y1), schematic_point(x2, y2));
-    let planned: BTreeSet<_> = groups
+    let planned: BTreeMap<_, _> = groups
         .iter()
         .flat_map(|group| group.wires.iter().cloned().zip(group.segments().map(ends)))
         .collect();
@@ -699,7 +704,7 @@ fn check_plan(embedded: &SexpNode, candidate: SexpNode, groups: &[Group]) -> any
             .any(|group| node.find_str("uuid") == Some(group.symbol.uuid.as_str())),
         Some("wire") => node
             .find_str("uuid")
-            .is_some_and(|uuid| planned.iter().any(|(new, _)| new == uuid)),
+            .is_some_and(|uuid| planned.contains_key(uuid)),
         Some("junction") => konnect_sexp::schematic::parse_at(node)
             .is_some_and(|(x, y, _)| junctions.contains(&schematic_point(x, y))),
         _ => false,
@@ -711,7 +716,7 @@ fn check_plan(embedded: &SexpNode, candidate: SexpNode, groups: &[Group]) -> any
         "the plan changed the sheet outside the new symbols, wires and junctions"
     );
     let added = SexpNode::List(added);
-    let drawn: BTreeSet<_> = extract_wires(&added)
+    let drawn: BTreeMap<_, _> = extract_wires(&added)
         .into_iter()
         .filter_map(|w| Some((w.uuid?, ends(((w.x1, w.y1), (w.x2, w.y2))))))
         .collect();

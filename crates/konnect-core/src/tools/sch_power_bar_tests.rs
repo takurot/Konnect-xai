@@ -245,6 +245,15 @@ async fn a_pin_a_few_microns_off_the_row_meets_the_bar() {
     );
 }
 
+/// 105.42 - 105.41 is a little over 0.01 in binary.
+#[tokio::test]
+async fn a_pin_exactly_at_the_depth_tolerance_is_on_the_row() {
+    let items = [resistor("R1", 101.6, 101.6), resistor("R2", 109.22, 101.61)];
+    let (_dir, path) = fixture(&sheet(&items));
+    let body = wrote(&path, rail("GND", &LOWER[..2])).await;
+    assert_eq!(kinds(&body), ["bar"], "{body}");
+}
+
 #[tokio::test]
 async fn stub_length_moves_the_bar() {
     let (_dir, path) = fixture(&sheet(&row(2, 7.62)));
@@ -415,8 +424,18 @@ async fn a_wire_of_a_requested_pin_blocks_the_bar_only_along_it() {
             vec!["bar"],
         ),
         (
+            "at a small angle to the stub",
+            wire(101.6, 105.41, 102.1, 107.95, "w-1"),
+            vec!["bar"],
+        ),
+        (
             "along the stub",
             wire(101.6, 105.41, 101.6, 115.57, "w-1"),
+            vec!["single", "single"],
+        ),
+        (
+            "a short way along the stub",
+            wire(101.6, 105.41, 101.6, 105.43, "w-1"),
             vec!["single", "single"],
         ),
     ] {
@@ -489,6 +508,25 @@ async fn a_conflict_on_the_rail_itself_blames_the_whole_bar() {
     let (body, failures) = refused(&path, args, "would_join_nets").await;
     let both = failing(&[(0, "would_join_nets"), (1, "would_join_nets")]);
     assert_eq!(failures, both, "{body}");
+}
+
+/// `Dev:WIDE` has two pins facing down 7.62 mm apart. Placed here, pin 2 is
+/// past KiCad's coordinate limit, and so would be its stub.
+#[tokio::test]
+async fn a_bar_that_leaves_the_coordinate_range_is_refused() {
+    const WIDE: &str = "\t\t(symbol \"Dev:WIDE\"\n\
+         \t\t\t(property \"Reference\" \"U\" (at 0 0 0))\n\
+         \t\t\t(property \"Value\" \"WIDE\" (at 0 0 0))\n\
+         \t\t\t(symbol \"WIDE_1_1\"\n\
+         \t\t\t\t(pin passive line (at 0 -3.81 90) (length 1.27) (name \"A\") (number \"1\"))\n\
+         \t\t\t\t(pin passive line (at 7.62 -3.81 90) (length 1.27) (name \"B\") (number \"2\"))\n\
+         \t\t\t)\n\t\t)\n";
+    let items = [part("Dev:WIDE", "U1", "WIDE", 151841.58, 101.6)];
+    let (_dir, path) = fixture(&super::role_tests::sheet_with(WIDE, &items));
+    let args = rail("GND", &[("U1", "1"), ("U1", "2")]);
+    let (body, failures) = refused(&path, args, "plan_blocked").await;
+    assert_eq!(failures.len(), 2, "{body}");
+    assert!(body.to_string().contains("range"), "{body}");
 }
 
 // ─── 7, 7a: calling again ────────────────────────────────────────────────────
