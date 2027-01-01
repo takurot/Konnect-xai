@@ -722,6 +722,10 @@ fn backticked_tool_names_in_prose_exist_in_the_registry() {
         "fiducial_global",
         "fiducial_local",
         "press_fit",
+        // Footprint text arguments.
+        "height_mm",
+        "width_mm",
+        "thickness_mm",
         // `create_footprint` response key.
         "courtyard_layers",
         // Structured MCP error discriminant, not a callable tool.

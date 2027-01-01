@@ -128,13 +128,16 @@ pub fn is_canonical_name(name: &str) -> bool {
     if FIXED_NAMES.contains(&name) {
         return true;
     }
+    // `parse` alone also takes a leading `+` and leading zeros.
+    let ordinal_up_to = |n: &str, max: u32| {
+        n.starts_with(|first: char| matches!(first, '1'..='9'))
+            && n.parse::<u32>().is_ok_and(|n| n <= max)
+    };
     if let Some(n) = name.strip_prefix("In").and_then(|s| s.strip_suffix(".Cu")) {
-        return matches!(n.parse::<u32>(), Ok(n) if (1..=MAX_INNER_COPPER).contains(&n))
-            && !n.starts_with('0');
+        return ordinal_up_to(n, MAX_INNER_COPPER);
     }
     if let Some(n) = name.strip_prefix("User.") {
-        return matches!(n.parse::<u32>(), Ok(n) if (1..=MAX_USER).contains(&n))
-            && !n.starts_with('0');
+        return ordinal_up_to(n, MAX_USER);
     }
     false
 }
@@ -415,7 +418,9 @@ mod tests {
     #[test]
     fn out_of_range_and_padded_ordinals_are_rejected() {
         // KiCad stops at In30.Cu / User.45, and does not zero-pad.
-        for name in ["In31.Cu", "User.46", "In01.Cu", "User.01", "In.Cu", "User."] {
+        for name in [
+            "In31.Cu", "User.46", "In01.Cu", "User.01", "In.Cu", "User.", "In+1.Cu", "User.+1",
+        ] {
             assert!(!is_canonical_name(name), "{name} should not be canonical");
         }
     }

@@ -524,6 +524,14 @@ fn the_drill_schema_accepts_what_the_handlers_accept() {
 /// Each pad's header and modelled clauses as raw tokens, numbers in nm, keyed
 /// by number and position. It does not go through `PadSpec`.
 pub(super) fn pad_clauses(source: &str) -> Vec<(String, String)> {
+    item_clauses(source, |item| item.head() == Some("pad"))
+}
+
+/// The clauses of the footprint children that `selected` picks.
+pub(super) fn item_clauses(
+    source: &str,
+    selected: impl Fn(&SexpNode) -> bool,
+) -> Vec<(String, String)> {
     fn tokens(node: &SexpNode, out: &mut Vec<String>) {
         match node.children() {
             Some(children) => {
@@ -540,15 +548,17 @@ pub(super) fn pad_clauses(source: &str) -> Vec<(String, String)> {
             }
         }
     }
-    let mut pads: Vec<_> = parse_sexp(source)
+    let root = parse_sexp(source).unwrap();
+    let mut items: Vec<_> = root
+        .children()
         .unwrap()
-        .find_all("pad")
-        .into_iter()
-        .map(|pad| {
+        .iter()
+        .filter(|item| selected(item))
+        .map(|item| {
             let mut clauses = Vec::new();
-            for child in pad.children().unwrap() {
+            for child in item.children().unwrap() {
                 match child.head() {
-                    // KiCad adds these to every pad it saves.
+                    // KiCad adds these to what it saves.
                     Some("uuid" | "remove_unused_layers") => {}
                     // A set: KiCad writes the names in its own order.
                     Some("layers") => {
@@ -560,12 +570,12 @@ pub(super) fn pad_clauses(source: &str) -> Vec<(String, String)> {
                     _ => tokens(child, &mut clauses),
                 }
             }
-            let owner = format!("{:?} {:?}", pad.get(1), pad.find("at"));
+            let owner = format!("{:?} {:?}", item.get(1), item.find("at"));
             (owner, clauses.join(" "))
         })
         .collect();
-    pads.sort();
-    pads
+    items.sort();
+    items
 }
 
 /// The file headless KiCad 10.0.8 wrote from this tool's output
