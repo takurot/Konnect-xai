@@ -188,6 +188,11 @@ async fn areas_already_on_the_board_are_compared_by_meaning() {
         assert_eq!(result["uuid"], "aa-1", "{layers}");
         assert_eq!(result["already_present"], true);
     }
+    // Another tool may repeat the first vertex to close the outline.
+    let closed = "(polygon (pts (xy 0 0) (xy 5 0) (xy 5 5) (xy 0 0)))";
+    let (_dir, path) = board(&old("F&B.Cu", closed));
+    let args = json!({ "layers": ["F.Cu", "B.Cu"], "points": square, "disallow": ["tracks"] });
+    assert_eq!(ok(add(&path, args, &ctx).await)["already_present"], true);
     for outline in [
         "(polygon (pts (arc (start 0 0) (mid 2 -1) (end 5 0)) (xy 5 5)))".to_string(),
         format!("{points} {points}"),

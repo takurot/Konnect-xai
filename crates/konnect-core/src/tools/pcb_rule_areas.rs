@@ -336,14 +336,19 @@ fn requested_outline(args: &Value) -> Result<Vec<Vertex>, CallToolResult> {
 }
 
 fn canonical_outline(outline: &[Vertex]) -> Vec<Vertex> {
+    let mut outline = outline.to_vec();
+    outline.dedup();
+    if outline.len() > 1 && outline.first() == outline.last() {
+        outline.pop();
+    }
     let from_lowest = |points: Vec<Vertex>| {
         let lowest = (0..points.len()).min_by_key(|&index| points[index]);
         let mut points = points;
         points.rotate_left(lowest.unwrap_or(0));
         points
     };
-    let forward = from_lowest(outline.to_vec());
-    let backward = from_lowest(outline.iter().rev().copied().collect());
+    let forward = from_lowest(outline.clone());
+    let backward = from_lowest(outline.into_iter().rev().collect());
     forward.min(backward)
 }
 
@@ -451,7 +456,7 @@ fn with_area(board: &BoardText, area: &RuleArea) -> Result<(String, Present), St
     let record = after.zones().pop();
     match record {
         Some(record) if unchanged && as_requested => Ok((
-            updated.clone(),
+            updated,
             Present {
                 record,
                 already: false,

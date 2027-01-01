@@ -657,6 +657,8 @@ fn backticked_tool_names_in_prose_exist_in_the_registry() {
     // Identifiers the prose uses that are not tools: meta-tools, config keys,
     // KiCad's own vocabulary, and file/format names.
     const NOT_TOOLS: &[&str] = &[
+        "copper_pour",
+        "refill_needed",
         "load_toolset",
         "unload_toolset",
         "list_toolboxes",
