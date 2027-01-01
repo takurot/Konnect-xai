@@ -242,7 +242,17 @@ Optional but recommended:
 Each pad may also set:
 
 - `rotation` in degrees; omit it for `0`.
-- `roundrect_rratio` from `0` through `0.5` when `shape="roundrect"`.
+- `roundrect_rratio` from `0` through `0.5` when `shape` is `"roundrect"` or
+  `"chamfered_rect"`.
+- `chamfer: {ratio, corners}`, required by `shape="chamfered_rect"`. `ratio` is
+  the cut over the shorter side, up to `0.5`; `corners` lists `top_left`,
+  `top_right`, `bottom_left`, `bottom_right`.
+- `fab_property`: `castellated` for plated edge pads, `heatsink` for an exposed
+  paddle, `testpoint`, `bga`, `fiducial_global`, `fiducial_local`, `mechanical`
+  or `press_fit`. KiCad's DRC warns when it does not suit the pad type.
+- `solder_mask_margin` and `solder_paste_margin` in mm, and
+  `solder_paste_ratio` as a fraction (`-0.1`, not `-10`). Negative shrinks the
+  opening. Omit them to follow the footprint and board settings.
 - `drill` on a `thru_hole` or `np_thru_hole` pad, in mm: a number for a round
   hole, or `{shape: "oval", width, height}` for a slot, or
   `{shape: "circle", diameter}`. Either object takes `offset: {x, y}`, the
@@ -250,6 +260,10 @@ Each pad may also set:
   pad stay the hole centre. An oval hole must fit in the pad.
 - `layers` using only canonical pad layers: `F.Cu`, `B.Cu`, `F.Paste`, `B.Paste`,
   `F.Mask`, `B.Mask`, `*.Cu`, and `*.Mask`.
+
+KiCad's live API cannot carry `fab_property`, the margins or `zone_connect`, so
+placing such a footprint on an open board is refused. Close the PCB editor and
+place it then.
 
 ```text
 create_footprint(
@@ -369,6 +383,10 @@ set_footprint_metadata(
   whatever its shape. Both keep an existing offset unless the object gives
   one; `offset: null` removes it. An `smd` or `connect` pad is refused; change
   a pad's type in KiCad's footprint editor.
+- `edit_footprint_pad` takes the chamfer, `fab_property` and margin arguments
+  above. `null` removes `fab_property` or a margin. Use `shape="rect"` or
+  `"roundrect"` to remove a chamfer. A margin of `0` needs a footprint file of
+  format 20240202 or newer, such as one KiCad 10 saved.
 
 ### Existing Footprint 3D Models
 

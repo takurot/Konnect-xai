@@ -109,6 +109,35 @@ impl PadShape {
             Self::ChamferedRect { .. } => "chamfered_rect",
         }
     }
+
+    /// The shape as the tools name it: KiCad has no token of its own for a
+    /// chamfered pad and writes it as `roundrect`.
+    pub(crate) fn json_name(&self) -> &'static str {
+        match self {
+            Self::RoundRect {
+                chamfer: Some(Chamfer {
+                    corners: Some(_), ..
+                }),
+                ..
+            } => "chamfered_rect",
+            other => other.token(),
+        }
+    }
+
+    /// The `roundrect_rratio` and chamfer of a shape that can have them.
+    pub(crate) fn corner_cuts(&self) -> (Option<f64>, Option<&Chamfer>) {
+        match self {
+            Self::RoundRect {
+                round_ratio,
+                chamfer,
+            } => (*round_ratio, chamfer.as_ref()),
+            Self::ChamferedRect {
+                round_ratio,
+                chamfer,
+            } => (*round_ratio, Some(chamfer)),
+            _ => (None, None),
+        }
+    }
 }
 
 /// `ratio` is in `0..=0.5`, or `None` when the pad has no `chamfer_ratio`
@@ -159,8 +188,8 @@ pub(crate) enum PadFabProperty {
 }
 
 /// `(property, json_name, kicad_token)`. Headless KiCad 10.0.8 keeps every
-/// token on a `thru_hole` pad (`pad_fab_properties_kicad10.kicad_mod`); they
-/// are read, never written, until P3 measures the other pad types.
+/// token on every pad type; its DRC warns about an unusual pairing, such as
+/// `castellated` on a pad that is not `thru_hole`.
 pub(crate) const PAD_FAB_PROPERTIES: &[(PadFabProperty, &str, &str)] = &[
     (PadFabProperty::Bga, "bga", "pad_prop_bga"),
     (
@@ -261,10 +290,19 @@ impl PadKind {
 }
 
 impl PadFabProperty {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "issue #30 P3 writes the fabrication property")
-    )]
+    pub(crate) fn json_name(self) -> &'static str {
+        match self {
+            Self::Bga => "bga",
+            Self::FiducialGlobal => "fiducial_global",
+            Self::FiducialLocal => "fiducial_local",
+            Self::Testpoint => "testpoint",
+            Self::Heatsink => "heatsink",
+            Self::Castellated => "castellated",
+            Self::Mechanical => "mechanical",
+            Self::PressFit => "press_fit",
+        }
+    }
+
     pub(crate) fn token(self) -> &'static str {
         match self {
             Self::Bga => "pad_prop_bga",
@@ -437,26 +475,16 @@ impl PadSpec {
     /// The typed IPC payload for this pad. `unmodelled` is what `from_sexp`
     /// returned with it; every such clause but `uuid` and `tstamp` is refused.
     pub(crate) fn to_ipc(&self, unmodelled: &[Unmodelled]) -> Result<IpcPadDefinition, PadRefusal> {
-        let (round_ratio, chamfer) = match &self.shape {
-            PadShape::Trapezoid | PadShape::Custom => {
-                return Err(PadRefusal::new(
-                    "shape",
-                    format!(
-                        "pad shape '{}' is not supported by typed IPC footprint rebuild",
-                        self.shape.token()
-                    ),
-                ))
-            }
-            PadShape::Circle | PadShape::Rect | PadShape::Oval => (None, None),
-            PadShape::RoundRect {
-                round_ratio,
-                chamfer,
-            } => (*round_ratio, chamfer.as_ref()),
-            PadShape::ChamferedRect {
-                round_ratio,
-                chamfer,
-            } => (*round_ratio, Some(chamfer)),
-        };
+        if matches!(self.shape, PadShape::Trapezoid | PadShape::Custom) {
+            return Err(PadRefusal::new(
+                "shape",
+                format!(
+                    "pad shape '{}' is not supported by typed IPC footprint rebuild",
+                    self.shape.token()
+                ),
+            ));
+        }
+        let (round_ratio, chamfer) = self.shape.corner_cuts();
         if let Some(head) = self.first_live_unsupported(unmodelled) {
             return Err(live_refusal(head));
         }
@@ -540,11 +568,31 @@ pub(crate) fn ipc_pad_definitions(source: &str) -> anyhow::Result<Vec<IpcPadDefi
     konnect_sexp::parse_sexp(source)?
         .find_all("pad")
         .into_iter()
-        .map(|pad| {
-            let (spec, unmodelled) = PadSpec::from_sexp(pad)?;
-            Ok(spec.to_ipc(&unmodelled)?)
-        })
+        .map(ipc_pad_definition)
         .collect()
+}
+
+/// As [`ipc_pad_definitions`], for one pad, which a refusal names.
+pub(crate) fn ipc_pad_definition(pad: &SexpNode) -> anyhow::Result<IpcPadDefinition> {
+    PadSpec::from_sexp(pad)
+        .and_then(|(spec, unmodelled)| spec.to_ipc(&unmodelled))
+        .map_err(|refusal| {
+            let number = pad.get(1).and_then(SexpNode::as_str).unwrap_or_default();
+            anyhow::anyhow!("pad '{number}': {refusal}")
+        })
+}
+
+/// A saved pad as `get_footprint_info` reports it; `null` is a clause the pad
+/// does not have. `get_component_pads` takes `geometry` alone: its live answer
+/// has the same keys, and KiCad's API cannot fill the others.
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct SavedPad {
+    #[serde(flatten)]
+    pub(crate) geometry: IpcPad,
+    fab_property: Option<&'static str>,
+    solder_mask_margin: Option<f64>,
+    solder_paste_margin: Option<f64>,
+    solder_paste_ratio: Option<f64>,
 }
 
 /// A saved pad in the typed shape the live pad reader returns. `x`, `y` and
@@ -556,23 +604,10 @@ pub(crate) fn saved_pad_info(
     y: f64,
     rotation_deg: f64,
     net: String,
-) -> Result<IpcPad, PadRefusal> {
+) -> Result<SavedPad, PadRefusal> {
     let (spec, _) = PadSpec::from_sexp(pad)?;
-    let (shape, round_ratio, chamfer) = match &spec.shape {
-        PadShape::RoundRect {
-            round_ratio,
-            chamfer: Some(chamfer),
-        } if chamfer.corners.is_some() => ("chamfered_rect", *round_ratio, Some(chamfer)),
-        PadShape::RoundRect {
-            round_ratio,
-            chamfer,
-        } => ("roundrect", *round_ratio, chamfer.as_ref()),
-        PadShape::ChamferedRect {
-            round_ratio,
-            chamfer,
-        } => ("chamfered_rect", *round_ratio, Some(chamfer)),
-        other => (other.token(), None, None),
-    };
+    let shape = spec.shape.json_name();
+    let (round_ratio, chamfer) = spec.shape.corner_cuts();
     let size = IpcVector2 {
         x: nm_to_mm(spec.size_nm.0),
         y: nm_to_mm(spec.size_nm.1),
@@ -616,7 +651,7 @@ pub(crate) fn saved_pad_info(
             end_layer: None,
         }
     });
-    Ok(IpcPad {
+    let geometry = IpcPad {
         uuid: pad
             .find_str("uuid")
             .filter(|uuid| !uuid.is_empty())
@@ -638,6 +673,13 @@ pub(crate) fn saved_pad_info(
         drill,
         copper_layers,
         layers: spec.layers,
+    };
+    Ok(SavedPad {
+        geometry,
+        fab_property: spec.fab_property.map(PadFabProperty::json_name),
+        solder_mask_margin: spec.margins.solder_mask_nm.map(nm_to_mm),
+        solder_paste_margin: spec.margins.solder_paste_nm.map(nm_to_mm),
+        solder_paste_ratio: spec.margins.solder_paste_ratio,
     })
 }
 
@@ -655,7 +697,10 @@ fn live_refusal(head: &str) -> PadRefusal {
 #[path = "pad_spec_args.rs"]
 mod args;
 pub(crate) use args::{
-    dimension_arg, drill_schema, length_arg, pad_item_schema, DrillArg, OffsetArg, AUTHORED_SHAPES,
+    chamfer_arg, chamfer_schema, dimension_arg, drill_schema, fab_property_arg,
+    fab_property_schema, length_arg, margin_schema, pad_item_schema, paste_ratio_arg,
+    paste_ratio_schema, ratio_clause, round_ratio_arg, round_ratio_schema, DrillArg, OffsetArg,
+    AUTHORED_SHAPES,
 };
 
 #[path = "pad_spec_clauses.rs"]

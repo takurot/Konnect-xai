@@ -81,7 +81,9 @@ fn every_committed_footprint_pad_places_or_is_refused_on_a_clause_live_cannot_ca
     );
     assert_eq!(
         refused,
-        BTreeSet::from(["property", "shape", "zone_connect"].map(String::from)),
+        BTreeSet::from(
+            ["property", "shape", "solder_mask_margin", "zone_connect"].map(String::from)
+        ),
     );
 }
 

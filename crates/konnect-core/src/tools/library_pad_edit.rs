@@ -9,22 +9,10 @@ use konnect_schematic_editor::types::fmt_f64;
 use konnect_sexp::writer::{apply_edits, find_balanced_block, SexpEdit};
 
 use crate::tools::pad_spec::{
-    dimension_arg, length_arg, read_drill, Drill, DrillArg, Hole, OffsetArg, PadSpec,
-    PadZoneConnect, AUTHORED_SHAPES, PAD_CHILD_ORDER,
+    chamfer_arg, dimension_arg, fab_property_arg, length_arg, paste_ratio_arg, read_drill,
+    round_ratio_arg, Chamfer, Drill, DrillArg, Hole, OffsetArg, PadFabProperty, PadMargins,
+    PadSpec, PadZoneConnect, AUTHORED_SHAPES, PAD_CHILD_ORDER,
 };
-
-/// Children a shape change removes because they only mean something for
-/// another shape.
-const SHAPE_SPECIFIC_CHILDREN: &[&str] = &[
-    "roundrect_rratio",
-    "chamfer_ratio",
-    "chamfer",
-    "rect_delta",
-    "options",
-    "primitives",
-];
-
-const DEFAULT_ROUNDRECT_RATIO: &str = "(roundrect_rratio 0.25)";
 
 pub(super) fn set_pad_zone_connect(
     pad_block: &str,
@@ -209,6 +197,10 @@ fn insertion(pad_block: &str, head: &str, clause: &str, children: &[PadChild<'_>
     SexpEdit::insert(pad_block.trim_end().len() - 1, format!(" {clause}"))
 }
 
+#[path = "library_pad_corners.rs"]
+mod corners;
+use corners::set_pad_shape;
+
 /// The pad changes one `edit_footprint_pad` call asks for. An absent field
 /// leaves that part of the pad alone.
 #[derive(Debug, Default)]
@@ -220,12 +212,20 @@ pub(super) struct PadPatch {
     width_nm: Option<i64>,
     height_nm: Option<i64>,
     drill: Option<DrillArg>,
+    round_ratio: Option<f64>,
+    chamfer: Option<Chamfer>,
+    /// `Some(None)` removes the clause, as it does for each margin.
+    fab_property: Option<Option<PadFabProperty>>,
+    solder_mask_nm: Option<Option<i64>>,
+    solder_paste_nm: Option<Option<i64>>,
+    solder_paste_ratio: Option<Option<f64>>,
     zone_connect: Option<PadZoneConnect>,
 }
 
 impl PadPatch {
-    /// An explicit `null` means absent, except for `zone_connect`, whose
-    /// schema gives it no such meaning.
+    /// An explicit `null` removes the fabrication property or a margin, and is
+    /// refused for `zone_connect`, `chamfer` and `roundrect_rratio`, whose
+    /// schemas give it no meaning. For the others it means absent.
     pub(super) fn from_args(args: &serde_json::Value) -> Result<Self, CallToolResult> {
         type Parse<T> = fn(&serde_json::Value, &str) -> Result<T, CallToolResult>;
         fn present<T>(
@@ -236,7 +236,25 @@ impl PadPatch {
             let value = args.get(field).filter(|value| !value.is_null());
             value.map(|value| parse(value, field)).transpose()
         }
-        Ok(Self {
+        fn given<T>(
+            args: &serde_json::Value,
+            field: &str,
+            parse: Parse<T>,
+        ) -> Result<Option<T>, CallToolResult> {
+            let value = args.get(field);
+            value.map(|value| parse(value, field)).transpose()
+        }
+        fn clearable<T>(
+            args: &serde_json::Value,
+            field: &str,
+            parse: Parse<T>,
+        ) -> Result<Option<Option<T>>, CallToolResult> {
+            match args.get(field) {
+                Some(serde_json::Value::Null) => Ok(Some(None)),
+                _ => Ok(given(args, field, parse)?.map(Some)),
+            }
+        }
+        let patch = Self {
             number: present(args, "new_number", |value, field| {
                 text_arg(value, field).map(str::to_string)
             })?,
@@ -246,11 +264,37 @@ impl PadPatch {
             width_nm: present(args, "width", dimension_arg)?,
             height_nm: present(args, "height", dimension_arg)?,
             drill: present(args, "drill", DrillArg::parse)?,
-            zone_connect: args
-                .get("zone_connect")
-                .map(|value| zone_connect_arg(value, "zone_connect"))
-                .transpose()?,
-        })
+            round_ratio: given(args, "roundrect_rratio", round_ratio_arg)?,
+            chamfer: given(args, "chamfer", chamfer_arg)?,
+            fab_property: clearable(args, "fab_property", fab_property_arg)?,
+            solder_mask_nm: clearable(args, "solder_mask_margin", length_arg)?,
+            solder_paste_nm: clearable(args, "solder_paste_margin", length_arg)?,
+            solder_paste_ratio: clearable(args, "solder_paste_ratio", paste_ratio_arg)?,
+            zone_connect: given(args, "zone_connect", zone_connect_arg)?,
+        };
+        patch.refuse_corners_on_another_shape()?;
+        Ok(patch)
+    }
+
+    /// Refuse what KiCad would drop from a footprint of this file format.
+    pub(super) fn refuse_dropped_by(
+        &self,
+        footprint: &konnect_sexp::SexpNode,
+    ) -> Result<(), CallToolResult> {
+        let format = footprint
+            .find("version")
+            .and_then(|version| version.get_f64(1));
+        self.margins()
+            .refuse_dropped_zero(format, |field| field.to_string())
+    }
+
+    /// The margins the patch sets; one it removes or leaves alone is `None`.
+    fn margins(&self) -> PadMargins {
+        PadMargins {
+            solder_mask_nm: self.solder_mask_nm.flatten(),
+            solder_paste_nm: self.solder_paste_nm.flatten(),
+            solder_paste_ratio: self.solder_paste_ratio.flatten(),
+        }
     }
 
     pub(super) fn apply(&self, pad_block: &str) -> Result<String, CallToolResult> {
@@ -269,6 +313,7 @@ impl PadPatch {
         if let Some(shape) = self.shape {
             pad = set_pad_shape(&pad, shape)?;
         }
+        pad = self.set_corners(pad)?;
         pad = set_child_values(&pad, "at", [("x", self.x_nm), ("y", self.y_nm)])?;
         pad = set_child_values(
             &pad,
@@ -280,10 +325,40 @@ impl PadPatch {
             Some(DrillArg::Diameter(diameter_nm)) => set_round_drill(&pad, diameter_nm)?,
             Some(DrillArg::Shaped { hole, offset }) => set_hole(&pad, hole, offset)?,
         };
+        pad = self.set_fabrication(pad)?;
         match self.zone_connect {
             None => Ok(pad),
             Some(zone_connect) => set_pad_zone_connect(&pad, zone_connect),
         }
+    }
+
+    /// Set or remove the fabrication property and the margins. A clause that
+    /// already holds the value keeps its bytes.
+    fn set_fabrication(&self, mut pad: String) -> Result<String, CallToolResult> {
+        let held = held_spec(&pad);
+        let holds = |same: &dyn Fn(&PadSpec) -> bool| held.as_ref().is_some_and(same);
+        if let Some(property) = self
+            .fab_property
+            .filter(|property| !holds(&|held| held.fab_property == *property))
+        {
+            let clause = property.map(PadFabProperty::clause);
+            pad = set_pad_child(&pad, "property", clause.as_deref(), "fab_property")?;
+        }
+        let wanted = self.margins();
+        let changed = [
+            self.solder_mask_nm
+                .is_some_and(|nm| !holds(&|held| held.margins.solder_mask_nm == nm)),
+            self.solder_paste_nm
+                .is_some_and(|nm| !holds(&|held| held.margins.solder_paste_nm == nm)),
+            self.solder_paste_ratio
+                .is_some_and(|ratio| !holds(&|held| held.margins.solder_paste_ratio == ratio)),
+        ];
+        for ((head, field, clause), changed) in wanted.clauses().into_iter().zip(changed) {
+            if changed {
+                pad = set_pad_child(&pad, head, clause.as_deref(), field)?;
+            }
+        }
+        Ok(pad)
     }
 
     /// Read an edited pad back and hold it to this patch, before anything is
@@ -329,17 +404,42 @@ impl PadPatch {
             };
             drill.hole != Some(wanted.hole()) || offset_differs
         });
+        let (round_ratio, chamfer) = spec.shape.corner_cuts();
         [
             (
                 "new_number",
                 differs(&self.number.as_deref(), spec.number.as_str()),
             ),
-            ("shape", differs(&self.shape, spec.shape.token())),
+            ("shape", differs(&self.shape, spec.shape.json_name())),
             ("x", differs(&self.x_nm, spec.at.x_nm)),
             ("y", differs(&self.y_nm, spec.at.y_nm)),
             ("width", differs(&self.width_nm, spec.size_nm.0)),
             ("height", differs(&self.height_nm, spec.size_nm.1)),
             ("drill", drill_differs),
+            (
+                "roundrect_rratio",
+                self.round_ratio.is_some() && self.round_ratio != round_ratio,
+            ),
+            (
+                "chamfer",
+                self.chamfer.is_some() && self.chamfer.as_ref() != chamfer,
+            ),
+            (
+                "fab_property",
+                differs(&self.fab_property, spec.fab_property),
+            ),
+            (
+                "solder_mask_margin",
+                differs(&self.solder_mask_nm, spec.margins.solder_mask_nm),
+            ),
+            (
+                "solder_paste_margin",
+                differs(&self.solder_paste_nm, spec.margins.solder_paste_nm),
+            ),
+            (
+                "solder_paste_ratio",
+                differs(&self.solder_paste_ratio, spec.margins.solder_paste_ratio),
+            ),
             (
                 "zone_connect",
                 differs(&self.zone_connect, spec.zone_connect),
@@ -381,18 +481,44 @@ impl PadPatch {
             }
         };
         let mut report = Vec::new();
-        if self.shape.is_some() {
-            report.push(("shape", agreed(&|pad| pad.shape.token().into())));
-        }
-        if self.drill.is_some() {
-            report.push(("drill", agreed(&|pad| pad.drill.map(Drill::to_json).into())));
-        }
-        if self.zone_connect.is_some() {
-            report.push((
-                "zone_connect",
-                agreed(&|pad| pad.zone_connect.as_str().into()),
-            ));
-        }
+        let mut add = |given: bool, field, read: &dyn Fn(&PadSpec) -> serde_json::Value| {
+            if given {
+                report.push((field, agreed(read)));
+            }
+        };
+        add(self.shape.is_some(), "shape", &|pad| {
+            pad.shape.json_name().into()
+        });
+        add(self.round_ratio.is_some(), "roundrect_rratio", &|pad| {
+            pad.shape.corner_cuts().0.into()
+        });
+        add(self.chamfer.is_some(), "chamfer", &|pad| {
+            pad.shape.corner_cuts().1.map(Chamfer::to_json).into()
+        });
+        add(self.drill.is_some(), "drill", &|pad| {
+            pad.drill.map(Drill::to_json).into()
+        });
+        add(self.fab_property.is_some(), "fab_property", &|pad| {
+            pad.fab_property.map(PadFabProperty::json_name).into()
+        });
+        add(
+            self.solder_mask_nm.is_some(),
+            "solder_mask_margin",
+            &|pad| pad.margins.solder_mask_nm.map(nm_to_mm).into(),
+        );
+        add(
+            self.solder_paste_nm.is_some(),
+            "solder_paste_margin",
+            &|pad| pad.margins.solder_paste_nm.map(nm_to_mm).into(),
+        );
+        add(
+            self.solder_paste_ratio.is_some(),
+            "solder_paste_ratio",
+            &|pad| pad.margins.solder_paste_ratio.into(),
+        );
+        add(self.zone_connect.is_some(), "zone_connect", &|pad| {
+            pad.zone_connect.as_str().into()
+        });
         report
     }
 }
@@ -413,7 +539,8 @@ fn shape_arg(value: &serde_json::Value, field: &str) -> Result<&'static str, Cal
             invalid_library_argument(
                 field,
                 format!(
-                    "unsupported standard shape '{shape}'; expected circle, rect, oval, or roundrect"
+                    "unsupported standard shape '{shape}'; expected one of {}",
+                    AUTHORED_SHAPES.join(", ")
                 ),
             )
         })
@@ -434,25 +561,11 @@ fn zone_connect_arg(
     })
 }
 
-fn set_pad_shape(pad_block: &str, shape: &str) -> Result<String, CallToolResult> {
-    let mut pad = replace_item(pad_block, 3, shape)
-        .ok_or_else(|| invalid_library_argument("shape", "could not locate the pad shape token"))?;
-    let keep_ratio =
-        shape == "roundrect" && editable_child(&pad, "roundrect_rratio", "shape")?.is_some();
-    for head in SHAPE_SPECIFIC_CHILDREN {
-        if !(keep_ratio && *head == "roundrect_rratio") {
-            pad = set_pad_child(&pad, head, None, "shape")?;
-        }
-    }
-    if shape == "roundrect" && !keep_ratio {
-        pad = set_pad_child(
-            &pad,
-            "roundrect_rratio",
-            Some(DEFAULT_ROUNDRECT_RATIO),
-            "shape",
-        )?;
-    }
-    Ok(pad)
+/// The pad as the model reads it, or `None` when it cannot; `read_back` then
+/// refuses the edit unless the edit repairs the pad.
+fn held_spec(pad_block: &str) -> Option<PadSpec> {
+    let node = konnect_sexp::parse_sexp(pad_block).ok()?;
+    Some(PadSpec::from_sexp(&node).ok()?.0)
 }
 
 /// Replace the first two numbers of the pad's `head` child with the present
