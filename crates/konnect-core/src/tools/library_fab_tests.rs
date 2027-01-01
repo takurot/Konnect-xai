@@ -326,6 +326,11 @@ async fn an_edit_that_cannot_hold_is_refused_without_writing() {
             json!({"roundrect_rratio": 0.1}),
             "roundrect_rratio",
         ),
+        (
+            smd("roundrect", " (chamfer_ratio 0) (chamfer top_left)"),
+            json!({"shape": "chamfered_rect"}),
+            "chamfer",
+        ),
         // KiCad reads this pad as chamfered with a radius of 0.25, so a radius
         // of 0 must not be written without asking.
         (
@@ -588,4 +593,10 @@ async fn generated_silk_stays_outside_a_widened_mask_opening() {
         let written = created(one_pad(pad_with(extra.clone()))).await;
         assert_eq!(silk(written), end, "{extra}");
     }
+
+    // The 1 mm high reference stays above the silk line at -3.15.
+    let written = created(one_pad(pad_with(json!({"solder_mask_margin": 2})))).await;
+    let root = parse_sexp(&written).unwrap();
+    let reference = root.find("fp_text").unwrap().find("at").unwrap();
+    assert_eq!(reference.get_f64(2), Some(-4.15), "{written}");
 }

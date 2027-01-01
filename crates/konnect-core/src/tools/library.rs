@@ -784,7 +784,7 @@ fn build_footprint_graphics(args: &serde_json::Value, name: &str, pads: &[PadGeo
     let cx = (pmin_x + pmax_x) / 2.0;
     s.push_str(&format!(
         "\n  (fp_text reference \"REF**\" (at {} {} 0) (layer \"F.SilkS\") (effects (font (size 1 1) (thickness 0.15))))",
-        fmt_f64(cx), fmt_f64(cmin_y - 1.0)
+        fmt_f64(cx), fmt_f64(cmin_y.min(smin_y) - 1.0)
     ));
     s.push_str(&format!(
         "\n  (fp_text value \"{}\" (at {} {} 0) (layer \"F.Fab\") (effects (font (size 1 1) (thickness 0.15))))",

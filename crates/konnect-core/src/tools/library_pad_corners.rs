@@ -98,13 +98,17 @@ fn is_rounded(pad_block: &str) -> bool {
     matches!(item(pad_block, 3), Some("roundrect" | "chamfered_rect"))
 }
 
-/// Whether the pad has a cut corner: KiCad also writes `(chamfer)` with none.
+/// Whether the pad has a cut corner: KiCad also keeps `(chamfer)` with no
+/// corner and a `(chamfer_ratio 0)`.
 fn is_chamfered(pad_block: &str) -> bool {
+    let children = pad_children(pad_block);
+    let child = |wanted: &str| {
+        let found = children.iter().find(|(_, head)| *head == wanted);
+        found.map(|&((start, end), _)| &pad_block[start..end])
+    };
     is_rounded(pad_block)
-        && pad_children(pad_block)
-            .into_iter()
-            .filter(|(_, head)| *head == "chamfer")
-            .any(|((start, end), _)| item(&pad_block[start..end], 1).is_some())
+        && child("chamfer").is_some_and(|corners| item(corners, 1).is_some())
+        && !child("chamfer_ratio").is_some_and(is_zero)
 }
 
 fn is_zero(ratio_clause: &str) -> bool {
