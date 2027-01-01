@@ -94,7 +94,7 @@ or `(net 5)`, `uuid` or `tstamp`. Parse the planned text, compare it with the ex
 `write_atomic_if_unchanged`. Every other byte stays.
 
 The comparison covers text only. KiCad may still put copper that is connected to a pad back on the net of
-the pad, so a file `set_net` says so. Teardrops are not rebuilt; if the board has any, the result
+the pad, so a file edit that adds copper or changes a net says so. Teardrops are not rebuilt; if the board has any, the result
 says that too.
 
 ### Live

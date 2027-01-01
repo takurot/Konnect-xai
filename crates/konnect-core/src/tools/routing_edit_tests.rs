@@ -238,6 +238,7 @@ async fn added_items_have_kicads_own_form() {
             format!("{}{added}{}", &content[..end], &content[end..])
         );
         assert_eq!(result["added_tracks"][0]["already_present"], false);
+        assert!(result["warning"].as_str().unwrap().contains("pad"));
     }
 }
 

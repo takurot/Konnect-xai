@@ -1037,7 +1037,7 @@ async fn handle_edit(args: &Value, ctx: &ToolContext) -> anyhow::Result<CallTool
         let after = BoardText::read(&updated, SAVED_REVISION).map_err(anyhow::Error::msg)?;
         let mut body = done(&plan, &text, &after);
         let mut warnings = vec![reason.warning()];
-        if !plan.nets.is_empty() {
+        if !plan.nets.is_empty() || !plan.adds.is_empty() {
             warnings.push(PAD_NET_WARNING.to_string());
         }
         if children(text.tree()).iter().any(is_teardrop) {
