@@ -61,7 +61,9 @@ On the rounded values that would be written:
 - two neighbouring edges that leave their corner less than 1 degree apart;
 - two edges closer than 0.01 mm, which includes every crossing. For neighbouring edges
   the distance near their corner is naturally small, so there a place counts only if its
-  distance is also below 0.5 degrees as seen from the corner.
+  distance is also below 0.5 degrees as seen from the corner. Whether neighbours cross a
+  second time is calculated on the exact line and circles;
+- two edges that form the whole contour with their middles closer than 0.01 mm.
 
 0.01 mm is the distance within which KiCad joins the ends of outline items. Arcs are
 compared as chords within 0.001 mm of the arc. An arc that needs more than 2048 chords, or
@@ -87,7 +89,8 @@ they may cross the outline or already draw one, so DRC must run first.
 ### Live path
 
 In one call bound to the document: read the board text, check, one
-`run_commit_recovering_in` with one `CreateItems`, read the text again (waiting while KiCad
+`run_commit_recovering_in` that first asks KiCad again for shapes on `Edge.Cuts` (one drawn
+in the meantime is `stale_target`) and then sends one `CreateItems`, read the text again (waiting while KiCad
 is busy). A rejected item drops the commit, so KiCad never keeps a part of the outline. An
 error of the commit keeps its existing class. After the commit every result is a value,
 not an error, since an error could start a file edit. Success needs the `Edge.Cuts` items

@@ -8,7 +8,7 @@ use super::*;
 use crate::test_support::MockIpcServer;
 use kiapi::common::types::graphic_shape::Geometry;
 use kiapi::common::{commands as cc, ApiStatusCode};
-use konnect_ipc::builders::pack_any;
+use konnect_ipc::builders::{self, pack_any};
 use konnect_ipc::gen::kiapi;
 use prost::Message;
 use serde_json::{json, Value};
@@ -305,6 +305,40 @@ async fn only_a_current_board_file_is_written() {
         assert_refused(&add(&path, request(), &offline()).await, "board");
         assert_eq!(read(&path), content);
     }
+
+    // Also when it already has this outline, or another one.
+    let (_dir, path) = board(&bare());
+    ok(add(&path, request(), &offline()).await);
+    for content in [read(&path), FIXTURE.to_string()] {
+        let old = content.replacen("(version 20260206)", "(version 20221018)", 1);
+        assert_ne!(old, content);
+        std::fs::write(&path, &old).unwrap();
+        assert_refused(&add(&path, request(), &offline()).await, "board");
+        assert_eq!(read(&path), old);
+    }
+}
+
+/// An item that KiCad could not have written is never taken for a requested edge.
+#[tokio::test]
+async fn unusable_coordinates_on_the_board_match_nothing() {
+    let (_dir, path) = board(&bare());
+    let square = json!({ "points": [
+        { "x": 0, "y": 0 }, { "x": 40, "y": 0 }, { "x": 40, "y": 40 }, { "x": 0, "y": 40 }
+    ] });
+    ok(add(&path, square.clone(), &offline()).await);
+    let written = read(&path);
+    for bad in ["NaN", "1e30"] {
+        let broken = written.replacen("(start 0 0)", &format!("(start {bad} 0)"), 1);
+        assert_ne!(broken, written);
+        std::fs::write(&path, &broken).unwrap();
+        let result = add(&path, square.clone(), &offline()).await;
+        assert_kind(&result, "plan_blocked");
+        assert_eq!(read(&path), broken);
+    }
+    let arc = "(gr_arc (start -1e13 0) (mid 1e13 0) (end 0 5) (layer \"Edge.Cuts\") (uuid \"a\"))";
+    std::fs::write(&path, bare_with(arc)).unwrap();
+    let result = add(&path, square, &offline()).await;
+    assert_kind(&result, "plan_blocked");
 }
 
 #[tokio::test]
@@ -337,6 +371,8 @@ enum Then {
     LosesOneItem,
     AddsAnotherItem,
     AddsAndSendsNoText,
+    /// The user draws an edge after the board was read.
+    HasANewEdgeInTheCommit,
 }
 
 #[derive(Default)]
@@ -443,6 +479,23 @@ fn live(path: &Path, text: &str, then: Then) -> Live {
                         }),
                     },
                     "kiapi.common.commands.BeginCommitResponse",
+                ))
+            }
+            "GetItems" => {
+                let edge = builders::board_segment("Edge.Cuts", 0.05, 0.0, 0.0, 5.0, 0.0);
+                let other = builders::board_segment("F.SilkS", 0.05, 0.0, 0.0, 5.0, 0.0);
+                let mut shapes = vec![other.unwrap()];
+                if then == Then::HasANewEdgeInTheCommit {
+                    shapes.push(edge.unwrap());
+                }
+                let pack = |shape| pack_any(&shape, "kiapi.board.types.BoardGraphicShape");
+                Ok(pack_any(
+                    &cc::GetItemsResponse {
+                        header: None,
+                        items: shapes.into_iter().map(pack).collect(),
+                        status: kiapi::common::types::ItemRequestStatus::IrsOk as i32,
+                    },
+                    "kiapi.common.commands.GetItemsResponse",
                 ))
             }
             "CreateItems" => {
@@ -585,6 +638,17 @@ async fn an_outline_only_kicad_holds_is_in_the_way() {
         .unwrap()
         .contains("1 rect"));
     assert!(live.seen().is_empty());
+    assert_eq!(read(&path), content);
+}
+
+#[tokio::test]
+async fn an_edge_drawn_during_the_call_stops_it() {
+    let content = bare();
+    let (_dir, path) = board(&content);
+    let live = live(&path, &content, Then::HasANewEdgeInTheCommit);
+    let result = add(&path, request(), &live.ctx).await;
+    assert_kind(&result, "stale_target");
+    assert_eq!(live.seen(), ["begin", "drop"]);
     assert_eq!(read(&path), content);
 }
 

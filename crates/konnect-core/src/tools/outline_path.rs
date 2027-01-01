@@ -16,6 +16,8 @@ const MIN_CORNER_DEGREES: f64 = 1.0;
 /// Away from their corner, neighbouring edges are too close only when they also
 /// look closer than this from the corner.
 const MIN_NEIGHBOUR_DEGREES: f64 = 0.5;
+/// A crossing this near a shared corner is the corner itself after rounding.
+const SAME_CORNER_MM: f64 = 0.000_01;
 /// KiCad moves the middle point of an arc by up to 121 nm when it saves a board.
 const SAME_MIDDLE_NM: f64 = 1_000.0;
 /// Bounds the time of the distance check.
@@ -100,6 +102,16 @@ impl Edge {
         }
     }
 
+    fn middle(self) -> Point {
+        match self {
+            Self::Line { start, end } => {
+                let (a, b) = (point(start), point(end));
+                ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0)
+            }
+            Self::Arc { mid, .. } => point(mid),
+        }
+    }
+
     /// Whether both draw the same thing, in either direction.
     fn same_as(self, other: Self) -> bool {
         let middles_match = match (self, other) {
@@ -173,6 +185,77 @@ impl Edge {
 
 fn undirected((a, b): (Vertex, Vertex)) -> (Vertex, Vertex) {
     (a.min(b), a.max(b))
+}
+
+/// An edge relative to one of its corners, which is then at the origin.
+enum Local {
+    Line {
+        to: Point,
+    },
+    Arc {
+        centre: Point,
+        start_angle: f64,
+        sweep: f64,
+    },
+}
+
+impl Local {
+    fn of(edge: Edge, corner: Vertex) -> Option<Self> {
+        let local = |at: Vertex| point((at.0 - corner.0, at.1 - corner.1));
+        Some(match edge {
+            Edge::Line { start, end } => Self::Line {
+                to: local(if start == corner { end } else { start }),
+            },
+            Edge::Arc { start, mid, end } => {
+                let (centre, _, start_angle, sweep) =
+                    arc_parameters(local(start), local(mid), local(end))?;
+                Self::Arc {
+                    centre,
+                    start_angle,
+                    sweep,
+                }
+            }
+        })
+    }
+
+    /// Whether `at`, a point of the whole line or circle, is on the edge.
+    fn holds(&self, at: Point) -> bool {
+        match *self {
+            Self::Line { to } => {
+                let along = at.0 * to.0 + at.1 * to.1;
+                along > 0.0 && along < to.0 * to.0 + to.1 * to.1
+            }
+            Self::Arc {
+                centre,
+                start_angle,
+                sweep,
+            } => {
+                let angle = (at.1 - centre.1).atan2(at.0 - centre.0);
+                let turned = (angle - start_angle) * sweep.signum();
+                turned.rem_euclid(std::f64::consts::TAU) < sweep.abs()
+            }
+        }
+    }
+}
+
+/// Where two lines or circles through the origin meet again, if they do.
+fn second_crossing(one: &Local, other: &Local) -> Option<Point> {
+    match (one, other) {
+        (Local::Line { .. }, Local::Line { .. }) => None,
+        (Local::Line { to }, Local::Arc { centre, .. })
+        | (Local::Arc { centre, .. }, Local::Line { to }) => {
+            let length = to.0 * to.0 + to.1 * to.1;
+            let part = 2.0 * (centre.0 * to.0 + centre.1 * to.1) / length;
+            Some((part * to.0, part * to.1))
+        }
+        (Local::Arc { centre: a, .. }, Local::Arc { centre: b, .. }) => {
+            // The origin mirrored at the line through both centres.
+            let along = (b.0 - a.0, b.1 - a.1);
+            let length = along.0 * along.0 + along.1 * along.1;
+            let part = -(a.0 * along.0 + a.1 * along.1) / length;
+            (length > 0.0).then_some((2.0 * (a.0 + part * along.0), 2.0 * (a.1 + part * along.1)))
+        }
+    }
 }
 
 /// A straight piece of an edge.
@@ -258,6 +341,7 @@ impl Outline {
         let outline = Self { edges };
         let chords = outline.chords()?;
         outline.check_corners()?;
+        outline.check_crossings_of_neighbours()?;
         outline.check_gaps(chords)?;
         Ok(outline)
     }
@@ -303,6 +387,39 @@ impl Outline {
         Ok(())
     }
 
+    /// Neighbours are checked on their exact curves, since an arc can cross the
+    /// other edge within the first of its chords.
+    fn check_crossings_of_neighbours(&self) -> Result<(), String> {
+        let count = self.edges.len();
+        for next in 0..count {
+            let previous = (next + count - 1) % count;
+            let (before, after) = (self.edges[previous], self.edges[next]);
+            let corner = after.ends().0;
+            let other_corner = (count == 2).then(|| after.ends().1);
+            let crossing = Local::of(before, corner)
+                .zip(Local::of(after, corner))
+                .and_then(|(one, other)| {
+                    second_crossing(&one, &other).filter(|at| one.holds(*at) && other.holds(*at))
+                })
+                .filter(|at| {
+                    [Some(corner), other_corner]
+                        .into_iter()
+                        .flatten()
+                        .map(|shared| point((shared.0 - corner.0, shared.1 - corner.1)))
+                        .all(|shared| distance(*at, shared) > SAME_CORNER_MM)
+                });
+            if crossing.is_some() {
+                return Err(too_close_to_each_other(previous, next, count));
+            }
+        }
+        if let [one, other] = self.edges[..] {
+            if distance(one.middle(), other.middle()) < MIN_GAP_MM {
+                return Err(too_close_to_each_other(0, 1, count));
+            }
+        }
+        Ok(())
+    }
+
     fn check_gaps(&self, mut chords: Vec<Chord>) -> Result<(), String> {
         chords.sort_by(|a, b| a.x_min().total_cmp(&b.x_min()));
         for (index, chord) in chords.iter().enumerate() {
@@ -318,12 +435,10 @@ impl Outline {
                 .filter(|other| other.a.1.max(other.b.1) >= low && other.a.1.min(other.b.1) <= high)
                 .find(|other| self.too_close(chord, other));
             if let Some(other) = clash {
-                let count = self.edges.len();
-                let (first, second) = (chord.edge.min(other.edge), chord.edge.max(other.edge));
-                return Err(format!(
-                    "{} and {} cross or come closer than {MIN_GAP_MM} mm",
-                    edge_name(first, count),
-                    edge_name(second, count)
+                return Err(too_close_to_each_other(
+                    chord.edge,
+                    other.edge,
+                    self.edges.len(),
                 ));
             }
         }
@@ -379,6 +494,14 @@ impl Outline {
         .into_iter()
         .flatten()
     }
+}
+
+fn too_close_to_each_other(one: usize, other: usize, count: usize) -> String {
+    format!(
+        "{} and {} cross or come closer than {MIN_GAP_MM} mm",
+        edge_name(one.min(other), count),
+        edge_name(one.max(other), count)
+    )
 }
 
 fn edge_name(edge: usize, count: usize) -> String {

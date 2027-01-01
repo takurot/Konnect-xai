@@ -5,13 +5,16 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
 use konnect_ipc::builders;
-use konnect_ipc::client::KiCadIpcClient;
-use konnect_ipc::gen::kiapi::common::types::DocumentSpecifier;
+use konnect_ipc::client::{IpcOutcomeUnknown, KiCadIpcClient};
+use konnect_ipc::gen::kiapi::board::types::{BoardGraphicShape, BoardLayer};
+use konnect_ipc::gen::kiapi::common::types::{DocumentSpecifier, KiCadObjectType};
 use konnect_sexp::geometry::{fmt_mm, round6};
 use konnect_sexp::writer::{read_consistent, write_atomic_if_unchanged};
 use konnect_sexp::SexpNode;
+use prost::Message;
 use serde_json::{json, Map, Value};
 
+use super::edge_cuts_outline::mm_to_nm;
 use super::outline_path::{to_mm, to_nm, Corner, Edge, Outline, Vertex};
 use super::pcb_board::{board_write_route, BoardWrite};
 use super::pcb_zones::{children, read_when_ready, unusable_board, BoardText, SAVED_REVISION};
@@ -24,6 +27,7 @@ use crate::tool;
 
 const OPERATION: &str = "add_board_outline_path";
 const EDGE_CUTS: &str = "Edge.Cuts";
+const SHAPE_TYPE: &str = "kiapi.board.types.BoardGraphicShape";
 const LINE_WIDTH_MM: f64 = 0.05;
 const MAX_POINTS: usize = 1000;
 /// KiCad 8, the first format that names an item by `uuid`.
@@ -197,7 +201,7 @@ fn edge_items(board: &BoardText) -> Vec<EdgeItem> {
 fn edge_of(kind: &str, node: &SexpNode) -> Option<Edge> {
     let vertex = |tag: &str| {
         let at = node.find(tag)?;
-        Some((to_nm(at.get_f64(1)?), to_nm(at.get_f64(2)?)))
+        Some((mm_to_nm(at.get_f64(1)?)?, mm_to_nm(at.get_f64(2)?)?))
     };
     let (start, end) = (vertex("start")?, vertex("end")?);
     match kind {
@@ -311,14 +315,20 @@ fn to_sexp(edge: &Edge) -> String {
     )
 }
 
-/// The board text with the outline added, and the outline as read back from it.
-fn with_outline(board: &BoardText, outline: &Outline) -> Result<(String, Present), String> {
+fn current_format(board: &BoardText) -> Result<(), String> {
     board
         .tree()
         .find("version")
         .and_then(|version| version.get_f64(1))
         .filter(|version| *version as i64 >= OLDEST_FORMAT)
-        .ok_or("its format is older than KiCad 8; save it in a current KiCad first")?;
+        .map(|_| ())
+        .ok_or_else(|| {
+            "its format is older than KiCad 8; save it in a current KiCad first".to_string()
+        })
+}
+
+/// The board text with the outline added, and the outline as read back from it.
+fn with_outline(board: &BoardText, outline: &Outline) -> Result<(String, Present), String> {
     let added = outline.edges().len();
     let block: String = outline.edges().iter().map(to_sexp).collect();
     let (updated, position) = board.with_last_item(&block)?;
@@ -349,10 +359,7 @@ fn to_message(edge: &Edge) -> anyhow::Result<prost_types::Any> {
             builders::board_arc(EDGE_CUTS, LINE_WIDTH_MM, x1, y1, xm, ym, x2, y2)?
         }
     };
-    Ok(builders::pack_any(
-        &shape,
-        "kiapi.board.types.BoardGraphicShape",
-    ))
+    Ok(builders::pack_any(&shape, SHAPE_TYPE))
 }
 
 /// What became of a live request. Everything after the commit has to be a value:
@@ -381,10 +388,22 @@ fn add_live(
         .iter()
         .map(to_message)
         .collect::<anyhow::Result<Vec<_>>>()?;
-    // A rejected item drops the commit, so no part of the outline stays.
-    client.run_commit_recovering_in(document.clone(), "Add board outline", |client| {
-        client.create_items_in(document.clone(), messages)
-    })?;
+    // An error inside drops the commit, so no part of the outline stays.
+    let committed =
+        client.run_commit_recovering_in(document.clone(), "Add board outline", |client| {
+            if has_live_edge_cuts(client, &document)? {
+                return Err(EdgeCutsChanged.into());
+            }
+            client.create_items_in(document.clone(), messages)
+        });
+    if let Err(error) = committed {
+        let dropped = error.downcast_ref::<IpcOutcomeUnknown>().is_none();
+        return if dropped && error.downcast_ref::<EdgeCutsChanged>().is_some() {
+            Ok(LiveAddition::Refused(changed_meanwhile()))
+        } else {
+            Err(error)
+        };
+    }
 
     let text = match read_when_ready(client, &document) {
         Ok(text) => text,
@@ -401,6 +420,36 @@ fn add_live(
             new_shapes(&before, &after)
         )),
     })
+}
+
+/// Stops the commit when somebody drew on Edge.Cuts after the board was read.
+#[derive(Debug, thiserror::Error)]
+#[error("Edge.Cuts got a shape during the call")]
+struct EdgeCutsChanged;
+
+fn has_live_edge_cuts(
+    client: &KiCadIpcClient,
+    document: &DocumentSpecifier,
+) -> anyhow::Result<bool> {
+    for item in client.get_items_in(document.clone(), KiCadObjectType::KotPcbShape)? {
+        if builders::any_is(&item, SHAPE_TYPE) {
+            let shape = BoardGraphicShape::decode(item.value.as_slice())?;
+            if shape.layer == BoardLayer::BlEdgeCuts as i32 {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn changed_meanwhile() -> CallToolResult {
+    CallToolResult::error_kind(
+        ToolErrorKind::StaleTarget {
+            target: EDGE_CUTS.to_string(),
+            reason: EdgeCutsChanged.to_string(),
+        },
+        format!("No outline was added: {EdgeCutsChanged}. Call again to see what is there."),
+    )
 }
 
 fn unread(error: &anyhow::Error) -> LiveAddition {
@@ -463,7 +512,9 @@ async fn handle_add_board_outline_path(
     };
 
     let content = read_consistent(&board)?;
-    let text = match BoardText::read(&content, SAVED_REVISION) {
+    let text = BoardText::read(&content, SAVED_REVISION)
+        .and_then(|text| current_format(&text).map(|()| text));
+    let text = match text {
         Ok(text) => text,
         Err(reason) => return Ok(unusable_board(&board, &reason)),
     };

@@ -221,6 +221,45 @@ fn neighbours_may_not_meet_again() {
     refused(&two_humps(-0.5), "0.01 mm");
 }
 
+/// The crossing lies so near the shared corner that the first straight piece of
+/// the arc cuts it off.
+#[test]
+fn neighbours_may_not_cross_right_after_their_corner() {
+    let fourth = |y: f64| [arc(0.0, 0.0, (0.6, 0.2)), at(1.0, 1.0), at(2.0, y)];
+    refused(&fourth(0.04), "points[0] to points[1]");
+    accepted(&fourth(-0.04));
+    // Two arcs: the second circle cuts the first again near the corner.
+    let arcs = |degrees: f64| {
+        let centre = on((0.0, 0.0), 3.0, 90.0 + degrees);
+        [
+            arc(0.0, 0.0, (0.6, 0.2)),
+            at(1.0, 1.0),
+            at(2.0, 3.0),
+            arc(
+                on(centre, 3.0, -50.0).0,
+                on(centre, 3.0, -50.0).1,
+                on(centre, 3.0, -70.0),
+            ),
+        ]
+    };
+    refused(&arcs(2.0), "points[0] to points[1]");
+    accepted(&arcs(-2.0));
+    // A line that runs into a fillet is no crossing, also when rounding to whole
+    // nanometres moves the arc's middle point to either side.
+    let middle = std::f64::consts::FRAC_1_SQRT_2;
+    let fillet = |x: f64| [at(-5.0, 0.0), arc(0.0, 0.0, (x, 0.292893)), at(1.0, 1.0)];
+    accepted(&fillet(middle + 2e-7));
+    accepted(&fillet(middle - 8e-7));
+}
+
+#[test]
+fn two_edges_need_room_between_them() {
+    let lens = |depth: f64| [arc(0.0, 0.0, (0.05, depth)), arc(0.1, 0.0, (0.05, -depth))];
+    accepted(&lens(0.0051));
+    refused(&lens(0.0049), "0.01 mm");
+    refused(&lens(0.0004), "0.01 mm");
+}
+
 #[test]
 fn arcs_that_kicad_would_change_are_refused() {
     let with_arc = |from: (f64, f64), through: (f64, f64), to: (f64, f64), inner: f64| {
