@@ -285,27 +285,27 @@ fn total_nm(entries: &[SexpNode]) -> Result<i64, String> {
             !name.ends_with(".SilkS") && !name.ends_with(".Paste")
         })
         .map(|entry| {
-            let plies = 1 + entry
-                .children()
-                .unwrap_or_default()
-                .iter()
-                .filter(|child| child.as_str() == Some("addsublayer"))
-                .count();
-            let given: Vec<i64> = entry
-                .find_all("thickness")
-                .iter()
-                .filter_map(|node| node.get_f64(1))
-                .filter(|mm| mm.is_finite() && *mm > 0.0)
-                .map(|mm| (mm * NM_PER_MM).round() as i64)
-                .collect();
-            if given.len() == plies {
-                Ok(given.iter().sum::<i64>())
-            } else {
-                Err(format!(
-                    "the stackup gives no thickness for '{}', so the board thickness is unknown",
+            entry_nm(entry).ok_or_else(|| {
+                format!(
+                    "the stackup gives no usable thickness for '{}', so the board thickness is \
+                     unknown",
                     entry_name(entry)
-                ))
-            }
+                )
+            })
+        })
+        .sum()
+}
+
+/// One entry's thickness, if each of its plies states one that KiCad can store.
+fn entry_nm(entry: &SexpNode) -> Option<i64> {
+    entry
+        .children()?
+        .split(|child| child.as_str() == Some("addsublayer"))
+        .map(|ply| {
+            let mut given = ply.iter().filter(|node| node.head() == Some("thickness"));
+            let mm = given.next()?.get_f64(1)?;
+            let nm = (mm * NM_PER_MM).round() as i64;
+            (given.next().is_none() && mm <= KICAD_BOARD_MAX_MM && nm > 0).then_some(nm)
         })
         .sum()
 }
@@ -346,7 +346,14 @@ fn plan_edit(
     pair: [&str; 2],
     values: &PairStackup,
 ) -> Result<StackupPlan, String> {
-    let old = entries(of(board).ok_or("the board has none")?, before)?;
+    let [stackup] = board
+        .find("setup")
+        .map(|setup| setup.find_all("stackup"))
+        .unwrap_or_default()[..]
+    else {
+        return Err("the board does not have exactly one".to_string());
+    };
+    let old = entries(stackup, before)?;
     let number = copper(before).len() - 1;
     let name = dielectric_name(number);
     let index = old
@@ -392,8 +399,10 @@ fn plan_edit(
         .filter(|spans| spans.len() == old.len())
         .ok_or("its entries could not be located in the file")?;
     let (start, end) = spans[index];
-    // What the file puts between two entries, in its own line endings.
-    let separator = &content[spans[index - 1].1..start];
+    // The white space the file puts in front of an entry, in its own line
+    // endings.
+    let before_entry = &content[spans[index - 1].1..start];
+    let separator = &before_entry[before_entry.trim_end().len()..];
 
     Ok(StackupPlan {
         edits: vec![

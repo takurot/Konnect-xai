@@ -289,6 +289,16 @@ async fn a_board_whose_stackup_cannot_be_trusted_is_refused_without_writing() {
             "F.Mask",
         ),
         (
+            "thicknesses past any sum",
+            TWO_LAYER.replace("(thickness 0.035)", "(thickness 10000000000000)"),
+            "F.Cu",
+        ),
+        (
+            "a second stackup",
+            swap("(pad_to_mask_clearance", "(stackup)\r\n\t\t(pad_to_mask_clearance"),
+            "exactly one",
+        ),
+        (
             "no board thickness",
             swap("\t\t(thickness 1.6)\r\n", ""),
             "general",
@@ -386,4 +396,34 @@ async fn text_that_looks_like_a_layer_table_is_left_alone() {
     assert!(std::fs::read_to_string(&path)
         .unwrap()
         .contains("(title \"a (layers b\")"));
+}
+
+#[tokio::test]
+async fn a_ply_without_a_thickness_is_refused_even_if_another_has_two() {
+    let (_dir, path) = board_with(TWO_LAYER);
+    assert!(!add(&path, request()).await.is_error);
+    let uneven = std::fs::read_to_string(&path).unwrap().replacen(
+        "(thickness 0.2104)",
+        "(thickness 0.1) (thickness 0.2) addsublayer (material \"PI\")",
+        1,
+    );
+    std::fs::write(&path, &uneven).unwrap();
+    let result = add(&path, json!({"layer_name": "In3.Cu", "stackup": values()})).await;
+    assert!(body(&result).to_string().contains("dielectric 1"));
+    assert!(std::fs::read_to_string(&path).unwrap() == uneven);
+}
+
+#[tokio::test]
+async fn a_setting_between_two_entries_is_not_repeated() {
+    let finish = "(copper_finish \"None\")";
+    let moved = TWO_LAYER.replacen(finish, "", 1).replacen(
+        "(layer \"dielectric 1\"",
+        &format!("{finish}\r\n\t\t\t(layer \"dielectric 1\""),
+        1,
+    );
+    let (_dir, path) = board_with(&moved);
+    let result = add(&path, request()).await;
+    assert!(!result.is_error, "{}", body(&result));
+    let written = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(written.matches(finish).count(), 1);
 }
