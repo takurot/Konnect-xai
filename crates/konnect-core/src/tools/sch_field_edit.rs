@@ -4,6 +4,7 @@
 //! symbol `Value` guard shared with the batch tool (#37,
 //! `docs/plans/issue-37-symbol-fields.md`).
 
+use super::field_name::{collides, is_kicad_key, is_mandatory, FieldName};
 use super::invalid_arg;
 use crate::mcp::{error::ToolErrorKind, protocol::CallToolResult};
 use konnect_sexp::parser::SexpNode;
@@ -16,28 +17,6 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const REMOVE: &str = "remove_fields";
 const RENAME: &str = "rename_fields";
-
-/// KiCad's mandatory symbol fields. KiCad re-creates a missing one on load
-/// (verified for `Description` on 10.0.8), so removing one loses its text.
-const MANDATORY_FIELDS: [&str; 5] = [
-    "Reference",
-    "Value",
-    "Footprint",
-    "Datasheet",
-    "Description",
-];
-
-fn is_mandatory(name: &str) -> bool {
-    MANDATORY_FIELDS
-        .iter()
-        .any(|field| field.eq_ignore_ascii_case(name))
-}
-
-/// `ki_*` keys are KiCad's own library records (keywords, filters, locks).
-fn is_kicad_key(name: &str) -> bool {
-    name.get(..3)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("ki_"))
-}
 
 /// The requested structural field edits, validated at the boundary.
 #[derive(Debug, Default)]
@@ -179,7 +158,7 @@ fn parse_renames(value: &Value) -> Result<Vec<(String, String)>, CallToolResult>
             ));
         };
         check_source_name(RENAME, old)?;
-        check_target_name(new)?;
+        FieldName::parse(new).map_err(|reason| invalid_arg(RENAME, &reason))?;
         if old == new {
             return Err(invalid_arg(
                 RENAME,
@@ -208,37 +187,6 @@ fn check_source_name(argument: &str, name: &str) -> Result<(), CallToolResult> {
         return Err(invalid_arg(
             argument,
             &format!("'{name}' is a KiCad library key, not a user field"),
-        ));
-    }
-    Ok(())
-}
-
-fn check_target_name(name: &str) -> Result<(), CallToolResult> {
-    if name.trim().is_empty() {
-        return Err(invalid_arg(RENAME, "new field names cannot be empty"));
-    }
-    if name.chars().any(char::is_control) {
-        return Err(invalid_arg(
-            RENAME,
-            &format!("new field name {name:?} contains a control character"),
-        ));
-    }
-    if is_mandatory(name) {
-        return Err(invalid_arg(
-            RENAME,
-            &format!("'{name}' is a mandatory KiCad field name"),
-        ));
-    }
-    if name.eq_ignore_ascii_case("DNP") {
-        return Err(invalid_arg(
-            RENAME,
-            "use the native 'dnp' attribute instead of a DNP field",
-        ));
-    }
-    if is_kicad_key(name) {
-        return Err(invalid_arg(
-            RENAME,
-            &format!("'{name}' uses KiCad's reserved ki_ prefix"),
         ));
     }
     Ok(())
@@ -352,14 +300,6 @@ fn read_unit(content: &str, (start, end): (usize, usize)) -> anyhow::Result<Unit
         properties,
         overrides,
     })
-}
-
-/// Does a field named `new` collide with the `existing` one? Exports and BOM
-/// presets compare field names loosely, so names differing only in case
-/// collide. `source` is the field being renamed or set, which never collides
-/// with itself.
-fn collides(existing: &str, new: &str, source: &str) -> bool {
-    existing != source && existing.eq_ignore_ascii_case(new)
 }
 
 /// A field of the unit at `block` that differs from `name` only in case.

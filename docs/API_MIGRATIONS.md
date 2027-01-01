@@ -3,6 +3,36 @@
 Konnect's tool schemas are public API. This file records intentional argument
 removals and the supported replacement workflow.
 
+## Unreleased: symbol properties and hidden pins (#30)
+
+`create_symbol` takes these new arguments:
+
+- `footprint` as `Nickname:Footprint`, `description`, `keywords`, and
+  `fp_filters`, an array of footprint name patterns without whitespace.
+- `fields`, user fields as `{name: value}`, written hidden. Names follow the
+  rules of `rename_fields`: no mandatory field, `DNP`, `ki_*` name or control
+  character, and no two names that differ only in case.
+- `hide` on each pin. KiCad joins a hidden `power_in` pin to the global net
+  named after the pin, without a wire.
+
+The response adds `properties`, as stored, and `hidden_pins`, a list of pin
+numbers. `get_symbol_info` adds `hide` to each pin.
+
+Changed results:
+
+- These are refused with `invalid_argument` instead of falling back to a
+  default. The MCP input schema already refused the wrong types, so only direct
+  handler calls change for them: a `value`, `datasheet` or `glyph` that is not
+  a string, a `show_pin_names` or `show_pin_numbers` that is not a boolean, and
+  a pin `x`, `y`, `angle`, `length` or `style` of the wrong type or value.
+- A control character, such as a line break, in `value` or `datasheet` is
+  refused.
+- `power_pins` may place a hidden pin on another pin of the same name. Two
+  visible pins at one point are still refused.
+- Adding a symbol to an older library updates only the header's own `version`
+  and `generator_version`. Before, the same text inside a property was
+  rewritten too.
+
 ## Unreleased: silkscreen choice and back-side courtyards (#30)
 
 `create_footprint` takes `silkscreen`: `"outline"` (the default, drawn as

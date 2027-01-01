@@ -212,6 +212,30 @@ Optional but recommended:
 - `MPN` — Manufacturer part number
 - `Description` — Short text description
 
+`create_symbol` sets all of these:
+
+```
+create_symbol(
+  library_path, name, reference_prefix, pins,
+  datasheet="https://...",
+  footprint="Package_SO:SOIC-8_3.9x4.9mm_P1.27mm",
+  description="Dual op-amp", keywords="dual opamp",
+  fp_filters=["SOIC*3.9x4.9mm*"],
+  fields={"MPN": "LM358DR", "LCSC": "C7950"}
+)
+```
+
+Placing the symbol copies its footprint, datasheet and description, not its
+user `fields`. Set those on the placed part with `edit_schematic_component`.
+
+### Hidden Pins
+
+Set `hide: true` on a pin to hide it, such as a duplicate ground. Give it the
+same name and position as the visible pin, which connects the two. A hidden
+`power_in` pin is different: KiCad also joins it to the global net named after
+the pin, without a wire. Use `passive` for a hidden duplicate unless you want
+that.
+
 ### Symbol Layout Guidelines
 
 - Pin 1 indicator (dot or bar) on the symbol body
@@ -496,7 +520,7 @@ Dimension format: `LxW` in mm (body dimensions, not pad-to-pad).
 3. Create symbol with correct pin count, names, numbers, and types
 4. Assign existing footprint OR create custom footprint from datasheet
 5. Register library if new
-6. Set Footprint property on symbol to link them
+6. Pass `footprint` to `create_symbol` to link them
 
 ### Add LCSC Number to Existing Components
 

@@ -6,6 +6,7 @@
 use crate::mcp::error::ToolErrorKind;
 use crate::mcp::protocol::CallToolResult;
 use crate::tool;
+use crate::tools::library_symbol_spec::{text_arg, SymbolProperties};
 use crate::tools::pad_spec::{
     chamfer_schema, drill_schema, fab_property_schema, margin_schema, pad_item_schema,
     paste_ratio_schema, round_ratio_schema, Hole, PadKind, PadShape, PadSpec, AUTHORED_SHAPES,
@@ -75,7 +76,7 @@ fn pin_item_schema(type_desc: &str, require_xy: bool) -> serde_json::Value {
             },
             "style": {
                 "type": "string",
-                "enum": ["line", "inverted", "clock", "inverted_clock", "input_low", "clock_low", "output_low", "edge_clock_high", "non_logic"],
+                "enum": PIN_STYLES,
                 "description": "Pin graphic style (default 'line'). 'inverted' = active-low bubble, 'clock' = clock input, etc. Works with any body shape."
             },
             "x": {
@@ -87,10 +88,71 @@ fn pin_item_schema(type_desc: &str, require_xy: bool) -> serde_json::Value {
                 "description": "Starting position, not a fixed one — see `x`."
             },
             "angle": { "type": "number", "default": 0 },
-            "length": { "type": "number", "default": 2.54 }
+            "length": { "type": "number", "default": 2.54 },
+            "hide": {
+                "type": "boolean",
+                "default": false,
+                "description": "Hide this pin, such as a duplicate ground stacked on the visible one. A hidden pin connects where it sits, except 'power_in': KiCad also joins it to the global net named after the pin, without a wire."
+            }
         },
         "required": required
     })
+}
+
+fn create_symbol_schema() -> serde_json::Value {
+    let mut schema = json!({
+                "type": "object",
+                "properties": {
+                    "library_path": { "type": "string", "description": "Path to .kicad_sym library file" },
+                    "name": { "type": "string", "description": "Symbol name" },
+                    "reference_prefix": { "type": "string", "description": "Default reference prefix (e.g. 'U')" },
+                    "value": { "type": "string", "description": "Default value string" },
+                    "glyph": {
+                        "type": "string",
+                        "enum": ["rectangle", "opamp", "buffer", "inverter", "schmitt", "schmitt_inverter", "and", "nand", "or", "nor", "xor", "xnor"],
+                        "description": "Symbol-level default body shape. 'rectangle' (default) uses the pin x/y you supply; the others draw a fixed conventional shape and auto-place pins by type (x/y ignored). Op-amp/gate inputs are placed in the order listed, top-to-bottom (KiCAD's op-amp convention is + on top, - on bottom). Inverting glyphs (inverter/schmitt_inverter/nand/nor/xnor) draw the same body as their base and put the inversion bubble on the output pin. If a glyph's pins don't fit (wrong input count, not exactly one output), it falls back to a rectangle and reports a warning."
+                    },
+                    "pins": {
+                        "type": "array",
+                        "description": "Pin definitions. x/y size and position the rectangle body rather than fixing the pins: see the per-pin `x`. They are ignored entirely when a `glyph` is set.",
+                        "items": pin_item_schema("Pin electrical type — exactly one of KiCAD's 12 values. Note: NC pins are 'no_connect' (not 'not_connected').", false)
+                    },
+                    "show_pin_names": { "type": "boolean", "description": "Show pin names on the symbol (default true).", "default": true },
+                    "show_pin_numbers": { "type": "boolean", "description": "Show pin numbers on the symbol (default true).", "default": true },
+                    "graphics": symbol_graphics_schema(),
+                    "units": {
+                        "type": "array",
+                        "description": "For MULTI-UNIT parts (dual/quad op-amps, gate banks, multi-bank connectors). Each element is one unit (becomes Unit A, B, C...) with its own pins and body. When given, `units` replaces `pins` (use `pins` for single-unit symbols instead). Each unit may set its own `glyph`, overriding the symbol-level default.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "glyph": {
+                                    "type": "string",
+                                    "enum": ["rectangle", "opamp", "buffer", "inverter", "schmitt", "schmitt_inverter", "and", "nand", "or", "nor", "xor", "xnor"],
+                                    "description": "Body shape for this unit, overriding the symbol-level `glyph`."
+                                },
+                                "pins": {
+                                    "type": "array",
+                                    "description": "Pins for this unit. x/y are ignored when the unit has a `glyph`.",
+                                    "items": pin_item_schema("Pin electrical type — exactly one of KiCAD's 12 values. Note: NC pins are 'no_connect' (not 'not_connected').", false)
+                                },
+                                "graphics": symbol_graphics_schema()
+                            },
+                            "required": ["pins"]
+                        }
+                    },
+                    "power_pins": {
+                        "type": "array",
+                        "description": "Shared power pins (V+/V-, VCC/GND). Only meaningful with `units`: they become a dedicated final 'power unit' (e.g. Unit C of a dual op-amp, Unit E of a quad gate) placed once, following KiCAD's own 74xx convention. This avoids drawing the power pins on every unit (which would each need wiring to pass ERC). The power unit is always a rectangle.",
+                        "items": pin_item_schema("Pin electrical type — exactly one of KiCAD's 12 values (power pins are usually 'power_in'). Note: NC pins are 'no_connect' (not 'not_connected').", true)
+                    }
+                },
+                "required": ["library_path", "name", "reference_prefix"]
+    });
+    if let Some(properties) = schema["properties"].as_object_mut() {
+        properties.extend(SymbolProperties::schema());
+    }
+    schema
 }
 
 pub fn tools() -> Vec<ToolDef> {
@@ -222,7 +284,8 @@ pub fn tools() -> Vec<ToolDef> {
         .with_kicad_config(),
         tool!(
             "create_symbol",
-            "Create a new KiCAD schematic symbol and append it to a .kicad_sym library file. \
+            "Create a new KiCAD schematic symbol and append it to a .kicad_sym library file, with \
+             its footprint, description, search keywords, footprint filters and user fields. \
              Supports single-unit symbols (via `pins`) and multi-unit parts like dual/quad \
              op-amps or gate banks (via `units` + optional `power_pins`). By default each unit \
              gets a rectangular body sized to its pins. Omitted edge-axis coordinates are \
@@ -231,56 +294,7 @@ pub fn tools() -> Vec<ToolDef> {
              unit) to draw a conventional op-amp triangle or logic-gate body instead. With a \
              glyph, pins auto-place by their `type` (inputs left in the order listed top-to- \
              bottom, output right, power top/bottom) and their x/y are ignored.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "library_path": { "type": "string", "description": "Path to .kicad_sym library file" },
-                    "name": { "type": "string", "description": "Symbol name" },
-                    "reference_prefix": { "type": "string", "description": "Default reference prefix (e.g. 'U')" },
-                    "value": { "type": "string", "description": "Default value string" },
-                    "datasheet": { "type": "string", "description": "Datasheet URL or path (default empty). A '~' is written as an empty string — carrying it fails ERC's library-match check." },
-                    "glyph": {
-                        "type": "string",
-                        "enum": ["rectangle", "opamp", "buffer", "inverter", "schmitt", "schmitt_inverter", "and", "nand", "or", "nor", "xor", "xnor"],
-                        "description": "Symbol-level default body shape. 'rectangle' (default) uses the pin x/y you supply; the others draw a fixed conventional shape and auto-place pins by type (x/y ignored). Op-amp/gate inputs are placed in the order listed, top-to-bottom (KiCAD's op-amp convention is + on top, - on bottom). Inverting glyphs (inverter/schmitt_inverter/nand/nor/xnor) draw the same body as their base and put the inversion bubble on the output pin. If a glyph's pins don't fit (wrong input count, not exactly one output), it falls back to a rectangle and reports a warning."
-                    },
-                    "pins": {
-                        "type": "array",
-                        "description": "Pin definitions. x/y size and position the rectangle body rather than fixing the pins: see the per-pin `x`. They are ignored entirely when a `glyph` is set.",
-                        "items": pin_item_schema("Pin electrical type — exactly one of KiCAD's 12 values. Note: NC pins are 'no_connect' (not 'not_connected').", false)
-                    },
-                    "show_pin_names": { "type": "boolean", "description": "Show pin names on the symbol (default true).", "default": true },
-                    "show_pin_numbers": { "type": "boolean", "description": "Show pin numbers on the symbol (default true).", "default": true },
-                    "graphics": symbol_graphics_schema(),
-                    "units": {
-                        "type": "array",
-                        "description": "For MULTI-UNIT parts (dual/quad op-amps, gate banks, multi-bank connectors). Each element is one unit (becomes Unit A, B, C...) with its own pins and body. When given, `units` replaces `pins` (use `pins` for single-unit symbols instead). Each unit may set its own `glyph`, overriding the symbol-level default.",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "glyph": {
-                                    "type": "string",
-                                    "enum": ["rectangle", "opamp", "buffer", "inverter", "schmitt", "schmitt_inverter", "and", "nand", "or", "nor", "xor", "xnor"],
-                                    "description": "Body shape for this unit, overriding the symbol-level `glyph`."
-                                },
-                                "pins": {
-                                    "type": "array",
-                                    "description": "Pins for this unit. x/y are ignored when the unit has a `glyph`.",
-                                    "items": pin_item_schema("Pin electrical type — exactly one of KiCAD's 12 values. Note: NC pins are 'no_connect' (not 'not_connected').", false)
-                                },
-                                "graphics": symbol_graphics_schema()
-                            },
-                            "required": ["pins"]
-                        }
-                    },
-                    "power_pins": {
-                        "type": "array",
-                        "description": "Shared power pins (V+/V-, VCC/GND). Only meaningful with `units`: they become a dedicated final 'power unit' (e.g. Unit C of a dual op-amp, Unit E of a quad gate) placed once, following KiCAD's own 74xx convention. This avoids drawing the power pins on every unit (which would each need wiring to pass ERC). The power unit is always a rectangle.",
-                        "items": pin_item_schema("Pin electrical type — exactly one of KiCAD's 12 values (power pins are usually 'power_in'). Note: NC pins are 'no_connect' (not 'not_connected').", true)
-                    }
-                },
-                "required": ["library_path", "name", "reference_prefix"]
-            }),
+            create_symbol_schema(),
             |args, ctx| async move { handle_create_symbol(args, ctx).await }
         ),
         tool!(
@@ -2791,6 +2805,35 @@ struct SymbolItems {
     power_pins: Vec<serde_json::Value>,
 }
 
+impl SymbolItems {
+    /// The numbers of the pins that are drawn hidden, sorted.
+    fn hidden_pins(&self) -> Vec<String> {
+        let units = self.units.iter().filter_map(|unit| unit["pins"].as_array());
+        let pins: Vec<&serde_json::Value> = if self.units.is_empty() {
+            self.pins.iter().collect()
+        } else {
+            units.flatten().chain(&self.power_pins).collect()
+        };
+        sorted_pin_numbers(
+            pins.into_iter()
+                .filter(|pin| pin_hidden(pin))
+                .filter_map(|pin| pin["number"].as_str()),
+        )
+    }
+}
+
+fn sorted_pin_numbers<'a>(numbers: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut numbers: Vec<String> = numbers.map(str::to_owned).collect();
+    numbers.sort();
+    numbers
+}
+
+fn is_pin_style(value: &serde_json::Value) -> bool {
+    value
+        .as_str()
+        .is_some_and(|style| PIN_STYLES.contains(&style))
+}
+
 /// Read and validate every array that contributes pins to a generated symbol.
 /// This runs before library content is read or written, making a malformed
 /// nested item an atomic, indexed `invalid_argument` rejection (#234).
@@ -2826,6 +2869,25 @@ fn parse_symbol_items(args: &serde_json::Value) -> Result<SymbolItems, CallToolR
                     ));
                 }
             }
+            for (field, valid, reason) in [
+                (
+                    "x",
+                    serde_json::Value::is_number as fn(&_) -> _,
+                    "must be a number",
+                ),
+                ("y", serde_json::Value::is_number, "must be a number"),
+                ("angle", serde_json::Value::is_number, "must be a number"),
+                ("length", serde_json::Value::is_number, "must be a number"),
+                ("hide", serde_json::Value::is_boolean, "must be a boolean"),
+                ("style", is_pin_style, "must be one of KiCad's pin styles"),
+            ] {
+                if pin.get(field).is_some_and(|value| !valid(value)) {
+                    return Err(invalid_library_argument(
+                        &format!("{pin_path}.{field}"),
+                        reason,
+                    ));
+                }
+            }
             if require_xy {
                 for field in ["x", "y"] {
                     if pin[field].as_f64().is_none() {
@@ -2840,6 +2902,16 @@ fn parse_symbol_items(args: &serde_json::Value) -> Result<SymbolItems, CallToolR
         Ok(())
     }
 
+    fn optional_glyph(holder: &serde_json::Value, path: &str) -> Result<(), CallToolResult> {
+        match holder.get("glyph") {
+            Some(glyph) if !glyph.is_string() => {
+                Err(invalid_library_argument(path, "must be a string"))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    optional_glyph(args, "glyph")?;
     let pins = optional_array(args, "pins")?;
     validate_pins(&pins, "pins", false)?;
 
@@ -2853,6 +2925,7 @@ fn parse_symbol_items(args: &serde_json::Value) -> Result<SymbolItems, CallToolR
             invalid_library_argument(&format!("{unit_path}.pins"), "missing or not an array")
         })?;
         validate_pins(unit_pins, &format!("{unit_path}.pins"), false)?;
+        optional_glyph(unit, &format!("{unit_path}.glyph"))?;
     }
 
     let power_pins = optional_array(args, "power_pins")?;
@@ -2882,6 +2955,16 @@ enum Glyph {
     Nor,
     Xor,
     Xnor,
+}
+
+/// Whether KiCad hides a pin: `(hide yes)`, or the bare `hide` of older files.
+fn pin_is_hidden(pin: &SexpNode) -> bool {
+    match pin.find("hide") {
+        Some(hide) => hide.get(1).and_then(SexpNode::as_str) != Some("no"),
+        None => pin
+            .children()
+            .is_some_and(|children| children.iter().skip(3).any(|c| c.as_str() == Some("hide"))),
+    }
 }
 
 impl Glyph {
@@ -3016,20 +3099,26 @@ fn power_pins_need_layout(power: &[serde_json::Value]) -> bool {
     !power.is_empty() && power.iter().all(|pin| pin["angle"].is_null())
 }
 
-/// Normalize a caller-supplied pin graphic style to a valid KiCAD token,
-/// defaulting to `line`.
-fn pin_style_token(s: Option<&str>) -> &'static str {
-    match s {
-        Some("inverted") => "inverted",
-        Some("clock") => "clock",
-        Some("inverted_clock") => "inverted_clock",
-        Some("input_low") => "input_low",
-        Some("clock_low") => "clock_low",
-        Some("output_low") => "output_low",
-        Some("edge_clock_high") => "edge_clock_high",
-        Some("non_logic") => "non_logic",
-        _ => "line",
-    }
+/// KiCad's pin graphic styles. The first is the default.
+const PIN_STYLES: [&str; 9] = [
+    "line",
+    "inverted",
+    "clock",
+    "inverted_clock",
+    "input_low",
+    "clock_low",
+    "output_low",
+    "edge_clock_high",
+    "non_logic",
+];
+
+/// The style of a pin that `parse_symbol_items` accepted.
+fn pin_style_token(style: Option<&str>) -> &str {
+    style.unwrap_or(PIN_STYLES[0])
+}
+
+fn pin_hidden(pin: &serde_json::Value) -> bool {
+    pin["hide"] == true
 }
 
 /// Default pin name/number text height (KiCAD's default).
@@ -3080,15 +3169,18 @@ fn emit_pin(
     name: &str,
     number: &str,
     name_font: f64,
+    hide: bool,
 ) -> String {
+    let hide = if hide { "\n      (hide yes)" } else { "" };
     format!(
-        "\n    (pin {} {} (at {} {} {})\n      (length {})\n      (name \"{}\" (effects (font (size {} {}))))\n      (number \"{}\" (effects (font (size {} {}))))\n    )",
+        "\n    (pin {} {} (at {} {} {})\n      (length {}){}\n      (name \"{}\" (effects (font (size {} {}))))\n      (number \"{}\" (effects (font (size {} {}))))\n    )",
         pin_type,
         style,
         fmt_f64(x),
         fmt_f64(y),
         fmt_f64(angle),
         fmt_f64(length),
+        hide,
         konnect_sexp::escaped_string(name),
         fmt_f64(name_font),
         fmt_f64(name_font),
@@ -3362,6 +3454,7 @@ fn build_glyph_unit(
             name,
             number,
             GLYPH_PIN_NAME_TEXT,
+            pin_hidden(p),
         ));
     }
 
@@ -3388,6 +3481,7 @@ fn build_glyph_unit(
         out_name,
         out_number,
         GLYPH_PIN_NAME_TEXT,
+        pin_hidden(out),
     ));
 
     // Power pins (e.g. a single op-amp's V+/V-) enter vertically, alternating
@@ -3416,6 +3510,7 @@ fn build_glyph_unit(
             name,
             number,
             GLYPH_PIN_NAME_TEXT,
+            pin_hidden(p),
         ));
     }
 
@@ -3471,6 +3566,7 @@ fn build_symbol_unit(
                 pin["name"].as_str().unwrap_or("~"),
                 pin["number"].as_str().unwrap_or("1"),
                 PIN_TEXT,
+                pin_hidden(pin),
             ));
         }
         return Ok(BuiltUnit {
@@ -3969,6 +4065,7 @@ fn build_rect_unit(
             &g.name,
             pin["number"].as_str().unwrap_or("1"),
             PIN_TEXT,
+            pin_hidden(pin),
         ));
     }
     let body_sexp = match body {
@@ -4135,6 +4232,7 @@ struct ResolvedPin {
     requested: Option<(f64, f64)>,
     x: f64,
     y: f64,
+    hide: bool,
 }
 
 impl ResolvedPin {
@@ -4149,7 +4247,14 @@ impl ResolvedPin {
             requested,
             x,
             y,
+            hide: pin_hidden(pin),
         }
+    }
+
+    /// Whether one pin of the pair is a hidden copy of the other, such as a
+    /// second ground. Stacking them is how they are connected.
+    fn is_hidden_duplicate(&self, other: &Self) -> bool {
+        (self.hide || other.hide) && self.name == other.name && self.name != "~"
     }
 
     /// How far the pin was moved, or `None` when the caller named no position.
@@ -4223,6 +4328,93 @@ impl BuiltUnit {
     }
 }
 
+/// The `create_symbol` arguments with a default that a malformed value must
+/// not fall back to.
+struct SymbolArgs<'a> {
+    value: Option<&'a str>,
+    properties: SymbolProperties,
+    show_names: bool,
+    show_numbers: bool,
+    items: SymbolItems,
+}
+
+impl<'a> SymbolArgs<'a> {
+    fn parse(args: &'a serde_json::Value) -> Result<Self, CallToolResult> {
+        let shown = |field: &str| match args.get(field) {
+            None => Ok(true),
+            Some(value) => value
+                .as_bool()
+                .ok_or_else(|| invalid_library_argument(field, "must be a boolean")),
+        };
+        Ok(Self {
+            value: text_arg(args, "value")?,
+            properties: SymbolProperties::from_args(args)?,
+            show_names: shown("show_pin_names")?,
+            show_numbers: shown("show_pin_numbers")?,
+            items: parse_symbol_items(args)?,
+        })
+    }
+}
+
+/// Bring the header of a library an older Konnect wrote up to the format of
+/// the symbol about to be added. Only the root's own clauses are edited.
+fn symbol_library_header_edits(source: &str, root_start: usize) -> Vec<SexpEdit> {
+    let header: Vec<_> = find_direct_child_blocks_at(source, root_start)
+        .into_iter()
+        .take_while(|&(start, _)| !source[start..].starts_with("(symbol"))
+        .filter_map(|(start, end)| Some((start, end, parse_sexp(&source[start..end]).ok()?)))
+        .collect();
+    let clause = |tag: &str| header.iter().find(|(_, _, node)| node.head() == Some(tag));
+    let mut edits = Vec::new();
+    if let Some((start, end, version)) = clause("version") {
+        if version.get(1).and_then(SexpNode::as_str) == Some("20240108") {
+            edits.push(SexpEdit::replace(*start, *end, "(version 20251024)"));
+        }
+    }
+    if let (Some((start, end, generator)), None) =
+        (clause("generator"), clause("generator_version"))
+    {
+        // KiCad 7 and older write the generator unquoted, and no version of it.
+        if matches!(generator.get(1), Some(SexpNode::Str(_))) {
+            let before = source[..*start].trim_end().len();
+            let separator = &source[before..*start];
+            edits.push(SexpEdit::insert(
+                *end,
+                format!("{separator}(generator_version \"10.0\")"),
+            ));
+        }
+    }
+    edits
+}
+
+/// Hold a generated symbol to what was asked for, before it is written.
+fn refuse_symbol_that_differs(
+    library: &SexpNode,
+    name: &str,
+    properties: &SymbolProperties,
+    hidden_pins: &[String],
+) -> Result<(), CallToolResult> {
+    let agrees = library
+        .find_all("symbol")
+        .into_iter()
+        .find(|symbol| symbol.get(1).and_then(SexpNode::as_str) == Some(name))
+        .is_some_and(|symbol| {
+            let hidden = descendants_with_head(symbol, "pin")
+                .into_iter()
+                .filter(|pin| pin_is_hidden(pin))
+                .filter_map(|pin| pin.find_str("number"));
+            SymbolProperties::from_symbol(symbol).as_ref() == Ok(properties)
+                && sorted_pin_numbers(hidden) == hidden_pins
+        });
+    if agrees {
+        return Ok(());
+    }
+    Err(invalid_library_argument(
+        "name",
+        "the generated symbol does not read back as requested; nothing was written",
+    ))
+}
+
 async fn handle_create_symbol(
     args: &serde_json::Value,
     _ctx: &ToolContext,
@@ -4248,26 +4440,22 @@ async fn handle_create_symbol(
             LIBRARY_IDENTIFIER_REQUIREMENT,
         ));
     }
-    let value_str = args["value"].as_str().unwrap_or(name);
-    // `~` is KiCAD's legacy "no datasheet" placeholder. Its library loader
-    // normalises it to the empty string and its schematic lib_symbols loader
-    // does not, so a symbol carrying `~` never matches its own library copy in
-    // ERC. Write the normalised form on both paths.
-    let datasheet = match args["datasheet"].as_str().unwrap_or("") {
-        "~" => "",
-        s => s,
+    let SymbolArgs {
+        value,
+        properties,
+        show_names,
+        show_numbers,
+        items,
+    } = match SymbolArgs::parse(args) {
+        Ok(parsed) => parsed,
+        Err(error) => return Ok(error),
     };
-    let show_names = args["show_pin_names"].as_bool().unwrap_or(true);
-    let show_numbers = args["show_pin_numbers"].as_bool().unwrap_or(true);
-
+    let hidden_pins = items.hidden_pins();
     let SymbolItems {
         pins,
         units: unit_objs,
         power_pins,
-    } = match parse_symbol_items(args) {
-        Ok(items) => items,
-        Err(error) => return Ok(error),
-    };
+    } = items;
 
     // Optional conventional body shape. `glyph` may be set at the symbol level
     // (a default for every unit) and/or per unit (overriding the default).
@@ -4478,6 +4666,7 @@ async fn handle_create_symbol(
                     .iter()
                     .find(|second| {
                         first.number != second.number
+                            && !first.is_hidden_duplicate(second)
                             && (first.x - second.x).abs() < POSITION_EPSILON
                             && (first.y - second.y).abs() < POSITION_EPSILON
                     })
@@ -4538,26 +4727,14 @@ async fn handle_create_symbol(
              (effects (font (size 1.27 1.27))))"
         )
     };
-    let hidden_property = |name: &str, value: &str| {
-        let name = konnect_sexp::escaped_string(name);
-        let value = konnect_sexp::escaped_string(value);
-        format!(
-            "\n    (property \"{name}\" \"{value}\" (at 0 0 0) \
-             (show_name no) (do_not_autoplace no) (hide yes) \
-             (effects (font (size 1.27 1.27))))"
-        )
-    };
-
     let symbol_sexp = format!(
-        "\n  (symbol \"{}\"{}{}\n    (exclude_from_sim no)\n    (in_bom yes)\n    (on_board yes)\n    (in_pos_files yes)\n    (duplicate_pin_numbers_are_jumpers no){}{}{}{}{}{}\n    (embedded_fonts no)\n  )",
+        "\n  (symbol \"{}\"{}{}\n    (exclude_from_sim no)\n    (in_bom yes)\n    (on_board yes)\n    (in_pos_files yes)\n    (duplicate_pin_numbers_are_jumpers no){}{}{}{}\n    (embedded_fonts no)\n  )",
         konnect_sexp::escaped_string(name),
         numbers,
         names,
         visible_property("Reference", ref_prefix, ref_y),
-        visible_property("Value", value_str, value_y),
-        hidden_property("Footprint", ""),
-        hidden_property("Datasheet", datasheet),
-        hidden_property("Description", ""),
+        visible_property("Value", value.unwrap_or(name), value_y),
+        properties.clauses(),
         units_sexp
     );
 
@@ -4579,34 +4756,19 @@ async fn handle_create_symbol(
             "Symbol '{name}' already exists in library"
         );
     }
-    // If file doesn't exist, create scaffold
-    let content = if let Some(source) = &expected {
-        let mut content = source.clone();
-        content = content.replace("(version 20240108)", "(version 20251024)");
-        if !content.contains("(generator_version ") {
-            if let Some(position) = content.find("(generator \"") {
-                if let Some(end) = content[position..].find(')') {
-                    let insert_at = position + end + 1;
-                    content.insert_str(insert_at, "\n  (generator_version \"10.0\")");
-                }
-            }
-        }
-        content
-    } else {
+    let content = expected.clone().unwrap_or_else(|| {
         "(kicad_symbol_lib\n  (version 20251024)\n  (generator \"konnect\")\n  \
          (generator_version \"10.0\")\n)\n"
             .to_string()
-    };
-
-    // The existing or generated root was validated above. Locate its
-    // closing delimiter after updating the format metadata.
-    let (_, end) = find_balanced_block(&content, 0)
+    });
+    let (start, end) = find_balanced_block(&content, 0)
         .ok_or_else(|| anyhow::anyhow!("unbalanced symbol library root"))?;
-    let new_content = apply_edits(
-        content,
-        vec![SexpEdit::insert(end - 1, format!("{symbol_sexp}\n"))],
-    );
-    if let Err(error) = parse_library_document(&new_content, "kicad_symbol_lib", "library_path") {
+    let mut edits = symbol_library_header_edits(&content, start);
+    edits.push(SexpEdit::insert(end - 1, format!("{symbol_sexp}\n")));
+    let new_content = apply_edits(content, edits);
+    if let Err(error) = parse_library_document(&new_content, "kicad_symbol_lib", "library_path")
+        .and_then(|(root, _)| refuse_symbol_that_differs(&root, name, &properties, &hidden_pins))
+    {
         return Ok(error);
     }
     if let Some(parent) = lib_path.parent() {
@@ -4626,6 +4788,8 @@ async fn handle_create_symbol(
         "power_pin_count": power_pin_count
     });
     result["units"] = json!(units_report);
+    result["properties"] = properties.to_json();
+    result["hidden_pins"] = json!(hidden_pins);
     if !warnings.is_empty() {
         result["warnings"] = json!(warnings);
     }
@@ -5244,7 +5408,8 @@ async fn handle_get_symbol_info(
                 "name": pin.find("name").and_then(|n| n.get(1)).and_then(|n| n.as_str()).unwrap_or(""),
                 "type": pin_type,
                 "x": round6(px),
-                "y": round6(py)
+                "y": round6(py),
+                "hide": pin_is_hidden(pin)
             })
         })
         .collect();

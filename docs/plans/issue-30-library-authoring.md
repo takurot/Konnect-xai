@@ -17,9 +17,9 @@ Line numbers are in `crates/konnect-core/src/tools/` unless a path is given.
 
 | # | Gap | Status | Evidence |
 |---|---|---|---|
-| G1 | `create_symbol` writes empty `Footprint` and `Description`; no keywords, `ki_fp_filters` or custom fields | Open. Only `datasheet` was added (`1685de5e`, upstream PR #235) | `library.rs:4911-4913` still writes `hidden_property("Footprint", "")` and `hidden_property("Description", "")`. The schema (`library.rs:248-295`) has no `footprint`, `description`, `keywords`, `fp_filters` or `fields` |
+| G1 | `create_symbol` writes empty `Footprint` and `Description`; no keywords, `ki_fp_filters` or custom fields | Done in S1. Was open: only `datasheet` was added (`1685de5e`, upstream PR #235) | `library.rs:4911-4913` still writes `hidden_property("Footprint", "")` and `hidden_property("Description", "")`. The schema (`library.rs:248-295`) has no `footprint`, `description`, `keywords`, `fp_filters` or `fields` |
 | G2 | No tool sets those properties on an existing library symbol | Open | No `set_symbol_properties` or other `.kicad_sym` editor: `git log -S set_symbol_properties` is empty, `tool-directory.md:353-374` lists only `create_symbol`, `delete_symbol` and readers. `edit_schematic_component` (`tool-directory.md:98`, #37 plan) edits placed instances, not the library |
-| G3 | Hide individual pins | Open | `emit_pin` (`library.rs:3446-3472`) never writes `(hide yes)`; `pin_item_schema` (`library.rs:58-90`) has no `hide`. Only symbol-wide `show_pin_names` / `show_pin_numbers` exist (`library.rs:4869-4884`) |
+| G3 | Hide individual pins | Done in S1. Was open | `emit_pin` (`library.rs:3446-3472`) never writes `(hide yes)`; `pin_item_schema` (`library.rs:58-90`) has no `hide`. Only symbol-wide `show_pin_names` / `show_pin_numbers` exist (`library.rs:4869-4884`) |
 | G4 | Edit a library symbol's pins in place | Open | No `edit_symbol_pin`: `git log -S edit_symbol_pin` is empty, not in `tool-directory.md` |
 | G5 | Oval (slot) drills | Done in P2. Was partial: read and live done, authoring open | Authoring: `create_footprint` schema `drill` is a number (`library.rs:119`), writer emits `(drill {d})` (`library.rs:842-846`). Read: `file_pad_drill` (`pcb_components.rs:3652-3667`). Live: `extract_pad_definitions` (`pcb_components.rs:272-288`) and `DsOblong` (`konnect-ipc/src/client.rs:4296-4300`), PR #65. **Defect found:** `edit_footprint_pad` with `drill` rewrites the clause by substring up to the first `)` (`library.rs:1554-1564`), so `(drill oval 1 2)` silently becomes `(drill 1)`, a round hole. With an offset, `(drill oval 1 2 (offset 0 1))`, the substring stops at the offset's `)` and the edited pad gains a stray `)`; the whole-document balance check (`parse_library_document`, `library.rs:1312-1345`) then refuses the write, so nothing is written, but the error blames a malformed `footprint_path` instead of the drill (both inferred from the code, not run) |
 | G6 | Drill offset | Done in P1a (read) and P2 (authoring, live). Was open on every path | Authoring has no argument. Live refuses any nested drill clause (`library_footprint.rs:456-462`), a named refusal. **Defect found:** the saved-file pad reader looks for `offset` as a direct pad child (`pcb_components.rs:3732-3737`, `SexpNode::find` is direct-child only, `konnect-sexp/src/parser.rs:54`), but KiCad writes it inside `(drill … (offset x y))`, so `get_footprint_info include_pads` and saved `get_component_pads` report no offset for a pad that has one (inferred from the code) |
@@ -136,7 +136,9 @@ that only appear in Konnect-authored test text do not count.
 | A chamfered pad's `roundrect_rratio` | Always written; an absent one becomes 0.25. Konnect writes 0 unless the call gives one | P3 (measured) |
 | Zero `solder_mask_margin`, `solder_paste_margin`, `solder_paste_margin_ratio` | Dropped from a footprint with no version or one up to 20240201; kept from 20240202 | P3 (measured) |
 | `solder_mask_margin`, `solder_paste_margin`, `solder_paste_margin_ratio` | Kept, negative too, in the child order above. Paste ratio -2 and 1000 are kept; the Gerber paste opening is gone from -0.5 down | P3 (measured) |
-| Pin `(hide yes)` after `(length …)` | Observed in a KiCad 10 schematic's embedded symbol (`rotate_fields_kicad10.kicad_sch:503-506`); not yet in a `.kicad_sym` | S1 |
+| Pin `(hide yes)` after `(length …)` | Observed in a KiCad 10 schematic's embedded symbol (`rotate_fields_kicad10.kicad_sch:503-506`) and kept there by headless KiCad 10.0.8 `sym upgrade --force`, `symbol_properties_kicad10.kicad_sym`. A bare `hide` is rewritten as `(hide yes)`, and `(hide no)` is dropped | S1 (measured) |
+| Symbol property order: mandatory, user fields, `ki_keywords`, `ki_fp_filters` | Kept by the same command; an empty `ki_*` record is dropped | S1 (measured) |
+| Hidden `power_in` pin | `sch export netlist` joins every copy to the global net named after the pin; a hidden `passive` pin joins only what it sits on | S1 (measured) |
 | Footprint keepout `zone` layout | Observed in stock `ESP32-WROOM-32.kicad_mod` (all-copper form); single-layer form unverified | P6 |
 
 **Measurement step.** The first slice that writes an unverified token starts
@@ -615,6 +617,20 @@ their own worktree. Sizes count production and test lines together.
   `Footprint` (existing behavior, now non-empty), and `sch erc` raises no
   `lib_symbol_mismatch`, diffed against a frozen report.
 
+- **Decided in S1.**
+  - `FieldName` applies #37's rules only. A colon or quote in a field name is
+    accepted, since KiCad keeps both; `valid_library_identifier` stays for
+    symbol names.
+  - Control characters are refused in every property argument, `value` and
+    `datasheet` included. Pin names keep today's rule.
+  - There is no `PinSpec`. Pins stay JSON objects validated in
+    `parse_symbol_items`, which gained `hide` and the checks for the values
+    that were defaulted.
+  - A hidden pin may share a point with a pin of the same name in
+    `power_pins`, which refused every shared point before.
+  - `sch erc` does not compare a pin's visibility, so the `sym upgrade`
+    comparison covers `hide`.
+
 ### S2. Edit an existing library symbol's properties (L, about 700 lines)
 
 - **Scope.** New tool (name in Q2). Set, remove and rename user fields and set
@@ -798,7 +814,9 @@ in its slice:
 - P4: the courtyard of a footprint with SMD pads on the back moves to, or is
   repeated on, `B.CrtYd`, and the response has one more key.
 - S1: non-string `value` or `datasheet` and non-boolean pin-visibility flags
-  sent directly to the handler are refused instead of defaulted.
+  sent directly to the handler are refused instead of defaulted, as are
+  malformed `glyph` values and pin positions, lengths and styles. Control
+  characters in `value` and `datasheet` are refused.
 - S2/S3: one or two new tools in the `library` toolset (17 of 20 today);
   `ToolsetMeta.tool_count` and `tool-directory.md` change with them.
 

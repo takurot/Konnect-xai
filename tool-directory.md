@@ -364,7 +364,7 @@ and Windows servers do not.
 | `set_footprint_models` | Atomically append, replace, or delete one or more top-level 3D model blocks with optional offset, scale, and rotation transforms. |
 | `register_footprint_library` | Register an existing `.pretty` directory (absolute path) in the KiCAD global or project library table; `project` is the `.kicad_pro` or its directory. Reports `inserted`/`unchanged`/`updated`; a nickname bound to another URI fails with `state: "conflict"` and the table's `uri`. Set `replace_existing` to update a stale URI in place while preserving entry metadata. |
 | `list_footprint_libraries` | List all registered footprint libraries (global and/or project). |
-| `create_symbol` | Create a new KiCAD schematic symbol and append it to a `.kicad_sym` library. |
+| `create_symbol` | Create a new KiCAD schematic symbol and append it to a `.kicad_sym` library, with its footprint, description, keywords, footprint filters, user fields and hidden pins. |
 | `delete_symbol` | Delete a symbol definition from a `.kicad_sym` library. |
 | `list_symbols_in_library` | List all symbol names defined in a `.kicad_sym` library file. |
 | `register_symbol_library` | Register an existing `.kicad_sym` file (absolute path) in the KiCAD global or project symbol table; `project` is the `.kicad_pro` or its directory. Reports `inserted`/`unchanged`/`updated`; a nickname bound to another URI fails with `state: "conflict"` and the table's `uri`. Set `replace_existing` to update a stale URI in place while preserving entry metadata. |

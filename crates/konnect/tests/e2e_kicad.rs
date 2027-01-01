@@ -678,6 +678,118 @@ fn back_side_courtyards_collide_only_on_the_back() {
     assert_eq!(drc_places(&report), drc_places(&frozen));
 }
 
+/// The properties and hidden pins `create_symbol` writes keep their KiCad
+/// meaning, and a placed copy agrees with its library.
+#[test]
+#[ignore = "requires kicad-cli; run via e2e workflow"]
+fn symbol_properties_and_hidden_pins_survive_kicad_upgrade_and_erc() {
+    let kicad_cli = find_kicad_cli().expect("kicad-cli not found; set KICAD_CLI or install KiCad");
+    let area = tempfile::tempdir().unwrap();
+    let fixtures =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../konnect-core/tests/fixtures");
+    let project = area.path().join("p");
+    let library = project.join("Parts.kicad_sym");
+    let schematic = project.join("p.kicad_sch");
+    let args = std::fs::read(fixtures.join("symbol_properties.args.json")).unwrap();
+    let mut args: Value = serde_json::from_slice(&args).unwrap();
+    args["library_path"] = json!(library);
+    let mut mcp = Mcp::spawn_with_home(&kicad_cli, Some(&area.path().join("home")));
+    mcp.load("library");
+    mcp.load("sch_components");
+    mcp.tool("create_project", json!({"name": "p", "path": project}));
+    mcp.tool("create_symbol", args);
+
+    let upgraded = |name: &str| {
+        let output = area.path().join(name);
+        let result = Command::new(&kicad_cli)
+            .args(["sym", "upgrade", "--force", "--output"])
+            .arg(&output)
+            .arg(&library)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        kicad_text(&output)
+    };
+    let frozen = kicad_text(&fixtures.join("symbol_properties_kicad10.kicad_sym"));
+    assert_eq!(upgraded("Up.kicad_sym"), frozen);
+    // Negative control: a pin shown before the upgrade shows after it.
+    let written = std::fs::read_to_string(&library).unwrap();
+    let shown = written.replacen("\n      (hide yes)", "", 1);
+    assert_ne!(shown, written);
+    std::fs::write(&library, shown).unwrap();
+    assert_ne!(upgraded("Shown.kicad_sym"), frozen);
+    std::fs::write(&library, &written).unwrap();
+
+    mcp.tool(
+        "register_symbol_library",
+        json!({"library_path": library, "nickname": "Parts", "scope": "project", "project": project}),
+    );
+    for (reference, x) in [("U1", 50.8), ("U2", 101.6)] {
+        let placed = body(&mcp.tool(
+            "add_schematic_component",
+            json!({"schematic": schematic, "lib_id": "Parts:Sensor", "reference": reference, "x": x, "y": 50.8}),
+        ));
+        assert_eq!(placed["footprint"], "Package_SO:SOIC-8_3.9x4.9mm_P1.27mm");
+    }
+    let erc = || {
+        let path = area.path().join("erc.json");
+        let result = Command::new(&kicad_cli)
+            .args(["sch", "erc", "--format", "json", "--severity-all", "-o"])
+            .arg(&path)
+            .arg(&schematic)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        erc_places(&serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap())
+    };
+    let frozen = std::fs::read(fixtures.join("symbol_properties_erc_kicad10.json")).unwrap();
+    let frozen = erc_places(&serde_json::from_slice(&frozen).unwrap());
+    assert!(!frozen.iter().any(|(rule, _)| rule == "lib_symbol_mismatch"));
+    assert_eq!(erc(), frozen);
+    // Control: KiCad compares the field, and reports both placed copies.
+    std::fs::write(&library, written.replace("SENS-1", "SENS-2")).unwrap();
+    let changed = erc();
+    let mismatches = changed
+        .iter()
+        .filter(|(rule, _)| rule == "lib_symbol_mismatch");
+    assert_eq!(mismatches.count(), 2, "{changed:?}");
+
+    // The hidden `power_in` pins join one net by name; the stacked ground
+    // joins the pin it sits on.
+    let netlist = area.path().join("p.net");
+    let result = Command::new(&kicad_cli)
+        .args(["sch", "export", "netlist", "-o"])
+        .arg(&netlist)
+        .arg(&schematic)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let netlist = konnect_sexp::parse_sexp(&kicad_text(&netlist)).unwrap();
+    let net_of = |pin: [&str; 2]| {
+        let nets = netlist.find("nets").unwrap().find_all("net").into_iter();
+        let mut nets = nets.filter(|net| {
+            let mut nodes = net.find_all("node").into_iter();
+            nodes.any(|node| ["ref", "pin"].map(|tag| node.find_str(tag).unwrap()) == pin)
+        });
+        nets.next().unwrap().find_str("name").unwrap().to_string()
+    };
+    assert_eq!(net_of(["U1", "5"]), "VDDIO");
+    assert_eq!(net_of(["U2", "5"]), "VDDIO");
+    assert_eq!(net_of(["U1", "3"]), net_of(["U1", "2"]));
+}
+
+/// Each ERC violation's rule and places. Whether the footprint's library is
+/// installed depends on the host, so that rule is left out.
+fn erc_places(report: &Value) -> Vec<(String, Vec<String>)> {
+    let sheets = report["sheets"].as_array().unwrap();
+    let violations: Vec<&Value> = sheets
+        .iter()
+        .flat_map(|sheet| sheet["violations"].as_array().unwrap())
+        .filter(|violation| violation["type"] != "footprint_link_issues")
+        .collect();
+    drc_places(&json!({ "violations": violations }))
+}
+
 /// Each violation's rule and where its items are. KiCad translates the item
 /// descriptions, so those cannot name the parts.
 fn drc_places(report: &Value) -> Vec<(String, Vec<String>)> {

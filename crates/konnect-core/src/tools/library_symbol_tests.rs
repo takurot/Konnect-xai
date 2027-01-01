@@ -332,3 +332,119 @@ async fn the_schema_advertises_the_pin_styles_the_handler_accepts() {
     }
     assert_eq!(pins["hide"]["type"], "boolean");
 }
+
+#[test]
+fn a_symbol_that_reads_back_differently_is_refused() {
+    let properties =
+        SymbolProperties::from_args(&json!({"fields": {"MPN": "A"}, "keywords": "k"})).unwrap();
+    let symbol = |clauses: &str, hide: &str| {
+        let source = format!("(kicad_symbol_lib (symbol \"X\" {clauses} (symbol \"X_0_1\" (pin input line (at 0 0 0) (length 1) {hide} (name \"A\") (number \"1\")))))");
+        parse_sexp(&source).unwrap()
+    };
+    let hidden = ["1".to_string()];
+    let check = |library| refuse_symbol_that_differs(&library, "X", &properties, &hidden);
+    let clauses = properties.clauses();
+    check(symbol(&clauses, "(hide yes)")).unwrap();
+    for (case, library) in [
+        ("shown pin", symbol(&clauses, "")),
+        (
+            "changed field",
+            symbol(&clauses.replace("\"A\"", "\"B\""), "(hide yes)"),
+        ),
+        ("lost properties", symbol("", "(hide yes)")),
+        ("no symbol", parse_sexp("(kicad_symbol_lib)").unwrap()),
+    ] {
+        let refused = check(library).expect_err(case);
+        assert_eq!(refused_field(&refused), "name", "{case}");
+    }
+}
+
+/// A hidden pin may sit on a visible one of the same name, which is how a
+/// duplicate ground is drawn. KiCad connects the two.
+#[tokio::test]
+async fn a_hidden_power_pin_may_stack_on_the_visible_pin_of_the_same_name() {
+    let unit = json!({"pins": [pin("1", "input", json!({}))]});
+    let ground = |number: &str, name: &str, hide: bool| {
+        json!({
+            "number": number, "name": name, "type": "power_in",
+            "x": 0, "y": -7.62, "angle": 90, "hide": hide
+        })
+    };
+    for (case, first, second, accepted) in [
+        ("hidden duplicate", "GND", ground("9", "GND", true), true),
+        ("visible duplicate", "GND", ground("9", "GND", false), false),
+        ("another net", "GND", ground("9", "VEE", true), false),
+        ("unnamed pins", "~", ground("9", "~", true), false),
+    ] {
+        let (_dir, path) = library(None);
+        let power = [ground("4", first, false), second];
+        let result = create(&path, json!({"units": [unit], "power_pins": power})).await;
+        if accepted {
+            assert!(!result.is_error, "{case}: {}", body(&result));
+        } else {
+            assert_eq!(refused_field(&result), "power_pins", "{case}");
+        }
+    }
+}
+
+const ARGS: &str = include_str!("../../tests/fixtures/symbol_properties.args.json");
+
+/// The library `kicad-cli sym upgrade` wrote from the tool's output
+/// (`symbol_properties_kicad10.README.md`).
+const KICAD: &str = include_str!("../../tests/fixtures/symbol_properties_kicad10.kicad_sym");
+
+/// `node` with its numbers rounded to a nanometre.
+fn rounded(node: &SexpNode) -> SexpNode {
+    match node {
+        SexpNode::Atom(text) => match text.parse::<f64>() {
+            Ok(number) => SexpNode::Atom(round6(number).to_string()),
+            Err(_) => node.clone(),
+        },
+        SexpNode::Str(_) => node.clone(),
+        SexpNode::List(children) => SexpNode::List(children.iter().map(rounded).collect()),
+    }
+}
+
+/// Every property by name and every pin by unit and number.
+fn clauses(source: &str) -> std::collections::BTreeMap<String, SexpNode> {
+    let root = parse_sexp(source).unwrap();
+    let symbol = root.find("symbol").unwrap();
+    let properties = symbol.find_all("property").into_iter().map(|property| {
+        let name = property.get(1).unwrap().as_str().unwrap();
+        (format!("property {name}"), rounded(property))
+    });
+    let units = symbol.find_all("symbol").into_iter();
+    let pins = units.flat_map(|unit| {
+        let name = unit.get(1).unwrap().as_str().unwrap();
+        let pins = unit.find_all("pin").into_iter();
+        pins.map(move |pin| {
+            let number = pin.find_str("number").unwrap();
+            (format!("pin {name} {number}"), rounded(pin))
+        })
+    });
+    properties.chain(pins).collect()
+}
+
+#[tokio::test]
+async fn kicad_keeps_every_property_and_pin_of_a_created_symbol() {
+    let (_dir, path) = library(None);
+    let mut args: serde_json::Value = serde_json::from_str(ARGS).unwrap();
+    args["library_path"] = json!(path);
+    let result = handle_create_symbol(&args, &ctx()).await.unwrap();
+    assert!(!result.is_error, "{}", body(&result));
+    let written = std::fs::read_to_string(&path).unwrap();
+    let kicad = clauses(KICAD);
+    assert_eq!(kicad.len(), 16);
+    assert_eq!(clauses(&written), kicad);
+    // Negative controls: one lost clause is a difference.
+    for lost in [
+        "\n      (hide yes)",
+        " (hide yes)",
+        "SOIC*3.9x4.9mm* ",
+        "SENS-1",
+    ] {
+        let without = written.replacen(lost, "", 1);
+        assert_ne!(without, written, "{lost}");
+        assert_ne!(clauses(&without), kicad, "{lost}");
+    }
+}
