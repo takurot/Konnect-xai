@@ -51,6 +51,9 @@ mod anchor;
 #[path = "sch_power_guard.rs"]
 mod guard;
 
+#[path = "sch_power_rail.rs"]
+pub(super) mod rail;
+
 #[cfg(test)]
 #[path = "sch_power_anchor_tests.rs"]
 mod anchor_tests;

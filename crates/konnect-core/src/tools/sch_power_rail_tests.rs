@@ -4,9 +4,10 @@
 //! positions kicad-cli 10.0.8 ERC reports for the fixture
 //! (`power_rows_kicad10.README.md`).
 
+use super::rail::{add_rail, RailRequest};
 use super::tests::{
     assert_kind, body, ctx, fixture, junctions, kicad_erc_types, kicad_nets,
-    kicad_upgrade_is_stable, label, part, read, resistor, sheet, wire,
+    kicad_upgrade_is_stable, label, part, read, resistor, sheet, sheet_block, wire,
 };
 use crate::mcp::protocol::CallToolResult;
 use crate::tools::{fail_next_committed_read, CommittedRead, ServerConfig, ToolDef};
@@ -358,6 +359,22 @@ async fn a_junction_that_reaches_an_unrequested_net_blames_its_pin() {
     assert!(body.to_string().contains("R2 pin 2"), "{body}");
 }
 
+/// A wire from R1 pin 2 leaves the sheet through sheet pin `VCC_PIC`.
+#[tokio::test]
+async fn a_pin_whose_net_leaves_through_another_sheet_pin_is_blamed() {
+    let items = [
+        resistor("R1", 101.6, 101.6),
+        resistor("R2", 76.2, 101.6),
+        wire(101.6, 105.41, 165.1, 105.41, "w-pin"),
+        sheet_block("VCC_PIC", 165.1, 105.41),
+    ];
+    let (_dir, path) = fixture(&sheet(&items));
+    let pins = [("R2", "2"), ("R1", "2")];
+    let (body, failures) = refused(&path, rail("GND", &pins), "would_join_nets").await;
+    assert_eq!(failures, failing(&[(1, "would_join_nets")]), "{body}");
+    assert!(body.to_string().contains("VCC_PIC"), "{body}");
+}
+
 /// A flag names no net, so a junction that joins two requested pins is not
 /// what the call asked for.
 #[tokio::test]
@@ -397,7 +414,11 @@ async fn a_rail_without_a_power_symbol_is_refused() {
     let (body, _) = refused(&path, args, "invalid_argument").await;
     assert_eq!(body["error"]["field"], "power_net", "{body}");
     let args = rail("NO_SUCH_RAIL_zq9", &[("R1", "2")]);
-    refused(&path, args, "lib_symbol_not_found").await;
+    let (body, _) = refused(&path, args, "batch_failed").await;
+    assert!(
+        body["message"].to_string().contains("NO_SUCH_RAIL_zq9"),
+        "{body}"
+    );
 }
 
 /// The writer stores six decimals, and 100.0000499 becomes 100.00005, which
@@ -427,12 +448,14 @@ async fn the_same_call_twice_writes_once() {
     assert_eq!(second["outcome"]["applied"], json!([0, 1, 2]), "{second}");
     assert_eq!(second["outcome"]["written"], false, "{second}");
     assert_eq!(second["groups"], json!([]), "{second}");
+    // KiCad joins every GND symbol on the sheet by name, so the first one
+    // stands for the net of each pin.
     assert_eq!(
         second["already_connected"][2],
         json!({
             "index": 2, "reference": "C1", "pin_number": "2",
-            "existing_reference": first["groups"][1]["reference"],
-            "existing_uuid": first["groups"][1]["uuid"],
+            "existing_reference": first["groups"][0]["reference"],
+            "existing_uuid": first["groups"][0]["uuid"],
         }),
         "{second}"
     );
@@ -486,6 +509,24 @@ async fn a_failed_readback_is_uncertain() {
     assert_eq!(body["outcome"]["status"], "uncertain", "{body}");
     assert_eq!(body["outcome"]["applied"], json!([]), "{body}");
     assert_eq!(points(&path, "power:GND").len(), 2);
+}
+
+#[test]
+fn a_concurrent_edit_between_read_and_write_is_a_conflict() {
+    let (_dir, path) = kicad_fixture();
+    let external = FIXTURE.replace("(paper \"A4\")", "(paper \"A3\")");
+    std::fs::write(&path, &external).unwrap();
+    let request = RailRequest::parse(&rail("GND", &[("C1", "2")]))
+        .unwrap_or_else(|_| panic!("a valid request"));
+    let error = add_rail(&path, FIXTURE, &request).expect_err("stale bytes must not win");
+    assert!(
+        matches!(
+            error.downcast_ref::<konnect_sexp::SexpError>(),
+            Some(konnect_sexp::SexpError::Conflict { .. })
+        ),
+        "{error:?}"
+    );
+    assert_eq!(read(&path), external, "the external edit survives");
 }
 
 #[tokio::test]
