@@ -375,6 +375,7 @@ async fn a_hidden_power_pin_may_stack_on_the_visible_pin_of_the_same_name() {
         ("visible duplicate", "GND", ground("9", "GND", false), false),
         ("another net", "GND", ground("9", "VEE", true), false),
         ("unnamed pins", "~", ground("9", "~", true), false),
+        ("blank names", "", ground("9", "", true), false),
     ] {
         let (_dir, path) = library(None);
         let power = [ground("4", first, false), second];

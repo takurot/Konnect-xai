@@ -4254,7 +4254,8 @@ impl ResolvedPin {
     /// Whether one pin of the pair is a hidden copy of the other, such as a
     /// second ground. Stacking them is how they are connected.
     fn is_hidden_duplicate(&self, other: &Self) -> bool {
-        (self.hide || other.hide) && self.name == other.name && self.name != "~"
+        let named = !matches!(self.name.trim(), "" | "~");
+        named && (self.hide || other.hide) && self.name == other.name
     }
 
     /// How far the pin was moved, or `None` when the caller named no position.
