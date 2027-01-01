@@ -19,7 +19,7 @@ use konnect_sexp::{
     schematic::{
         extract_all_net_labels, extract_buses, extract_labels, extract_symbol_instances,
         extract_wires, find_lib_symbol, format_net_label, format_wire, pin_endpoint,
-        pin_outward_direction, read_schematic, symbol_bounds_for_instance, SymbolBounds,
+        pin_outward_direction, read_schematic, symbol_bounds_for_instance, LabelKind, SymbolBounds,
     },
     writer::{apply_edits, new_uuid, read_consistent, SexpEdit},
 };
@@ -27,7 +27,9 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use super::sch_connectivity::{ConnectivityIndex, COINCIDENT_TOLERANCE};
-use super::sch_route_safety::{allow_join, check_route, select_route};
+use super::sch_route_safety::{
+    allow_join, check_batch_stub, check_route, select_route, BatchStubRefusal,
+};
 // Re-use the single-item component placer and pin-to-pin router.
 use super::sch_annotate::opt_string;
 use super::sch_components::{
@@ -53,8 +55,9 @@ pub fn tools() -> Vec<ToolDef> {
              Writes per item: valid items land, each refused item is listed by \
              index in outcome.failures, and a call that applies nothing is an error \
              and writes nothing. \
-             Refuses the complete batch if a route \
-             touches an unselected net unless allow_join is explicitly true. \
+             Unless allow_join is explicitly true, a pin whose net already has another \
+             name or label scope is refused per item with would_join_nets, and a route \
+             that touches an unselected net refuses the complete batch. \
              Labels are sheet-local: a sheet instanced N times gets N independent nets. \
              Use add_power_symbol or a global_label for a rail shared by every instance, and \
              only a local label for one that must stay per-instance — power symbols and \
@@ -62,7 +65,7 @@ pub fn tools() -> Vec<ToolDef> {
             json!({
                 "type": "object",
                 "properties": {
-                    "allow_join": {"type":"boolean","default":false,"description":"Explicitly permit joining nets touched by the planned routes; otherwise the complete batch is refused."},
+                    "allow_join": {"type":"boolean","default":false,"description":"Explicitly permit giving a named net a second name and joining nets touched by the planned routes."},
                     "schematic": { "type": "string", "description": "Path to .kicad_sch file" },
                     "net_name": { "type": "string", "description": "Name of the net to connect pins to" },
                     "net": { "type": "string",
@@ -520,6 +523,11 @@ async fn handle_batch_connect_to_net(
         Err(error) => return Ok(error),
     };
     let label_type = opt_str(args, "label_type").unwrap_or("net_label");
+    let label_kind = if label_type == "global_label" {
+        LabelKind::GlobalLabel
+    } else {
+        LabelKind::NetLabel
+    };
     // Plain labels on the pin keep the string splice; anything else goes
     // through the editor model connect_to_net uses.
     let is_splice = stub_length == 0.0 && label_type == "net_label";
@@ -548,11 +556,11 @@ async fn handle_batch_connect_to_net(
     let mut added: Vec<serde_json::Value> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
     let mut result = BatchOutcome::new(pins.len());
-    // Label positions already carrying this net, so a second never lands on
+    // Label positions already carrying this label, so a second never lands on
     // the first. Seeded from the file, extended as we go.
     let mut labelled: Vec<(f64, f64)> = extract_labels(&tree)
         .iter()
-        .filter(|l| l.net == net_name)
+        .filter(|l| l.kind == label_kind && l.net == net_name)
         .map(|l| (l.x, l.y))
         .collect();
 
@@ -597,14 +605,23 @@ async fn handle_batch_connect_to_net(
             None => crate::tools::sch_wiring::insert_before_close(&content, &inserts)?,
         };
         let staged_tree = konnect_sexp::parse_sexp(&staged_source)?;
-        if let Err(refusal) = check_route(
+        match check_batch_stub(
             &staged_tree,
-            &[((px, py), (lx, ly))],
-            &[(px, py)],
-            Some(&net_name),
+            ((px, py), (lx, ly)),
+            &net_name,
+            label_kind,
             allow,
         ) {
-            return Ok(result.refuse(&refusal, Some(index), &sch_path));
+            Ok(()) => {}
+            Err(BatchStubRefusal::Route(refusal)) => {
+                return Ok(result.refuse(&refusal, Some(index), &sch_path));
+            }
+            Err(BatchStubRefusal::Name(refusal)) => {
+                let failure = ItemFailure::from_result(index, &refusal);
+                errors.push(failure.message.clone());
+                result.failures.push(failure);
+                continue;
+            }
         }
 
         // Symbols stack several pins on one endpoint; a label each renders as

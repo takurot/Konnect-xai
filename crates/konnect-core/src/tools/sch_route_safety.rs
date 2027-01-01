@@ -137,17 +137,7 @@ pub(crate) fn check_named_stub_route(
         return Ok(NamedStubRoute::AlreadyConnected);
     }
     if !allow_join {
-        let mut aliases = graph.aliases_of_root(root);
-        if !aliases.is_empty() {
-            aliases.insert(net.to_owned());
-            return Err(CallToolResult::error_kind(
-                ToolErrorKind::WouldJoinNets {
-                    nets: aliases.into_iter().collect(),
-                    at: vec![[x, y]],
-                },
-                "The selected endpoint uses a different net name or label scope. Set allow_join: true to join the nets explicitly.",
-            ));
-        }
+        refuse_named_root(&graph, root, (x, y), net)?;
         choose_route_on_graph(
             tree,
             &[vec![segment]],
@@ -159,6 +149,75 @@ pub(crate) fn check_named_stub_route(
         )?;
     }
     Ok(NamedStubRoute::Write)
+}
+
+/// Why [`check_batch_stub`] refused one item of a per-item batch.
+pub(crate) enum BatchStubRefusal {
+    /// The stub touches an unselected net: the complete batch is refused.
+    Route(CallToolResult),
+    /// The endpoint's net already has another name or scope: only this item is.
+    Name(CallToolResult),
+}
+
+/// The checks of [`check_named_stub_route`] for one item of a batch. The route
+/// is judged first, so a refused name never hides a crossing.
+pub(crate) fn check_batch_stub(
+    tree: &SexpNode,
+    segment: Segment,
+    net: &str,
+    label_kind: LabelKind,
+    allow_join: bool,
+) -> Result<(), BatchStubRefusal> {
+    if allow_join {
+        return Ok(());
+    }
+    let wires = extract_wires(tree);
+    let labels = extract_all_net_labels(tree);
+    let mut graph = net_graph_for_physical_links(tree, &wires, &labels);
+    let at = segment.0;
+    let root = graph.root_at(at.0, at.1);
+    let matches_request = |label: &Label| label.kind == label_kind && label.net == net;
+    let name = if labels
+        .iter()
+        .any(|label| matches_request(label) && graph.root_at(label.x, label.y) == root)
+    {
+        Ok(())
+    } else {
+        refuse_named_root(&graph, root, at, net)
+    };
+    choose_route_on_graph(
+        tree,
+        &[vec![segment]],
+        &[at],
+        &wires,
+        &labels,
+        graph,
+        matches_request,
+    )
+    .map_err(BatchStubRefusal::Route)?;
+    name.map_err(BatchStubRefusal::Name)
+}
+
+/// Refuse to name the net at `at` `net` when that net already has names.
+fn refuse_named_root(
+    graph: &NetGraph,
+    root: NetRoot,
+    at: Point,
+    net: &str,
+) -> Result<(), CallToolResult> {
+    let mut nets = graph.aliases_of_root(root);
+    if nets.is_empty() {
+        return Ok(());
+    }
+    let existing = nets.iter().cloned().collect::<Vec<_>>().join(", ");
+    nets.insert(net.to_owned());
+    Err(CallToolResult::error_kind(
+        ToolErrorKind::WouldJoinNets {
+            nets: nets.into_iter().collect(),
+            at: vec![[at.0, at.1]],
+        },
+        format!("The selected endpoint uses a different net name or label scope ({existing}). Set allow_join: true to join the nets explicitly."),
+    ))
 }
 
 /// The first candidate that joins no unselected net. When every candidate

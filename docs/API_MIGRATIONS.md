@@ -3,6 +3,30 @@
 Konnect's tool schemas are public API. This file records intentional argument
 removals and the supported replacement workflow.
 
+## Unreleased: `batch_connect_to_net` refuses a second net name per item (#293)
+
+`batch_connect_to_net` wrote its label on a pin whose net already had another
+name, and reported the item as applied. `connect_to_net` refuses the same
+request. The batch tool now applies the same check to each pin.
+
+- A pin whose net has names, none of them a label of the requested type and
+  name, is listed in `outcome.failures` and `errors` with kind
+  `would_join_nets`. The message gives the existing names. The other pins are
+  still written. When every pin is refused, the call is `batch_failed` and
+  writes nothing.
+- The label type counts. A `global_label` `SDA` on a net with only a local
+  label `SDA` is refused, and so is a local label on a net named by a power
+  symbol of the same name.
+- `allow_join: true` writes the second name, as before. A global label is now
+  also written where a local label of the same name sits, and a local label
+  where a global one sits. Before, the item was reported as `deduplicated` and
+  nothing was written.
+- A route that touches an unselected net still refuses the complete batch,
+  also when the pin itself has another name. A net with the same name but
+  another label type or a power symbol now counts as unselected.
+
+`connect_to_net`'s refusal message now also gives the existing names.
+
 ## Unreleased: one pad model for live placement and saved pad reads (#30)
 
 Live footprint placement and the saved pad readers now read each pad through
