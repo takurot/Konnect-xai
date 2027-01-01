@@ -1,5 +1,5 @@
 //! Footprints, traces and nets read from a saved `.kicad_pcb`, and the
-//! closed-board Value edit (#134).
+//! closed-board Value (#134) and lock (#37) edits.
 //!
 //! The readers here answer `get_component_list`, `find_component`,
 //! `query_traces` and `get_nets_list` when `board_source::read_board` says the
@@ -25,6 +25,7 @@ pub(crate) struct SavedFootprint {
     pub y: f64,
     pub rotation: f64,
     pub layer: String,
+    pub locked: bool,
 }
 
 impl SavedFootprint {
@@ -37,6 +38,7 @@ impl SavedFootprint {
             "y": konnect_sexp::geometry::round6(self.y),
             "rotation": self.rotation,
             "layer": self.layer,
+            "locked": self.locked,
         })
     }
 }
@@ -116,6 +118,7 @@ fn saved_footprint(fp: &SexpNode, index: usize) -> Result<SavedFootprint, String
         y,
         rotation,
         layer,
+        locked: konnect_sexp::board::footprint_locked(fp),
     })
 }
 
@@ -221,13 +224,13 @@ fn collect_net_names(node: &SexpNode, names: &mut BTreeSet<String>) {
     }
 }
 
-// ─── Closed-board Value edit ─────────────────────────────────────────────────
+// ─── Closed-board Value and lock edits ───────────────────────────────────────
 
-/// What a Value edit would do to the saved board.
+/// What an edit of one footprint would do to the saved board.
 #[derive(Debug)]
-pub(crate) struct ValueEditPlan {
+pub(crate) struct FootprintEditPlan {
     /// The replacement board text, or `None` when the footprint already holds
-    /// the requested Value and nothing needs writing.
+    /// the requested state and nothing needs writing.
     pub updated: Option<String>,
     /// The footprint as the planned content holds it.
     pub footprint: SavedFootprint,
@@ -250,7 +253,7 @@ pub(crate) fn plan_value_edit(
     content: &str,
     reference: &str,
     value: &str,
-) -> Result<ValueEditPlan, ClosedBoardError> {
+) -> Result<FootprintEditPlan, ClosedBoardError> {
     let tree = parse_board(content).map_err(ClosedBoardError::Unusable)?;
     let footprint_count = konnect_sexp::board::footprints(&tree).len();
     let (start, end) = footprint_block(content, reference)?;
@@ -258,7 +261,7 @@ pub(crate) fn plan_value_edit(
         .map_err(|error| ClosedBoardError::Unusable(format!("{error}")))?;
     let current = saved_footprint(&current, 0).map_err(ClosedBoardError::Unusable)?;
     if current.value.as_deref() == Some(value) {
-        return Ok(ValueEditPlan {
+        return Ok(FootprintEditPlan {
             updated: None,
             footprint: current,
         });
@@ -278,7 +281,7 @@ pub(crate) fn plan_value_edit(
                 "the planned Value edit did not read back as requested: {reason}"
             ))
         })?;
-    Ok(ValueEditPlan {
+    Ok(FootprintEditPlan {
         updated: Some(updated),
         footprint,
     })
@@ -315,6 +318,126 @@ pub(crate) fn verify_value_edit(
         ));
     }
     Ok(found)
+}
+
+/// The first board format with footprint locks as `(locked yes)`
+/// (`pcb_io_kicad_sexpr.h`, "footprint boolean format"); before it, `locked`.
+const FOOTPRINT_BOOLEAN_FORMAT: f64 = 20231212.0;
+
+/// Plan locking or unlocking `reference` in `content`, and verify that the
+/// planned text changes nothing but that lock.
+pub(crate) fn plan_lock_edit(
+    content: &str,
+    reference: &str,
+    locked: bool,
+) -> Result<FootprintEditPlan, ClosedBoardError> {
+    let board = parse_board(content).map_err(ClosedBoardError::Unusable)?;
+    let (start, end) = footprint_block(content, reference)?;
+    let footprint = &content[start..end];
+    let describe = |text: &str| {
+        konnect_sexp::parse_sexp(text)
+            .map_err(|error| error.to_string())
+            .and_then(|node| saved_footprint(&node, 0))
+            .map_err(ClosedBoardError::Unusable)
+    };
+    let current = describe(footprint)?;
+    if current.locked == locked {
+        return Ok(FootprintEditPlan {
+            updated: None,
+            footprint: current,
+        });
+    }
+
+    let mut planned = without_lock(footprint);
+    if locked {
+        let tokens = leading_tokens(&planned, 3);
+        let (name_end, next) = match tokens.as_slice() {
+            [_, (_, name_end), (next, _)] => (*name_end, *next),
+            _ => {
+                return Err(ClosedBoardError::Unusable(format!(
+                    "footprint '{reference}' has no contents"
+                )))
+            }
+        };
+        let clause = match board.find("version").and_then(|version| version.get_f64(1)) {
+            Some(version) if version < FOOTPRINT_BOOLEAN_FORMAT => " locked".to_string(),
+            _ => format!("{}(locked yes)", &planned[name_end..next]),
+        };
+        planned.insert_str(name_end, &clause);
+    }
+    let footprint = describe(&planned)?;
+    let updated = apply_edits(
+        content.to_string(),
+        vec![SexpEdit::replace(start, end, planned)],
+    );
+    verify_lock_edit(&board, &updated, reference, locked).map_err(|reason| {
+        ClosedBoardError::Unusable(format!(
+            "the planned lock edit did not read back as requested: {reason}"
+        ))
+    })?;
+    Ok(FootprintEditPlan {
+        updated: Some(updated),
+        footprint,
+    })
+}
+
+/// Whether a direct child of a footprint is its lock.
+pub(crate) fn is_lock_clause(child: &SexpNode) -> bool {
+    matches!(child, SexpNode::Atom(word) if word == "locked") || child.head() == Some("locked")
+}
+
+/// `footprint` without its lock clauses and the whitespace before each.
+fn without_lock(footprint: &str) -> String {
+    let edits = leading_tokens(footprint, usize::MAX)
+        .into_iter()
+        .skip(2)
+        .filter(|(start, end)| match &footprint[*start..*end] {
+            "locked" => true,
+            token => {
+                token.starts_with('(')
+                    && konnect_sexp::parse_sexp(token).is_ok_and(|node| is_lock_clause(&node))
+            }
+        })
+        .map(|(start, end)| SexpEdit::delete(footprint[..start].trim_end().len(), end))
+        .collect();
+    apply_edits(footprint.to_string(), edits)
+}
+
+/// Re-read planned board text: every item as in `before`, except that
+/// `reference` is now `locked`.
+fn verify_lock_edit(
+    before: &SexpNode,
+    updated: &str,
+    reference: &str,
+    locked: bool,
+) -> Result<(), String> {
+    let after = parse_board(updated)?;
+    let (before, after) = (
+        before.children().unwrap_or(&[]),
+        after.children().unwrap_or(&[]),
+    );
+    if before.len() != after.len() {
+        return Err("the number of board items changed".to_string());
+    }
+    fn unlocked(node: &SexpNode) -> impl Iterator<Item = &SexpNode> {
+        let children = node.children().unwrap_or(&[]).iter();
+        children.filter(|child| !is_lock_clause(child))
+    }
+    for (was, is) in before.iter().zip(after) {
+        let target = was.head() == Some("footprint")
+            && konnect_sexp::board::footprint_reference(was).as_deref() == Some(reference);
+        if target {
+            if konnect_sexp::board::footprint_locked(is) != locked {
+                return Err(format!("the lock of '{reference}' did not change"));
+            }
+            if !unlocked(was).eq(unlocked(is)) {
+                return Err(format!("another clause of '{reference}' changed"));
+            }
+        } else if was != is {
+            return Err("another board item changed".to_string());
+        }
+    }
+    Ok(())
 }
 
 /// Byte range of the one top-level footprint carrying `reference`.
@@ -523,6 +646,29 @@ mod tests {
         assert!(error.contains("1 footprints instead of 2"), "{error}");
         let error = verify_value_edit(LEGACY, "R9", "old", 1).unwrap_err();
         assert!(error.contains("missing"), "{error}");
+    }
+
+    #[test]
+    fn a_lock_readback_refuses_anything_but_the_requested_lock() {
+        let before = parse_board(LEGACY).unwrap();
+        let verify = |updated: &str| verify_lock_edit(&before, updated, "R1", true);
+        let locked = LEGACY.replace("\"R:R\"", "\"R:R\" locked");
+        assert_eq!(verify(&locked), Ok(()));
+        for (updated, reason) in [
+            (LEGACY.to_string(), "did not change"),
+            (locked.replace("\"old\"", "\"new\""), "another clause"),
+            (
+                locked.replace("(width 0.2)", "(width 0.3)"),
+                "another board item",
+            ),
+            (
+                locked.replace("(net 2 \"VCC\")\n", "\n"),
+                "number of board items",
+            ),
+        ] {
+            let error = verify(&updated).unwrap_err();
+            assert!(error.contains(reason), "{error}");
+        }
     }
 
     #[test]

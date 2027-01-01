@@ -287,6 +287,8 @@ pub struct IpcFootprint {
     pub position: IpcVector2,
     pub rotation: f64,
     pub layer: String,
+    /// KiCad's lock on the footprint, or `None` when it sent no lock state.
+    pub locked: Option<bool>,
 }
 
 /// A pad of a footprint placed on the board, read back from KiCad.

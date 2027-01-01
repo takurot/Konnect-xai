@@ -4895,6 +4895,36 @@ mod placement_boundary_contract_tests {
     }
 
     #[tokio::test]
+    async fn auto_placement_holds_a_footprint_that_edit_component_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = dir.path().join("locked.kicad_pcb");
+        std::fs::write(
+            &board,
+            outline(
+                &(footprint("A1", 15.0, 15.0, "F", &courtyard("F"))
+                    + &footprint("A2", 4.0, 4.0, "F", &courtyard("F"))),
+            ),
+        )
+        .unwrap();
+        let ctx = ctx_talking_to(String::new());
+        let moves = |plan: &serde_json::Value| plan["planned_moves"].as_array().unwrap().len();
+        let args = json!({ "board": board });
+        let free = body(&handle_auto_place(&args, &ctx).await.unwrap());
+        assert_eq!(moves(&free), 2);
+
+        let locked = crate::tools::pcb_components::handle_edit_component(
+            &json!({ "board": board, "reference": "A2", "locked": true }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert!(!locked.is_error, "{locked:?}");
+        let plan = body(&handle_auto_place(&args, &ctx).await.unwrap());
+        assert_eq!(plan["planned_moves"][0]["reference"], "A1", "{plan}");
+        assert_eq!(moves(&plan), 1);
+    }
+
+    #[tokio::test]
     async fn decoupling_distinguishes_missing_geometry_from_an_absent_reference() {
         let dir = tempfile::tempdir().unwrap();
         let board = dir.path().join("unmeasured.kicad_pcb");

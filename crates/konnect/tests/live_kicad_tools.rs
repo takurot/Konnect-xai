@@ -1072,3 +1072,73 @@ fn a_zone_is_listed_and_deleted_on_the_live_board() {
     );
     assert_eq!(std::fs::read(&board).unwrap(), before_file);
 }
+
+/// Turn the lock of every footprint of the open board over and back. Nothing
+/// else of the board may change, pads included.
+#[test]
+#[ignore = "requires KiCad's PCB Editor holding KONNECT_LIVE_KICAD_BOARD"]
+fn footprint_locks_round_trip_on_the_open_board() {
+    let board = std::path::PathBuf::from(
+        std::env::var("KONNECT_LIVE_KICAD_BOARD")
+            .expect("KONNECT_LIVE_KICAD_BOARD must name the open board"),
+    );
+    let socket = std::env::var("KICAD_API_SOCKET").expect("KICAD_API_SOCKET is required");
+    let before_file = std::fs::read(&board).unwrap();
+    let text = || {
+        KiCadIpcClient::new(&socket)
+            .save_document_to_string()
+            .unwrap()
+    };
+    let before = text();
+    let mut mcp = McpProcess::spawn(&socket);
+    mcp.tool("load_toolset", json!({"name": "pcb_components"}));
+    let mut call = |tool: &str, args: Value| -> Value {
+        let response = mcp.request("tools/call", json!({"name": tool, "arguments": args}));
+        let text = response["result"]["content"][0]["text"].as_str().unwrap();
+        serde_json::from_str(text).unwrap()
+    };
+    let listed = call("get_component_list", json!({"board": board}));
+    let components = listed["components"].as_array().unwrap();
+    let unique = |component: &&Value| {
+        let same = |other: &&Value| other["reference"] == component["reference"];
+        components.iter().filter(same).count() == 1
+    };
+    let (mut turned, mut refused) = (0, 0);
+    for component in components.iter().filter(unique) {
+        let (reference, was) = (&component["reference"], component["locked"] == true);
+        let target = json!({"board": board, "reference": reference});
+        let mut request = target.clone();
+        request["locked"] = json!(!was);
+        let edited = call("edit_component", request.clone());
+        if edited["error"]["kind"] == "plan_blocked" {
+            println!("LIVE_FOOTPRINT_LOCK_REFUSED {}", edited["message"]);
+            assert_eq!(call("find_component", target)["locked"], was);
+            refused += 1;
+            continue;
+        }
+        assert_eq!(edited["source"], "ipc", "{edited}");
+        assert_eq!(edited["changed"], true, "{edited}");
+        assert_eq!(edited["locked"], !was, "{edited}");
+        assert_eq!(call("edit_component", request.clone())["changed"], false);
+        assert_eq!(call("find_component", target)["locked"], !was);
+
+        request["locked"] = json!(was);
+        let restored = call("edit_component", request);
+        assert_eq!(restored["changed"], true, "{restored}");
+        assert_eq!(restored["locked"], was, "{restored}");
+        turned += 1;
+    }
+    println!("LIVE_FOOTPRINT_LOCKS turned over and back: {turned}, refused: {refused}");
+    assert!(turned > 0);
+    // KiCad builds the teardrops of an edited pad anew, and they are zones.
+    let items = |text: &str| -> Vec<SexpNode> {
+        let board = parse_sexp(text).unwrap();
+        let items = board.children().unwrap().iter();
+        items
+            .filter(|i| i.head() != Some("zone"))
+            .cloned()
+            .collect()
+    };
+    assert!(items(&before) == items(&text()), "more than a lock changed");
+    assert_eq!(std::fs::read(&board).unwrap(), before_file);
+}
