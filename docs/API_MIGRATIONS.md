@@ -3,6 +3,29 @@
 Konnect's tool schemas are public API. This file records intentional argument
 removals and the supported replacement workflow.
 
+## Unreleased: set a pad's net (#37)
+
+`edit_component` takes `pad` and `net` together, and an optional boolean `create_net`. Every
+copper pad of the footprint with that number gets the net; an empty `net` disconnects them.
+It works on the board open in KiCad 10.0.8 or newer, and edits the saved file only when no
+live KiCad holds the board.
+
+- A net that no item of the board has is refused as `invalid_argument` unless `create_net` is
+  true, because a misspelled name would make a new net. A board of KiCad 9 or older must
+  declare the net first: use `add_net`.
+- `pad` and `net` with `value` or `locked` are refused as `invalid_argument`. Make separate
+  calls.
+- A locked footprint is refused as `plan_blocked`. So is, on an open board, a footprint with a
+  part that KiCad's API would delete.
+- `previous_nets` names the nets that the pads had, with an empty name for no net and
+  null for a clause that Konnect cannot read.
+- The tracks, vias and zone fills on the pad keep their net. Check them, refill the zones and
+  run DRC.
+- "Update PCB from Schematic" puts the schematic's net back.
+
+To rename a placed footprint, use `edit_footprint_fields` with `field: "Reference"` and
+`text`.
+
 ## Unreleased: edit a library symbol's properties (#30)
 
 New tool `edit_library_symbol` in `library`. It takes `library_path` and

@@ -33,6 +33,7 @@ pub(crate) mod live_board;
 pub mod manufacturing;
 pub(crate) mod navigation_target;
 mod odb_archive;
+mod pad_net;
 #[cfg(test)]
 mod pad_readers_tests;
 mod pad_spec;

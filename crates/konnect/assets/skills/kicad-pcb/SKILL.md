@@ -510,6 +510,15 @@ a footprint that you did not lock. The lock does not stop `move_component`,
 `rotate_component`, `flip_component`, `set_component_placements`, `align_components` or
 `delete_component`: check it yourself first.
 
+### Connect a pad on a board without a schematic
+
+`edit_component` with `pad` and `net` sets the net of a placed footprint's pad, on the open
+board or in the saved file. `net: ""` disconnects it. For a net that the board does not have
+yet, add `create_net: true`; without it the call is refused, which catches a misspelled name.
+On a board with a schematic, change the schematic and sync instead: the sync puts the
+schematic's net back. The tracks, vias and zone fills on the pad are not edited, so check
+them, refill the zones and run DRC afterwards.
+
 ### Read `owner` before deciding on a board-edge violation
 
 Every violation item carries `owner` and `ownership_status`. Read them before

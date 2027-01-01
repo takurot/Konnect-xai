@@ -80,7 +80,7 @@ fn is_value_field(node: &SexpNode) -> bool {
     }
 }
 
-fn saved_footprint(fp: &SexpNode, index: usize) -> Result<SavedFootprint, String> {
+pub(crate) fn saved_footprint(fp: &SexpNode, index: usize) -> Result<SavedFootprint, String> {
     let reference = konnect_sexp::board::footprint_reference(fp)
         .ok_or_else(|| format!("footprint #{index} has no readable reference"))?;
     let footprint = fp
@@ -441,7 +441,10 @@ fn verify_lock_edit(
 }
 
 /// Byte range of the one top-level footprint carrying `reference`.
-fn footprint_block(content: &str, reference: &str) -> Result<(usize, usize), ClosedBoardError> {
+pub(crate) fn footprint_block(
+    content: &str,
+    reference: &str,
+) -> Result<(usize, usize), ClosedBoardError> {
     let root = content.find('(').ok_or_else(|| {
         ClosedBoardError::Unusable("the board has no S-expression root".to_string())
     })?;

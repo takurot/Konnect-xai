@@ -388,8 +388,8 @@ async fn handle_add_net(
              (net \"{net_name}\") on a pad, segment, via or zone — so there is nothing for a \
              file-level insert to add, and appending a net node would report success while \
              KiCad discarded it on load. Create the net by naming it on copper instead: \
-             route_trace / add_via / add_copper_pour take a net_name, as does assigning a pad \
-             in KiCad. get_nets_list reads the live net list over IPC."
+             edit_component with pad, net and create_net: true puts it on a pad, and \
+             route_trace / add_via / add_copper_pour take a net_name. get_nets_list reads the live net list over IPC."
             ),
         ));
     }
