@@ -437,6 +437,7 @@ pub fn tools() -> Vec<ToolDef> {
         ),
         super::sch_label_rename::tool(),
         super::sch_hier_labels::tool(),
+        super::sch_power::rail::tool(),
     ]
 }
 

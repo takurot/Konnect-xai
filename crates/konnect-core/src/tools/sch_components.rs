@@ -1489,6 +1489,26 @@ fn component_mutation_readback_from_schematic(
         )
         .into_result());
     }
+    let indexed =
+        indexed_uuid_items(path, &committed.to_source()).map_err(|error| error.into_result())?;
+    component_readback_from_index(
+        path,
+        committed,
+        &indexed,
+        expected_uuids,
+        expected_reference,
+    )
+}
+
+/// [`component_mutation_readback_from_schematic`] with the index of
+/// `committed` already built, so reading many components builds it once.
+fn component_readback_from_index(
+    path: &std::path::Path,
+    committed: &cse::Schematic,
+    indexed: &BTreeMap<String, IndexedSchematicItem>,
+    expected_uuids: &[String],
+    expected_reference: Option<&str>,
+) -> Result<serde_json::Value, CallToolResult> {
     if expected_uuids.is_empty() {
         return Err(
             ComponentDeleteTargetError::stale(path, "no component UUIDs were bound").into_result(),
@@ -1502,9 +1522,6 @@ fn component_mutation_readback_from_schematic(
         }
         .into_result());
     }
-    let committed_source = committed.to_source();
-    let indexed =
-        indexed_uuid_items(path, &committed_source).map_err(|error| error.into_result())?;
     for uuid in &expected {
         if indexed.get(uuid).is_none_or(|item| item.kind != "symbol") {
             return Err(ComponentDeleteTargetError::stale(
@@ -2019,6 +2036,18 @@ pub(crate) fn placed_component_readback(
     expected: &ComponentTargetUnit,
     context: &crate::tools::SheetInstanceContext,
 ) -> Result<serde_json::Value, CallToolResult> {
+    placed_components_readback(sch_path, committed, std::slice::from_ref(expected), context)
+        .map(|mut results| results.remove(0))
+}
+
+/// [`placed_component_readback`] for several placements of one write, in
+/// order. The sheet is indexed and validated once for all of them.
+pub(crate) fn placed_components_readback(
+    sch_path: &std::path::Path,
+    committed: &cse::Schematic,
+    expected: &[ComponentTargetUnit],
+    context: &crate::tools::SheetInstanceContext,
+) -> Result<Vec<serde_json::Value>, CallToolResult> {
     if !super::same_schematic_document(sch_path, committed.filepath()) {
         return Err(crate::tools::SchematicTargetError::StaleTarget {
             target: sch_path.to_path_buf(),
@@ -2026,21 +2055,41 @@ pub(crate) fn placed_component_readback(
         }
         .into_tool_result());
     }
-    let uuid = &expected.uuid;
-    let mut result = component_mutation_readback_from_schematic(
-        sch_path,
-        committed,
-        &[uuid.to_owned()],
-        expected.fields.get("Reference").map(String::as_str),
-    )?;
-    verify_component_expectations(sch_path, &result, std::slice::from_ref(expected))?;
+    let indexed = indexed_uuid_items(sch_path, &committed.to_source())
+        .map_err(|error| error.into_result())?;
+    let mut results = Vec::new();
+    for placement in expected {
+        let result = component_readback_from_index(
+            sch_path,
+            committed,
+            &indexed,
+            std::slice::from_ref(&placement.uuid),
+            placement.fields.get("Reference").map(String::as_str),
+        )?;
+        verify_component_expectations(sch_path, &result, std::slice::from_ref(placement))?;
+        results.push(result);
+    }
     if let Err(error) = crate::tools::validate_sheet_instance_state(sch_path, committed, context) {
         return Err(error.into_tool_result());
     }
+    expected
+        .iter()
+        .zip(results)
+        .map(|(placement, result)| with_placement(committed, &placement.uuid, result))
+        .collect()
+}
+
+/// `result` with the unit, project and hierarchy paths observed on the placed
+/// symbol `uuid`.
+fn with_placement(
+    committed: &cse::Schematic,
+    uuid: &str,
+    mut result: serde_json::Value,
+) -> Result<serde_json::Value, CallToolResult> {
     let symbol = committed
         .symbols
         .iter()
-        .find(|symbol| symbol.uuid == *uuid)
+        .find(|symbol| symbol.uuid == uuid)
         .expect("shared readback proved this UUID");
     let mut observed_instances = symbol.instance_paths();
     observed_instances.sort();

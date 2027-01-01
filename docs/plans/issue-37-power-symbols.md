@@ -800,6 +800,38 @@ See Slices and sizes below.
 
 ## Slice B: `batch_add_power_symbol`
 
+Slice B1, as built, differs from this section in these points:
+
+- **Files.** The join guard moved from `sch_power.rs` to
+  `sch_power_guard.rs`, and takes several new symbols. `sch_power_rail.rs` is
+  a submodule of `sch_power`.
+- **Which pin is at fault.** All GND symbols on a sheet are one net by name,
+  so the candidate alone blames every pin for one pin's `SIG`. The guard
+  blames the symbols whose pins reach the named or foreign net in the file as
+  read, directly or through the junction they get. When that net already
+  carries the rail's name, or no symbol reaches it directly, every symbol
+  joins it by name and all of them are blamed.
+- **A flag joins nothing.** A junction that joins two requested pins is part
+  of the request for a rail, and is refused for a `PWR_FLAG`, which names no
+  net. Only the flags whose own junction joins two nets are blamed.
+- **A join is described once.** A join that blames several pins is described
+  in the message, and each of their failures refers to it, so a refusal does
+  not grow with the square of the call.
+- **Plan check.** The candidate without the new symbols and junctions is
+  compared with the model's own rewrite of the sheet with the definition
+  embedded, not with the original text. The shared writer normalises numbers,
+  and a strict comparison would refuse sheets that `add_power_symbol` accepts.
+  Instead, every requested pin, the already-connected ones included, must be
+  on the rail in the candidate by the same test that makes a second call a
+  no-op. The call is `plan_blocked` when the rewrite moved a pin or a wire by
+  one of KiCad's internal units and broke that (the gap of
+  https://github.com/takurot/Konnect-xai/issues/305, item 1, which
+  `add_power_symbol` still has). A rewrite that splits any other net of the
+  sheet is refused the same way, with the net named in the message, and
+  `allow_join` does not allow it.
+- **Missing library symbol.** The shared `lib_symbol_not_found_error` has no
+  kind of its own, so the batch envelope reports `batch_failed`.
+
 Slice B ships as two PRs, B1 (the tool with single symbols) and B2 (bars).
 Slices and sizes, below, says what each holds.
 
@@ -865,10 +897,13 @@ naming the same pin are `plan_blocked`. A refusal never drops an item.
    `sch_hier_labels::place` records them (`sch_hier_labels.rs:252-258`).
    Collection continues through the remaining items, so all failures are
    listed.
-2. Fold items whose endpoints coincide (`COINCIDENT_TOLERANCE`) into one
-   point, for example the VSS pins 23, 35 and 47 of an STM32. Stacked pins
-   whose outward directions differ cannot share a stub and are
-   `plan_blocked`.
+2. Fold items whose endpoints are one point in KiCad's internal units
+   (`schematic_point`) into one point, for example the VSS pins 23, 35 and 47
+   of an STM32. Stacked pins whose outward directions differ cannot share a
+   stub and are `plan_blocked`. The plan first said `COINCIDENT_TOLERANCE`
+   (0.01 mm). kicad-cli 10.0.8 leaves a pin 0.005 mm beside a GND symbol off
+   `GND`, so folding it would report a connection that is not there (slice
+   B1).
 3. Mark each point that is already on the rail by the slice A test: a
    `(power)` symbol whose placed Value names `power_net`, with a pin on the
    point's net. The `lib_id` is not read, so a `power:GND` whose Value is
@@ -878,7 +913,9 @@ naming the same pin are `plan_blocked`. A refusal never drops an item.
    wiring already joins them, for example a bar that survived when a hand
    edit deleted only its symbol. Such a set gets one `Single` symbol on the
    endpoint of its middle point in across-row order (the lower-index one of
-   two middles), and no new wire. Its points never join a new bar.
+   two middles), and no new wire. Its points never join a new bar. When the
+   points face different ways, the row is the one the first listed point
+   faces out of.
 4. Group the remaining points by outward direction, then by depth, which is
    the coordinate along that direction. Depth must match exactly within
    `COINCIDENT_TOLERANCE`, so pins that end on one row group together (Q6).

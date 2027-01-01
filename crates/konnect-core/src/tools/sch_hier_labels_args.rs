@@ -66,6 +66,24 @@ impl Refusal {
     }
 }
 
+impl Refusal {
+    /// The refusal for the malformed items of a list of `requested`, or
+    /// `None` when there are none.
+    pub(super) fn malformed(errors: &[(usize, ItemError)], requested: usize) -> Option<Self> {
+        let (_, (field, reason)) = errors.first()?;
+        Some(Self {
+            result: invalid_arg(field, reason),
+            failures: errors
+                .iter()
+                .map(|(index, (field, reason))| {
+                    ItemFailure::new(*index, outcome::INVALID_ITEM, format!("{field}: {reason}"))
+                })
+                .collect(),
+            requested,
+        })
+    }
+}
+
 impl From<CallToolResult> for Refusal {
     fn from(result: CallToolResult) -> Self {
         Self {
@@ -77,7 +95,7 @@ impl From<CallToolResult> for Refusal {
 }
 
 /// A malformed item: the field at fault and why.
-type ItemError = (String, String);
+pub(super) type ItemError = (String, String);
 
 /// The message of an `invalid_arg` result, for an item failure.
 fn reason_of(result: &CallToolResult) -> String {
@@ -130,7 +148,7 @@ fn label_name(value: Option<&Value>, field: &str) -> Result<String, ItemError> {
     Ok(name.to_owned())
 }
 
-fn required_text(value: Option<&Value>, field: &str) -> Result<String, ItemError> {
+pub(super) fn required_text(value: Option<&Value>, field: &str) -> Result<String, ItemError> {
     match value.and_then(Value::as_str) {
         Some(text) if !text.trim().is_empty() => Ok(text.to_owned()),
         _ => Err((field.to_owned(), "required: a non-empty string".to_owned())),
@@ -221,18 +239,9 @@ impl HierLabelRequest {
                 Err(error) => errors.push((index, error)),
             }
         }
-        let Some((_, (field, reason))) = errors.first() else {
-            return Ok(Self { items, allow_join });
-        };
-        Err(Refusal {
-            result: invalid_arg(field, reason),
-            failures: errors
-                .iter()
-                .map(|(index, (field, reason))| {
-                    ItemFailure::new(*index, outcome::INVALID_ITEM, format!("{field}: {reason}"))
-                })
-                .collect(),
-            requested: labels.len(),
-        })
+        match Refusal::malformed(&errors, labels.len()) {
+            Some(refusal) => Err(refusal),
+            None => Ok(Self { items, allow_join }),
+        }
     }
 }
