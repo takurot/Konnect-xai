@@ -938,6 +938,60 @@ fn board_extents_live_and_saved_agree_on_an_unedited_board() {
     }
 }
 
+/// #37: a rule area added through the tool is on the live board as requested,
+/// a second call adds nothing, and the saved file is untouched. The open board
+/// must have F.Cu and B.Cu and no rule area named `konnect live keepout`.
+#[test]
+#[ignore = "requires a running KiCad GUI, API socket, and a disposable open board"]
+fn a_rule_area_is_added_once_on_the_live_board() {
+    let board = std::path::PathBuf::from(
+        std::env::var("KONNECT_LIVE_KICAD_BOARD")
+            .expect("KONNECT_LIVE_KICAD_BOARD must name the open board"),
+    );
+    let socket = std::env::var("KICAD_API_SOCKET").expect("KICAD_API_SOCKET is required");
+    let before_file = std::fs::read(&board).unwrap();
+    let mut mcp = McpProcess::spawn(&socket);
+    mcp.tool("load_toolset", json!({"name": "pcb_board"}));
+    let mut call = |tool: &str, args: Value| -> Value {
+        let result = mcp.tool(tool, args);
+        serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+    for disallow in [
+        json!(["tracks", "vias", "pads", "copper_pour", "footprints"]),
+        json!(["tracks"]),
+        json!(["vias"]),
+        json!(["pads"]),
+        json!(["copper_pour"]),
+        json!(["footprints"]),
+    ] {
+        let request = json!({
+            "board": board, "layers": ["F.Cu", "B.Cu"], "disallow": disallow,
+            "name": "konnect live keepout",
+            "points": [{"x": 130, "y": 110.000001}, {"x": 120, "y": 110}, {"x": 120, "y": 100}, {"x": 125, "y": 104}, {"x": 130, "y": 100}]
+        });
+        let added = call("add_rule_area", request.clone());
+        println!("LIVE_RULE_AREA {added}");
+        assert_eq!(added["source"], "ipc", "{added}");
+        assert_eq!(added["already_present"], false);
+        assert_eq!(added["rule_area"]["disallowed"], disallow);
+        assert_eq!(added["rule_area"]["locked"], false);
+
+        let again = call("add_rule_area", request);
+        assert_eq!(again["already_present"], true, "{again}");
+        assert_eq!(again["uuid"], added["uuid"]);
+        let listed = call(
+            "list_zones",
+            json!({"board": board, "board_source": "live"}),
+        );
+        let found = listed["zones"].as_array().unwrap().iter();
+        assert_eq!(
+            found.filter(|zone| zone["uuid"] == added["uuid"]).count(),
+            1
+        );
+    }
+    assert_eq!(std::fs::read(&board).unwrap(), before_file);
+}
+
 /// #37: a zone deleted through the tool is gone from the live board, an edited
 /// zone is refused, and a locked one stays. The open board must hold at least
 /// one unlocked rule area; `KONNECT_LIVE_KICAD_LOCKED_ZONES` may name zones

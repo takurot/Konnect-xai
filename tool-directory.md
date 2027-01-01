@@ -13,7 +13,7 @@ Compatibility notes for removed or narrowed arguments are recorded in
 ## Overview
 
 - **21 toolsets** organized into 10 categories
-- **240 registered tools** + **7 always-visible meta-tools** = **247 total**
+- **241 registered tools** + **7 always-visible meta-tools** = **248 total**
 - **Discovery pattern**: the server pre-loads only the **starter kit** (`project`, `config`) so baseline `tools/list` costs ~2K tokens instead of ~23K. The LLM reads `list_toolboxes` → calls `load_toolset(name)` to expose additional tools on demand; `unload_toolset(name)` prunes them. `tools/list_changed` is notified on every mutation. If the LLM calls a tool whose toolset isn't loaded, the error names the owning toolset so recovery is a single `load_toolset` hop. `load_toolset` also accepts an array of names to load several toolsets with a single `tools/list` refresh.
 - **Live-only tools**: every tool registered with `BoardAccess::LiveOnly` serves a description that starts with "Requires KiCad running with the board open; there is no saved-file fallback." The server adds the sentence from `board_access` (`ToolDef::served_description`), so the tool sources do not repeat it.
 - **Observability**: every `tools/call` is recorded — ring buffer of the last 100 calls + per-tool counters + JSONL at `<konnect dir>/logs/calls.jsonl`. The LLM self-diagnoses via `get_recent_calls` and `server_stats`.
@@ -240,8 +240,8 @@ and Windows servers do not.
 
 ## PCB
 
-### `pcb_board` · 16 tools
-**Purpose:** Board outline, layers, physical stackup, zones (add, list, delete), mounting holes, board text, SVG logo import, title block.
+### `pcb_board` · 17 tools
+**Purpose:** Board outline, layers, physical stackup, zones and rule areas (add, list, delete), mounting holes, board text, SVG logo import, title block.
 **Source:** [`crates/konnect-core/src/tools/pcb_board.rs`](crates/konnect-core/src/tools/pcb_board.rs)
 
 | Tool | Description |
@@ -258,7 +258,8 @@ and Windows servers do not.
 | `add_mounting_hole` | Add an NPTH mounting hole footprint at the specified position, under the MountingHole library name stock KiCad 10 ships for that drill; a drill with no shipped footprint is refused. |
 | `add_board_text` | Add a silkscreen or fabrication text string to the board. |
 | `add_zone` | Add a copper fill zone polygon on a specified layer and net, with optional `name`, `priority` and `pad_connection` (`solid`/`thermal`/`none`). Tries KiCad IPC first — a live board gets the zone through the API and a refill, so it appears immediately and is undoable — and falls back to an S-expression file insert only when no live KiCad answers, reporting `source` and a `warning` when it does. Refuses a net the board does not declare rather than binding copper to net 0, and refuses outright if KiCad answers but rejects the request. |
-| `list_zones` | List the board's own zones and rule areas: UUID, `kind` (`copper`/`rule_area`/`graphical`), name, net, layers, priority, lock, `outline_points_bbox` and the `revision` that `delete_zone` needs. `delete_blocked` is the reason a zone cannot be deleted as it is, or null. Teardrops are only counted (`teardrop_count`). `board_source` (`auto`/`live`/`saved`) selects the board state. |
+| `add_rule_area` | Add a rule area (keepout): a polygon on one or more copper layers in which KiCad's DRC forbids the kinds in `disallow` (`tracks`, `vias`, `pads`, `copper_pour`, `footprints`). Live KiCad first, as one undo step with a readback; edits the saved file only when no live KiCad holds the board. Repeating a call adds nothing (`already_present`). Pours are not refilled: `refill_needed` says when `refill_zones` must follow. Konnect's Freerouting export refuses a board with any zone or rule area. |
+| `list_zones` | List the board's own zones and rule areas: UUID, `kind` (`copper`/`rule_area`/`graphical`), name, net, layers, `disallowed` (what a rule area forbids), priority, lock, `outline_points_bbox` and the `revision` that `delete_zone` needs. `delete_blocked` is the reason a zone cannot be deleted as it is, or null. Teardrops are only counted (`teardrop_count`). `board_source` (`auto`/`live`/`saved`) selects the board state. |
 | `delete_zone` | Delete one zone or rule area by `uuid` and `expected_zone_revision` from `list_zones`. Refuses without changing anything when the zone changed since, is locked (itself or through its group), is a teardrop, or shares its UUID. Live KiCad first, as one undo step with a readback; edits the saved file, including group membership, only when no live KiCad holds the board. Other zones are not refilled: refill and run DRC afterwards. |
 | `import_svg_logo` | Import an SVG file as filled silkscreen/copper artwork (curves flattened to polygons). |
 | `set_board_title_block` | Set fields of the board's title block in the `.kicad_pcb` file (`title`, `date`, `revision`, `company`, `comment1`…`comment9`): a string sets, `""` clears, `null` or absent leaves. File mode only: refused without writing while KiCad holds the board open, a KiCad lock is present, or the board was seen live this session and is now unreachable. Written in KiCad's own layout after `(paper …)`; every other byte is kept and `kicad-cli pcb upgrade --force` leaves it unchanged. Repeating the call writes nothing (`changed: false`). Read back with `get_board_info`. |

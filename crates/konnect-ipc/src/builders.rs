@@ -397,29 +397,10 @@ pub struct ZoneSpec<'a> {
 pub fn build_zone(spec: &ZoneSpec<'_>, net_code: i32) -> anyhow::Result<kiapi::board::types::Zone> {
     use kiapi::board::types::{
         CopperZoneSettings, IslandRemovalMode, TeardropSettings, TeardropType,
-        ThermalSpokeSettings, ZoneBorderSettings, ZoneBorderStyle, ZoneConnectionSettings,
-        ZoneFillMode, ZoneType,
+        ThermalSpokeSettings, ZoneConnectionSettings, ZoneFillMode, ZoneType,
     };
 
-    let outline = kiapi::common::types::PolySet {
-        polygons: vec![kiapi::common::types::PolygonWithHoles {
-            outline: Some(kiapi::common::types::PolyLine {
-                nodes: spec
-                    .points
-                    .iter()
-                    .map(|&(x, y)| -> anyhow::Result<_> {
-                        Ok(kiapi::common::types::PolyLineNode {
-                            geometry: Some(kiapi::common::types::poly_line_node::Geometry::Point(
-                                vec2(x, y)?,
-                            )),
-                        })
-                    })
-                    .collect::<anyhow::Result<Vec<_>>>()?,
-                closed: true,
-            }),
-            holes: vec![],
-        }],
-    };
+    let outline = zone_outline(spec.points)?;
 
     let copper = CopperZoneSettings {
         connection: Some(ZoneConnectionSettings {
@@ -454,14 +435,64 @@ pub fn build_zone(spec: &ZoneSpec<'_>, net_code: i32) -> anyhow::Result<kiapi::b
         priority: spec.priority,
         filled: false,
         filled_polygons: vec![],
-        border: Some(ZoneBorderSettings {
-            style: ZoneBorderStyle::ZbsDiagonalEdge as i32,
-            pitch: Some(distance(ZONE_BORDER_PITCH_MM)?),
-        }),
+        border: Some(zone_border()?),
         locked: kiapi::common::types::LockedState::LsUnlocked as i32,
         layer_properties: vec![],
         settings: Some(kiapi::board::types::zone::Settings::CopperSettings(copper)),
         parent: None,
+    })
+}
+
+/// One closed polygon without holes.
+fn zone_outline(points: &[(f64, f64)]) -> anyhow::Result<kiapi::common::types::PolySet> {
+    use kiapi::common::types::{poly_line_node::Geometry, PolyLine, PolyLineNode};
+    let nodes = points
+        .iter()
+        .map(|&(x, y)| -> anyhow::Result<_> {
+            Ok(PolyLineNode {
+                geometry: Some(Geometry::Point(vec2(x, y)?)),
+            })
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    Ok(kiapi::common::types::PolySet {
+        polygons: vec![kiapi::common::types::PolygonWithHoles {
+            outline: Some(PolyLine {
+                nodes,
+                closed: true,
+            }),
+            holes: vec![],
+        }],
+    })
+}
+
+fn zone_border() -> anyhow::Result<kiapi::board::types::ZoneBorderSettings> {
+    Ok(kiapi::board::types::ZoneBorderSettings {
+        style: kiapi::board::types::ZoneBorderStyle::ZbsDiagonalEdge as i32,
+        pitch: Some(distance(ZONE_BORDER_PITCH_MM)?),
+    })
+}
+
+/// Build a rule area (keepout) `Zone` message for `create_items`. `keepout`
+/// says what the area forbids.
+pub fn build_rule_area(
+    layers: &[String],
+    points: &[(f64, f64)],
+    name: &str,
+    keepout: kiapi::board::types::RuleAreaSettings,
+) -> anyhow::Result<kiapi::board::types::Zone> {
+    use kiapi::board::types::{zone::Settings, Zone, ZoneType};
+    Ok(Zone {
+        r#type: ZoneType::ZtRuleArea as i32,
+        layers: layers
+            .iter()
+            .map(|layer| Ok(try_layer_from_name(layer)? as i32))
+            .collect::<anyhow::Result<_>>()?,
+        outline: Some(zone_outline(points)?),
+        name: name.to_string(),
+        border: Some(zone_border()?),
+        locked: kiapi::common::types::LockedState::LsUnlocked as i32,
+        settings: Some(Settings::RuleAreaSettings(keepout)),
+        ..Zone::default()
     })
 }
 
@@ -1006,6 +1037,43 @@ pub(crate) mod tests {
         );
         assert_eq!(settings.fill_mode, ZoneFillMode::ZfmSolid as i32);
         assert_eq!(settings.island_mode, IslandRemovalMode::IrmAlways as i32);
+    }
+
+    #[test]
+    fn build_rule_area_carries_every_layer_the_outline_and_the_keepout() {
+        use kiapi::board::types::{zone::Settings, BoardLayer, RuleAreaSettings, ZoneType};
+
+        let keepout = RuleAreaSettings {
+            keepout_vias: true,
+            keepout_footprints: true,
+            ..Default::default()
+        };
+        let area = build_rule_area(
+            &["F.Cu".to_string(), "In1.Cu".to_string()],
+            &[(1.0, 2.0), (11.000001, 2.0), (11.0, 7.5)],
+            "antenna",
+            keepout.clone(),
+        )
+        .unwrap();
+
+        assert_eq!(area.r#type, ZoneType::ZtRuleArea as i32);
+        assert_eq!(
+            area.layers,
+            [BoardLayer::BlFCu as i32, BoardLayer::BlIn1Cu as i32]
+        );
+        assert_eq!(area.name, "antenna");
+        assert!(area.id.is_none(), "KiCad assigns the id");
+        assert_eq!(area.settings, Some(Settings::RuleAreaSettings(keepout)));
+        let line = area.outline.unwrap().polygons[0].outline.clone().unwrap();
+        assert!(line.closed);
+        assert_eq!(line.nodes.len(), 3);
+        assert_eq!(
+            line.nodes[1].geometry,
+            Some(kiapi::common::types::poly_line_node::Geometry::Point(
+                vec2(11.000001, 2.0).unwrap()
+            ))
+        );
+        assert_eq!(vec2(11.000001, 2.0).unwrap().x_nm, 11_000_001);
     }
 
     /// A zone must go over the wire unfilled: the fill polygons are KiCad's to
