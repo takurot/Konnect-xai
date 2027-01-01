@@ -50,7 +50,7 @@ not land on top of other symbol bodies.
      item kind not in the table; a position that cannot be read, or that lies
      past KiCad's limit, where KiCad loads it somewhere else; a placed symbol
      that cannot be read (its angle included), has no embedded definition, whose definition
-     is an `extends` stub, or has a pin that does not parse. A symbol with no
+     is an `extends` stub or lacks the unit shown, or has a pin that does not parse. A symbol with no
      pins, such as a logo, is fine.
    - **Crossing the edge.** A wire, bus, bus entry, sheet or rule area partly
      inside the box, including a wire that passes through with both ends
@@ -78,7 +78,9 @@ not land on top of other symbol bodies.
 
 "Touch" is one test for every pair: a connection point of one item equals a
 connection point of the other, or lies on its wire or bus, in KiCad's integer
-units. Connection points are symbol pins (by unit and body style), wire and bus
+units. Connection points are symbol pins (by body style, and of every unit that
+the placement or one of its sheet instances names, because KiCad shows the unit
+of the project it has open), wire and bus
 ends, both ends of a bus entry, and the anchors of junctions, no-connects,
 labels, directive labels and sheet pins.
 
@@ -113,13 +115,14 @@ A pair is allowed when its relation cannot have changed:
 - before and after, the area's bounding box is apart from the item's largest
   possible box. That box holds the pin lines and adds, around each visible field, label or library
   text, a reach of 1.2 font widths per character (plus two) in every direction. Visible text
-  with a `${variable}` has no known length, so it is never "apart".
+  with a `${variable}` or a custom font has no known length, so it is never "apart".
 
 Everything else is refused.
 
 ## Write and proof of the write
 
-- New module `tools/sch_block_move.rs`. It edits position numbers in the saved
+- New modules `tools/sch_block_move.rs` (the plan and the write),
+  `sch_block_items.rs` and `sch_block_symbols.rs` (the strict reading). It edits position numbers in the saved
   text through `SexpEdit` on the direct children of `(kicad_sch ...)`. It does
   not use the typed schematic model, which keeps buses, directive labels and
   text boxes as raw nodes and leaves global label fields behind on a move.
@@ -179,6 +182,12 @@ each item kind in a block plus parts outside it. Its child sheet file
 - A11 A `bus_alias`, a group partly in the block and a symbol without pins do
   not stop a move. A small move inside a large rule area is allowed.
 - Each guard has a negative control that fails a named test.
+
+## Check on real designs
+
+The built server moved every item of all 115 schematics in KiCad 10.0.8's demo
+folder (43,879 items). The kicad-cli netlists of its 35 projects were the same
+before and after. This is a manual check, not a test in the repository.
 
 ## Plan review
 

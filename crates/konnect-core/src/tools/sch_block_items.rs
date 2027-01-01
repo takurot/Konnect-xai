@@ -6,14 +6,10 @@
 //! drop an unreadable item or put it at (0, 0), and a block move must not pass
 //! over an item it cannot see.
 
+use super::sch_block_symbols::{PlacedSymbol, PlacedUnit, Texts};
 use super::sch_connectivity::schematic_point;
 use super::sch_values::SCHEMATIC_COORD_LIMIT_MM;
-use super::UNRESOLVED_PIN_GEOMETRY;
-use konnect_sexp::geometry::{arc_bbox, round6, transform_pin};
-use konnect_sexp::schematic::{
-    extract_lib_pins_for_placement, extract_symbol_instance, find_lib_symbol, pin_endpoint,
-    symbol_body_bounds_for_instance, symbol_bounds_for_instance, SymbolBounds, SymbolInstance,
-};
+use konnect_sexp::geometry::{arc_bbox, round6};
 use konnect_sexp::SexpNode;
 
 pub(super) type Point = (f64, f64);
@@ -29,9 +25,6 @@ const DIAGONAL_REACH: i128 = 5;
 /// More than the separate rounding of an origin and an offset on load can move
 /// an edge, in mm.
 const ROUNDING: f64 = 0.001;
-
-/// Font widths a drawn character takes at most.
-const WIDTH_PER_CHARACTER: f64 = 1.2;
 
 /// What a kind of top-level item is to a block move.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,19 +89,23 @@ pub(super) struct Extent {
 }
 
 impl Extent {
+    pub(super) fn at(point: Point) -> Self {
+        Self {
+            min: point,
+            max: point,
+        }
+    }
+
     pub(super) fn around(points: impl IntoIterator<Item = Point>) -> Option<Self> {
         points
             .into_iter()
             .fold(None, |extent: Option<Self>, point| {
-                let at = Self {
-                    min: point,
-                    max: point,
-                };
+                let at = Self::at(point);
                 Some(extent.map_or(at, |extent| extent.union(at)))
             })
     }
 
-    fn union(self, other: Self) -> Self {
+    pub(super) fn union(self, other: Self) -> Self {
         Self {
             min: (self.min.0.min(other.min.0), self.min.1.min(other.min.1)),
             max: (self.max.0.max(other.max.0), self.max.1.max(other.max.1)),
@@ -124,7 +121,7 @@ impl Extent {
         ]
     }
 
-    fn grown(self, by: f64) -> Self {
+    pub(super) fn grown(self, by: f64) -> Self {
         Self {
             min: (self.min.0 - by, self.min.1 - by),
             max: (self.max.0 + by, self.max.1 + by),
@@ -188,13 +185,6 @@ pub(super) enum Side {
     Inside,
     Outside,
     Across,
-}
-
-/// The placed unit behind a `symbol` item.
-#[derive(Debug, Clone)]
-pub(super) struct PlacedUnit {
-    pub(super) reference: String,
-    pub(super) unit: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -291,10 +281,7 @@ fn read_item(
         connections: Vec::new(),
         segments: Vec::new(),
         edges: Vec::new(),
-        extent: Extent {
-            min: anchor,
-            max: anchor,
-        },
+        extent: Extent::at(anchor),
         drawn: None,
         reach: None,
         rectangular: false,
@@ -308,10 +295,7 @@ fn read_item(
         "symbol" => {
             let placed = PlacedSymbol::read(node, library)
                 .map_err(|reason| format!("{}: {reason}", named()))?;
-            item.extent = Extent {
-                min: placed.origin,
-                max: placed.origin,
-            };
+            item.extent = Extent::at(placed.origin);
             item.connections = placed.pins;
             item.drawn = placed.body;
             pin_lines = placed.with_pin_lines;
@@ -367,7 +351,7 @@ fn read_item(
     Ok(Some(item))
 }
 
-fn join(one: Option<Extent>, other: Option<Extent>) -> Option<Extent> {
+pub(super) fn join(one: Option<Extent>, other: Option<Extent>) -> Option<Extent> {
     match (one, other) {
         (Some(one), Some(other)) => Some(one.union(other)),
         (one, other) => one.or(other),
@@ -476,7 +460,7 @@ fn is_on_line(point: (i64, i64), (from, to): (Point, Point)) -> bool {
         && (y1.min(y2) - reach..=y1.max(y2) + reach).contains(&y)
 }
 
-fn is_past_limit((x, y): Point) -> bool {
+pub(super) fn is_past_limit((x, y): Point) -> bool {
     x.abs() > SCHEMATIC_COORD_LIMIT_MM || y.abs() > SCHEMATIC_COORD_LIMIT_MM
 }
 
@@ -500,7 +484,7 @@ fn pair(node: &SexpNode) -> Option<Point> {
 }
 
 /// The angle in the item's `at`, 0 when it gives none.
-fn angle_of(node: &SexpNode) -> Option<f64> {
+pub(super) fn angle_of(node: &SexpNode) -> Option<f64> {
     let Some(angle) = node.find("at")?.get(3) else {
         return Some(0.0);
     };
@@ -508,7 +492,7 @@ fn angle_of(node: &SexpNode) -> Option<f64> {
     angle.is_finite().then_some(angle)
 }
 
-fn own_pair(node: &SexpNode, tag: &str) -> Option<Point> {
+pub(super) fn own_pair(node: &SexpNode, tag: &str) -> Option<Point> {
     pair(node.find(tag)?)
 }
 
@@ -593,183 +577,4 @@ fn drawing_extent(node: &SexpNode) -> Option<Extent> {
         }
         _ => Extent::around(own_points(node).filter(|points| points.len() > 1)?),
     }
-}
-
-// ─── Symbols ──────────────────────────────────────────────────────────────────
-
-struct PlacedSymbol {
-    unit: PlacedUnit,
-    origin: Point,
-    pins: Vec<Point>,
-    body: Option<Extent>,
-    /// The body with the line of every pin, which a rule area may reach.
-    with_pin_lines: Option<Extent>,
-    texts: Texts,
-}
-
-impl PlacedSymbol {
-    fn read(node: &SexpNode, library: &[&SexpNode]) -> Result<Self, String> {
-        // The extractor reads an unreadable angle as 0, which moves the pins.
-        // It also falls back to unit 1, whose pins may be other ones.
-        let readable = |tag: &str| {
-            node.find(tag).is_none_or(|selector| {
-                let number = selector.get(1).and_then(SexpNode::as_str);
-                number.is_some_and(|number| number.parse::<u32>().is_ok())
-            })
-        };
-        if !["unit", "body_style", "convert"].into_iter().all(readable) {
-            return Err("its unit or body style cannot be read".to_owned());
-        }
-        let instance = extract_symbol_instance(node)
-            .filter(|_| angle_of(node).is_some())
-            .ok_or("it has no library id, position or angle that can be read")?;
-        let unresolved = || {
-            format!(
-                "{UNRESOLVED_PIN_GEOMETRY}: {} ({})",
-                instance.reference, instance.lib_id
-            )
-        };
-        let definition = find_lib_symbol(library, &instance).ok_or_else(unresolved)?;
-        let pins = definition_nodes(definition, "pin");
-        // An `extends` stub holds no pins of its own, which is not the same as
-        // a symbol without pins.
-        let stub = definition.find("extends").is_some() && pins.is_empty();
-        if stub || !pins.iter().all(|pin| is_readable_pin(pin)) {
-            return Err(unresolved());
-        }
-        let transform = instance.pin_transform();
-        let extent = |bounds: SymbolBounds| {
-            Extent::around([(bounds.min_x, bounds.min_y), (bounds.max_x, bounds.max_y)])
-        };
-        Ok(Self {
-            origin: (instance.x, instance.y),
-            pins: extract_lib_pins_for_placement(definition, node, instance.unit)
-                .iter()
-                .map(|pin| pin_endpoint(pin, transform))
-                .collect(),
-            body: symbol_body_bounds_for_instance(definition, &instance).and_then(extent),
-            with_pin_lines: symbol_bounds_for_instance(definition, &instance).and_then(extent),
-            texts: library_texts(definition, &instance),
-            unit: PlacedUnit {
-                reference: instance.reference,
-                unit: instance.unit,
-            },
-        })
-    }
-}
-
-/// Whether the file says where a library pin is, in a place KiCad keeps it.
-fn is_readable_pin(pin: &SexpNode) -> bool {
-    let length = pin.find("length").map_or(Some(0.0), |node| node.get_f64(1));
-    length.is_some_and(f64::is_finite)
-        && angle_of(pin).is_some()
-        && own_pair(pin, "at").is_some_and(|at| !is_past_limit(at))
-}
-
-/// The definition's nodes with this tag, in it or in any of its units.
-fn definition_nodes<'a>(definition: &'a SexpNode, tag: &str) -> Vec<&'a SexpNode> {
-    let mut nodes = definition.find_all(tag);
-    for unit in definition.find_all("symbol") {
-        nodes.extend(definition_nodes(unit, tag));
-    }
-    nodes
-}
-
-fn library_texts(definition: &SexpNode, instance: &SymbolInstance) -> Texts {
-    let mut texts = Texts::default();
-    for node in definition_nodes(definition, "text") {
-        let text = node.get(1).and_then(SexpNode::as_str).unwrap_or_default();
-        let at = own_pair(node, "at").map(|(x, y)| transform_pin(x, y, instance.pin_transform()));
-        texts.add(text, at, node);
-    }
-    texts
-}
-
-// ─── Text ─────────────────────────────────────────────────────────────────────
-
-/// Boxes around the visible text of an item. The font is not measured, so each
-/// box reaches as far as the text could go in any direction.
-#[derive(Debug, Default)]
-struct Texts {
-    boxes: Vec<Extent>,
-    unknown: bool,
-}
-
-impl Texts {
-    /// The visible fields of an item and, on a label, its name.
-    fn of(node: &SexpNode) -> Self {
-        let mut texts = Self::default();
-        if let Some(SexpNode::Str(name)) = node.get(1) {
-            texts.add(name, own_pair(node, "at"), node);
-        }
-        for property in node.find_all("property") {
-            let strings: Vec<&str> = property
-                .children()
-                .unwrap_or_default()
-                .iter()
-                .filter_map(|child| match child {
-                    SexpNode::Str(text) => Some(text.as_str()),
-                    _ => None,
-                })
-                .collect();
-            let (name, value) = match strings[..] {
-                [name, value, ..] => (name, value),
-                _ => continue,
-            };
-            if value.is_empty() || is_hidden(property) {
-                continue;
-            }
-            let shown = if property.find_str("show_name") == Some("yes") {
-                format!("{name}: {value}")
-            } else {
-                value.to_owned()
-            };
-            texts.add(&shown, own_pair(property, "at"), property);
-        }
-        texts
-    }
-
-    fn add(&mut self, text: &str, at: Option<Point>, node: &SexpNode) {
-        let (Some(at), false) = (at, text.contains("${")) else {
-            self.unknown = true;
-            return;
-        };
-        let size = node
-            .find("effects")
-            .and_then(|effects| own_pair(effects.find("font")?, "size"))
-            .map_or(1.27, |(height, width)| height.max(width));
-        let reach = (text.chars().count() as f64 + 2.0) * WIDTH_PER_CHARACTER * size;
-        self.boxes.push(Extent { min: at, max: at }.grown(reach));
-    }
-
-    fn extend(&mut self, other: Self) {
-        self.boxes.extend(other.boxes);
-        self.unknown |= other.unknown;
-    }
-
-    /// The box around `drawn` and all text, `None` when a text has no known
-    /// length. `length` is the line a directive label stands on.
-    fn reach(self, drawn: Option<Extent>, length: f64) -> Option<Extent> {
-        if self.unknown {
-            return None;
-        }
-        self.boxes
-            .into_iter()
-            .chain(drawn.map(|drawn| drawn.grown(length.abs())))
-            .reduce(Extent::union)
-    }
-}
-
-/// `(hide yes)` or a bare `hide`, on the field or in its effects.
-fn is_hidden(field: &SexpNode) -> bool {
-    let hides = |node: &SexpNode| {
-        node.find("hide")
-            .is_some_and(|hide| hide.get(1).and_then(SexpNode::as_str) != Some("no"))
-            || node
-                .children()
-                .unwrap_or_default()
-                .iter()
-                .any(|child| matches!(child, SexpNode::Atom(atom) if atom == "hide"))
-    };
-    hides(field) || field.find("effects").is_some_and(hides)
 }

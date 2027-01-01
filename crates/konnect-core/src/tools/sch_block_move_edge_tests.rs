@@ -210,3 +210,58 @@ async fn a_long_list_of_reasons_is_cut() {
     assert_eq!(reasons.len(), 21, "{reasons:#?}");
     assert!(reasons[20].contains("more"), "{reasons:#?}");
 }
+
+#[tokio::test]
+async fn a_symbol_with_a_doubtful_unit_blocks_the_move() {
+    let symbol = placed("Device:R", "R30", 203.2, 110.49);
+    // `Device:R` has no unit 2, so it would seem to have no pins.
+    let missing = symbol.replace("(unit 1)", "(unit 2)");
+    let reasons = blocked(&with_items(&missing), BLOCK, 0.0, 50.8).await;
+    assert_reason(&reasons, &["u-R30", "pin geometry"]);
+}
+
+/// KiCad shows the unit that the sheet path of the open project names, and a
+/// sheet can keep paths of several projects. The pins of every named unit count.
+#[tokio::test]
+async fn the_units_of_every_sheet_instance_count() {
+    let pin = |x: i32| {
+        format!("(pin passive line (at {x} 0 0) (length 1) (name \"~\") (number \"{x}\"))")
+    };
+    let definition = format!(
+        "(symbol \"X:TWO\" (symbol \"TWO_1_1\" {}) (symbol \"TWO_2_1\" {}))",
+        pin(-5),
+        pin(5)
+    );
+    let symbol = |units: [u32; 2]| {
+        let paths = units.map(|unit| {
+            format!("(project \"p{unit}\" (path \"/a\" (reference \"U30\") (unit {unit})))")
+        });
+        let placed = placed("X:TWO", "U30", 200.0, 100.0);
+        format!(
+            "{} (instances {}))",
+            placed.strip_suffix(')').unwrap(),
+            paths.concat()
+        )
+    };
+    // The wire ends on the pin of unit 2; the placement itself says unit 1.
+    let wire = wire(205.0, 100.0, 230.0, 100.0);
+    let only = [199.0, 99.0, 201.0, 101.0];
+    let source = with_symbol(&definition, &format!("{} {wire}", symbol([1, 2])));
+    let reasons = blocked(&source, only, 0.0, 2.54).await;
+    assert_reason(&reasons, &["detach", "U30", "(205, 100)"]);
+    let source = with_symbol(&definition, &format!("{} {wire}", symbol([1, 1])));
+    moved(&source, only, 0.0, 2.54).await;
+    let source = with_symbol(&definition, &symbol([1, 3]));
+    let reasons = blocked(&source, only, 0.0, 2.54).await;
+    assert_reason(&reasons, &["U30", "pin geometry"]);
+}
+
+/// A custom font can be wider than the stroke font the reach is sized for.
+#[tokio::test]
+async fn text_in_a_custom_font_near_a_rule_area_blocks_the_move() {
+    let symbol = placed("Device:R", "R30", 218.44, 110.49)
+        .replace("(font (size", "(font (face \"Wide\") (size");
+    let source = with_items(&format!("{} {symbol}", area(195.58, 95.25, 200.66, 127.0)));
+    let reasons = blocked(&source, [217.0, 100.0, 220.0, 120.0], 0.0, 2.54).await;
+    assert_reason(&reasons, &["rule_area", "R30"]);
+}
