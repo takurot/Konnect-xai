@@ -410,6 +410,119 @@ fn edited_drill_pads_survive_kicad_upgrade_unchanged() {
     );
 }
 
+/// A board with an outline and nothing else, whose project library table
+/// finds `Conn.pretty` next to it.
+fn empty_board_project(dir: &std::path::Path) -> std::path::PathBuf {
+    std::fs::create_dir(dir).unwrap();
+    std::fs::write(
+        dir.join("fp-lib-table"),
+        r#"(fp_lib_table (version 7)
+  (lib (name "Conn") (type "KiCad") (uri "${KIPRJMOD}/Conn.pretty") (options "") (descr "")))
+"#,
+    )
+    .unwrap();
+    std::fs::write(dir.join("usb_c.kicad_pro"), "{}\n").unwrap();
+    let board = dir.join("usb_c.kicad_pcb");
+    std::fs::write(
+        &board,
+        r#"(kicad_pcb (version 20260206) (generator "pcbnew") (general (thickness 1.6))
+  (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (1 "F.Mask" user) (3 "B.Mask" user)
+    (13 "F.Paste" user) (15 "B.Paste" user) (5 "F.SilkS" user) (7 "B.SilkS" user)
+    (35 "F.Fab" user) (33 "B.Fab" user) (31 "F.CrtYd" user) (29 "B.CrtYd" user)
+    (25 "Edge.Cuts" user))
+  (net 0 "")
+  (gr_rect (start 0 0) (end 30 30) (stroke (width 0.1) (type solid)) (fill no) (layer "Edge.Cuts"))
+)
+"#,
+    )
+    .unwrap();
+    board
+}
+
+/// How many times each rule appears in a kicad-cli DRC report.
+fn drc_rules(report: &Value) -> std::collections::BTreeMap<String, usize> {
+    let mut rules = std::collections::BTreeMap::new();
+    for violation in report["violations"].as_array().unwrap() {
+        let rule = violation["type"].as_str().unwrap().to_string();
+        *rules.entry(rule).or_insert(0) += 1;
+    }
+    rules
+}
+
+#[test]
+#[ignore = "requires kicad-cli; run via e2e workflow"]
+fn usb_c_slots_survive_kicad_upgrade_and_drc() {
+    let kicad_cli = find_kicad_cli().expect("kicad-cli not found; set KICAD_CLI or install KiCad");
+    let area = tempfile::tempdir().unwrap();
+    let fixtures =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../konnect-core/tests/fixtures");
+    let frozen = |name: &str| std::fs::read_to_string(fixtures.join(name)).unwrap();
+    let args: Value = serde_json::from_str(&frozen("usb_c_oval_drills.args.json")).unwrap();
+
+    // `offset` replaces each slot's outward copper offset.
+    let drc = |name: &str, offset: Option<f64>| {
+        let project = area.path().join(name);
+        let board = empty_board_project(&project);
+        let library = project.join("Conn.pretty");
+        let mut args = args.clone();
+        args["output"] = json!(library.join("USB_C_Receptacle_Slots.kicad_mod"));
+        for pad in args["pads"].as_array_mut().unwrap() {
+            if let (Some(offset), Some(x)) = (offset, pad["drill"]["offset"]["x"].as_f64()) {
+                pad["drill"]["offset"]["x"] = json!(offset * x.signum());
+            }
+        }
+        // An isolated home and no API socket: the placement takes the file path.
+        let mut mcp = Mcp::spawn_with_home(&kicad_cli, Some(&area.path().join("home")));
+        mcp.load("library");
+        mcp.load("pcb_components");
+        mcp.tool("create_footprint", args);
+        mcp.tool(
+            "place_component",
+            json!({"board": board, "footprint": "Conn:USB_C_Receptacle_Slots", "reference": "J1", "x": 15, "y": 15}),
+        );
+        let report = project.join("drc.json");
+        let result = Command::new(&kicad_cli)
+            .args(["pcb", "drc", "--format", "json", "--severity-all", "-o"])
+            .arg(&report)
+            .arg(&board)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        let report: Value = serde_json::from_slice(&std::fs::read(report).unwrap()).unwrap();
+        (library, drc_rules(&report))
+    };
+
+    let (library, rules) = drc("slots", None);
+    let frozen_report = serde_json::from_str(&frozen("usb_c_oval_drills_drc_kicad10.json"));
+    assert_eq!(rules, drc_rules(&frozen_report.unwrap()));
+
+    let upgraded = area.path().join("Upgraded.pretty");
+    let result = Command::new(&kicad_cli)
+        .args(["fp", "upgrade", "--force", "--output"])
+        .arg(&upgraded)
+        .arg(&library)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    // KiCad gives every item a new uuid; everything else must match.
+    let without_uuids = |source: String| -> Vec<String> {
+        let lines = source.lines().filter(|line| !line.contains("(uuid "));
+        lines.map(str::to_string).collect()
+    };
+    let kicad = std::fs::read_to_string(upgraded.join("USB_C_Receptacle_Slots.kicad_mod")).unwrap();
+    assert_eq!(
+        without_uuids(kicad),
+        without_uuids(frozen("usb_c_oval_drills_kicad10.kicad_mod"))
+    );
+
+    // Control: KiCad measures the copper where the offset puts it.
+    let (_, rules) = drc("thin", Some(0.28));
+    assert_eq!(
+        rules,
+        std::collections::BTreeMap::from([("annular_width".to_string(), 4)])
+    );
+}
+
 #[test]
 #[ignore = "requires kicad-cli; run via e2e workflow"]
 fn placement_courtyards_agree_with_real_kicad_on_rotated_demo_board() {

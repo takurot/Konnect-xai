@@ -243,6 +243,11 @@ Each pad may also set:
 
 - `rotation` in degrees; omit it for `0`.
 - `roundrect_rratio` from `0` through `0.5` when `shape="roundrect"`.
+- `drill` on a `thru_hole` or `np_thru_hole` pad, in mm: a number for a round
+  hole, or `{shape: "oval", width, height}` for a slot, or
+  `{shape: "circle", diameter}`. Either object takes `offset: {x, y}`, the
+  copper centre relative to the hole in the pad's own frame; `x` and `y` of the
+  pad stay the hole centre. An oval hole must fit in the pad.
 - `layers` using only canonical pad layers: `F.Cu`, `B.Cu`, `F.Paste`, `B.Paste`,
   `F.Mask`, `B.Mask`, `*.Cu`, and `*.Mask`.
 
@@ -359,10 +364,11 @@ set_footprint_metadata(
   renumber one or every matching direct-child pad atomically.
 - Use `edit_footprint_pad` with `zone_connect` (`solid`, `thermal`, `none`) to
   override how zones connect to one pad, or `inherited` to remove the override.
-- `edit_footprint_pad` with `drill` sets a round hole's diameter and keeps an
-  existing drill offset. A pad with an oval hole, and an `smd` or `connect`
-  pad, are refused on `drill`; edit oval holes and pad types in KiCad's
-  footprint editor.
+- `edit_footprint_pad` with a number as `drill` sets a round hole's diameter,
+  and is refused on an oval hole. The object form above replaces the hole
+  whatever its shape. Both keep an existing offset unless the object gives
+  one; `offset: null` removes it. An `smd` or `connect` pad is refused; change
+  a pad's type in KiCad's footprint editor.
 
 ### Existing Footprint 3D Models
 

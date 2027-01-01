@@ -323,6 +323,75 @@ fn place_component_loads_real_library_geometry() {
     }
 }
 
+/// Issue #30 P2: a pad's copper offset through `place_component`, KiCad's live
+/// readback and a KiCad save. `KONNECT_LIVE_KICAD_BOARD` is the open board; the
+/// test writes its library and library table next to it.
+#[test]
+#[ignore = "requires a running KiCad GUI, API socket, and a disposable open board"]
+fn a_drill_offset_survives_live_placement_and_a_kicad_save() {
+    let board = std::env::var("KONNECT_LIVE_KICAD_BOARD")
+        .expect("KONNECT_LIVE_KICAD_BOARD must name the disposable open board");
+    let socket = std::env::var("KICAD_API_SOCKET").expect("KICAD_API_SOCKET is required");
+    let project = std::path::Path::new(&board).parent().unwrap();
+    let library = project.join("Live.pretty");
+    std::fs::write(
+        project.join("fp-lib-table"),
+        r#"(fp_lib_table (version 7)
+  (lib (name "Live") (type "KiCad") (uri "${KIPRJMOD}/Live.pretty") (options "") (descr "")))
+"#,
+    )
+    .unwrap();
+
+    let mut mcp = McpProcess::spawn(&socket);
+    mcp.tool("load_toolset", json!({"name": "library"}));
+    mcp.tool("load_toolset", json!({"name": "pcb_components"}));
+    mcp.tool(
+        "create_footprint",
+        json!({
+            "output": library.join("Slot.kicad_mod"), "name": "Slot", "overwrite": true,
+            "pads": [{
+                "number": "1", "type": "thru_hole", "shape": "oval",
+                "x": 1, "y": 2, "width": 1.4, "height": 2.4,
+                "drill": {"shape": "oval", "width": 0.6, "height": 1.2, "offset": {"x": 0.1, "y": -0.2}}
+            }]
+        }),
+    );
+    let body = |result: Value| -> Value {
+        serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+    let placed = body(mcp.tool(
+        "place_component",
+        json!({"board": board, "footprint": "Live:Slot", "reference": "J930", "x": 42.0, "y": 37.0, "rotation": 30.0}),
+    ));
+    assert_eq!(placed["source"], "ipc", "{placed}");
+
+    let pads = body(mcp.tool(
+        "get_component_pads",
+        json!({"board": board, "reference": "J930"}),
+    ));
+    assert_eq!(pads["source"], "ipc", "{pads}");
+    assert_eq!(
+        pads["pads"][0]["copper_layers"][0]["offset"],
+        json!({"x": 0.1, "y": -0.2}),
+        "{pads}"
+    );
+
+    KiCadIpcClient::new(&socket)
+        .save_board()
+        .expect("failed to save board after placement");
+    let tree = parse_sexp(&std::fs::read_to_string(&board).unwrap()).unwrap();
+    let drill = footprint(&tree, "J930")
+        .find("pad")
+        .and_then(|pad| pad.find("drill"))
+        .expect("the saved pad has no drill");
+    assert_eq!(drill.get(1).and_then(SexpNode::as_str), Some("oval"));
+    let offset = drill.find("offset").expect("the saved drill has no offset");
+    assert_eq!(
+        (offset.get_f64(1), offset.get_f64(2)),
+        (Some(0.1), Some(-0.2))
+    );
+}
+
 /// Issue #462 through the public MCP boundary and a real KiCad PCB Editor.
 ///
 /// This proves more than a successful tool response: the tool must select IPC,

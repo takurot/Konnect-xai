@@ -371,6 +371,9 @@ pub struct IpcPadDefinition {
     pub drill_x: Option<f64>,
     pub drill_y: Option<f64>,
     pub drill_oval: bool,
+    /// Copper centre relative to the pad position, in mm and in the pad's own
+    /// unrotated frame. A pad without a hole can have one.
+    pub drill_offset: Option<(f64, f64)>,
     pub layers: Vec<String>,
     pub roundrect_ratio: f64,
     pub chamfer_ratio: f64,

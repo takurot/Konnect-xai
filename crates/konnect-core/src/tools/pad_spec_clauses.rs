@@ -2,8 +2,8 @@
 //! the clause that holds it.
 
 use super::{
-    by_token, Chamfer, Drill, Hole, PadAt, PadFabProperty, PadRefusal, PadShape, PadZoneConnect,
-    CHAMFER_CORNERS, PAD_FAB_PROPERTIES,
+    by_token, Chamfer, Drill, Hole, PadAt, PadFabProperty, PadKind, PadRefusal, PadShape,
+    PadZoneConnect, CHAMFER_CORNERS, PAD_FAB_PROPERTIES,
 };
 use konnect_ipc::builders::mm_to_nm;
 use konnect_ipc::IpcChamferCorners;
@@ -223,7 +223,7 @@ pub(super) fn read_layers(clause: Option<&SexpNode>) -> Result<Vec<String>, PadR
     Ok(names)
 }
 
-pub(super) fn read_drill(clause: &SexpNode) -> Result<Drill, PadRefusal> {
+pub(crate) fn read_drill(clause: &SexpNode) -> Result<Drill, PadRefusal> {
     let items = clause.children().unwrap_or_default();
     let mut offset_nm = None;
     let mut numbers = Vec::new();
@@ -237,10 +237,19 @@ pub(super) fn read_drill(clause: &SexpNode) -> Result<Drill, PadRefusal> {
                 ))
             }
             (Some("offset"), _) if offset_nm.is_none() => {
-                offset_nm = Some((
+                let offset = (
                     length_nm(item, 1, "drill", "pad drill offset is invalid")?,
                     length_nm(item, 2, "drill", "pad drill offset is invalid")?,
-                ));
+                );
+                // The same magnitude on either sign, so a flip stays in range.
+                let limit = i32::MAX.unsigned_abs().into();
+                if offset.0.unsigned_abs() > limit || offset.1.unsigned_abs() > limit {
+                    return Err(PadRefusal::new(
+                        "drill",
+                        "pad drill offset is outside KiCad's board range",
+                    ));
+                }
+                offset_nm = Some(offset);
             }
             (Some(nested), _) => {
                 return Err(PadRefusal::new(
@@ -254,26 +263,28 @@ pub(super) fn read_drill(clause: &SexpNode) -> Result<Drill, PadRefusal> {
     }
     let hole = match (oval, numbers.as_slice()) {
         (false, [diameter]) | (false, [diameter, _]) if numbers.iter().all(|n| n == diameter) => {
-            Hole::Round {
+            Some(Hole::Round {
                 diameter_nm: *diameter,
-            }
+            })
         }
-        (true, [width]) => Hole::Oval {
+        (true, [width]) => Some(Hole::Oval {
             width_nm: *width,
             height_nm: *width,
-        },
-        (true, [width, height]) => Hole::Oval {
+        }),
+        (true, [width, height]) => Some(Hole::Oval {
             width_nm: *width,
             height_nm: *height,
-        },
+        }),
+        (false, []) if offset_nm.is_some() => None,
         _ => return Err(PadRefusal::new("drill", "pad drill is invalid")),
     };
     let positive = match hole {
-        Hole::Round { diameter_nm } => diameter_nm > 0,
-        Hole::Oval {
+        None => true,
+        Some(Hole::Round { diameter_nm }) => diameter_nm > 0,
+        Some(Hole::Oval {
             width_nm,
             height_nm,
-        } => width_nm > 0 && height_nm > 0,
+        }) => width_nm > 0 && height_nm > 0,
     };
     if !positive {
         return Err(PadRefusal::new(
@@ -282,6 +293,25 @@ pub(super) fn read_drill(clause: &SexpNode) -> Result<Drill, PadRefusal> {
         ));
     }
     Ok(Drill { hole, offset_nm })
+}
+
+/// The drill KiCad 10.0.8 keeps on a pad of `kind`: an smd or connect pad
+/// loses its hole on load, and only such a pad may have an offset alone.
+pub(super) fn read_pad_drill(
+    clause: &SexpNode,
+    kind: PadKind,
+) -> Result<Option<Drill>, PadRefusal> {
+    let drill = read_drill(clause)?;
+    if kind.has_hole() {
+        return match drill.hole {
+            Some(_) => Ok(Some(drill)),
+            None => Err(PadRefusal::new("drill", "pad drill is invalid")),
+        };
+    }
+    Ok(drill.offset_nm.map(|_| Drill {
+        hole: None,
+        ..drill
+    }))
 }
 
 pub(super) fn read_fab_property(clause: &SexpNode) -> Result<PadFabProperty, PadRefusal> {

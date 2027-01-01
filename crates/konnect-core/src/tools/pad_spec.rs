@@ -138,9 +138,11 @@ pub(crate) enum Hole {
     Oval { width_nm: i64, height_nm: i64 },
 }
 
+/// `hole` is `None` for a pad that only offsets its copper: KiCad writes an
+/// smd or connect pad's offset as `(drill (offset X Y))`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Drill {
-    pub(crate) hole: Hole,
+    pub(crate) hole: Option<Hole>,
     pub(crate) offset_nm: Option<(i64, i64)>,
 }
 
@@ -325,13 +327,6 @@ impl PadRefusal {
         }
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "issue #30 P2 reports the clause as the invalid_argument field"
-        )
-    )]
     pub(crate) fn clause(&self) -> &str {
         &self.clause
     }
@@ -411,7 +406,11 @@ impl PadSpec {
             at: read_at(clauses.get("at"))?,
             size_nm: read_size(clauses.get("size"))?,
             layers: read_layers(clauses.get("layers"))?,
-            drill: clauses.get("drill").map(read_drill).transpose()?,
+            drill: clauses
+                .get("drill")
+                .map(|clause| read_pad_drill(clause, kind))
+                .transpose()?
+                .flatten(),
             fab_property: clauses.get("property").map(read_fab_property).transpose()?,
             remove_unused_layers: clauses
                 .get("remove_unused_layers")
@@ -461,7 +460,7 @@ impl PadSpec {
         if let Some(head) = self.first_live_unsupported(unmodelled) {
             return Err(live_refusal(head));
         }
-        let (drill_x, drill_y, drill_oval) = match self.drill.map(|drill| drill.hole) {
+        let (drill_x, drill_y, drill_oval) = match self.drill.and_then(|drill| drill.hole) {
             None => (None, None, false),
             Some(Hole::Round { diameter_nm }) => (
                 Some(nm_to_mm(diameter_nm)),
@@ -485,6 +484,11 @@ impl PadSpec {
             drill_x,
             drill_y,
             drill_oval,
+            drill_offset: self
+                .drill
+                .and_then(|drill| drill.offset_nm)
+                .filter(|offset| *offset != (0, 0))
+                .map(|(x, y)| (nm_to_mm(x), nm_to_mm(y))),
             layers: self.layers.clone(),
             roundrect_ratio: round_ratio.unwrap_or(0.0),
             chamfer_ratio: chamfer.and_then(|chamfer| chamfer.ratio).unwrap_or(0.0),
@@ -495,10 +499,6 @@ impl PadSpec {
     /// The clause the typed rebuild cannot carry that KiCad writes first.
     fn first_live_unsupported<'a>(&self, unmodelled: &'a [Unmodelled]) -> Option<&'a str> {
         let modelled = [
-            (
-                self.drill.is_some_and(|drill| drill.offset_nm.is_some()),
-                "drill",
-            ),
             (self.fab_property.is_some(), "property"),
             (self.remove_unused_layers, "remove_unused_layers"),
             (self.margins.solder_mask_nm.is_some(), "solder_mask_margin"),
@@ -598,8 +598,8 @@ pub(crate) fn saved_pad_info(
             chamfered_corners: chamfer.and_then(|chamfer| chamfer.corners.clone()),
         })
         .collect();
-    let drill = spec.drill.map(|drill| {
-        let (shape, width_nm, height_nm) = match drill.hole {
+    let drill = spec.drill.and_then(|drill| drill.hole).map(|hole| {
+        let (shape, width_nm, height_nm) = match hole {
             Hole::Round { diameter_nm } => ("circle", diameter_nm, diameter_nm),
             Hole::Oval {
                 width_nm,
@@ -643,9 +643,6 @@ pub(crate) fn saved_pad_info(
 
 fn live_refusal(head: &str) -> PadRefusal {
     let message = match head {
-        "drill" => {
-            "nested drill clauses are not supported by typed IPC footprint rebuild".to_string()
-        }
         "remove_unused_layers" => {
             "pad 'remove_unused_layers yes' is not supported by typed IPC footprint rebuild"
                 .to_string()
@@ -655,9 +652,16 @@ fn live_refusal(head: &str) -> PadRefusal {
     PadRefusal::new(head, message)
 }
 
+#[path = "pad_spec_args.rs"]
+mod args;
+pub(crate) use args::{
+    dimension_arg, drill_schema, length_arg, pad_item_schema, DrillArg, OffsetArg, AUTHORED_SHAPES,
+};
+
 #[path = "pad_spec_clauses.rs"]
 mod clauses;
+pub(crate) use clauses::read_drill;
 use clauses::{
-    finite_number, optional_length, read_at, read_drill, read_fab_property, read_layers,
+    finite_number, optional_length, read_at, read_fab_property, read_layers, read_pad_drill,
     read_remove_unused_layers, read_shape, read_size, read_zone_connect, Clauses,
 };

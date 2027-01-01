@@ -4,11 +4,14 @@
 
 use super::invalid_library_argument;
 use crate::mcp::protocol::CallToolResult;
+use konnect_ipc::builders::nm_to_mm;
 use konnect_schematic_editor::types::fmt_f64;
 use konnect_sexp::writer::{apply_edits, find_balanced_block, SexpEdit};
 
-pub(super) use crate::tools::pad_spec::PadZoneConnect;
-use crate::tools::pad_spec::PAD_CHILD_ORDER;
+use crate::tools::pad_spec::{
+    dimension_arg, length_arg, read_drill, Drill, DrillArg, Hole, OffsetArg, PadSpec,
+    PadZoneConnect, AUTHORED_SHAPES, PAD_CHILD_ORDER,
+};
 
 /// Children a shape change removes because they only mean something for
 /// another shape.
@@ -22,17 +25,6 @@ const SHAPE_SPECIFIC_CHILDREN: &[&str] = &[
 ];
 
 const DEFAULT_ROUNDRECT_RATIO: &str = "(roundrect_rratio 0.25)";
-
-impl PadZoneConnect {
-    /// The connection a pad block carries, or `None` for a value this enum
-    /// cannot name (such as KiCad's `3`).
-    pub(super) fn of_pad(pad_block: &str) -> Option<Self> {
-        let Some(child) = pad_child(pad_block, "zone_connect") else {
-            return Some(Self::Inherited);
-        };
-        item(child, 1).and_then(Self::from_token)
-    }
-}
 
 pub(super) fn set_pad_zone_connect(
     pad_block: &str,
@@ -165,13 +157,6 @@ fn editable_child<'a>(
         .map(|((start, end), _)| &pad_block[start..end]))
 }
 
-fn pad_child<'a>(pad_block: &'a str, head: &str) -> Option<&'a str> {
-    pad_children(pad_block)
-        .into_iter()
-        .find(|(_, child_head)| *child_head == head)
-        .map(|((start, end), _)| &pad_block[start..end])
-}
-
 /// Whitespace immediately before `index`, so a child can be added or removed
 /// with the indentation and line endings its siblings already use.
 fn leading_whitespace_start(source: &str, index: usize) -> usize {
@@ -224,33 +209,229 @@ fn insertion(pad_block: &str, head: &str, clause: &str, children: &[PadChild<'_>
     SexpEdit::insert(pad_block.trim_end().len() - 1, format!(" {clause}"))
 }
 
-/// Apply one `edit_footprint_pad` call's pad-level arguments to one pad.
-pub(super) fn edit_footprint_pad_block(
-    pad_block: &str,
-    args: &serde_json::Value,
-    new_number: Option<&str>,
-    shape: Option<&str>,
-) -> Result<String, CallToolResult> {
-    if item(pad_block, 0) != Some("pad") {
-        return Err(invalid_library_argument(
-            "footprint_path",
-            "the pad is not a (pad number type shape …) list",
-        ));
+/// The pad changes one `edit_footprint_pad` call asks for. An absent field
+/// leaves that part of the pad alone.
+#[derive(Debug, Default)]
+pub(super) struct PadPatch {
+    number: Option<String>,
+    shape: Option<&'static str>,
+    x_nm: Option<i64>,
+    y_nm: Option<i64>,
+    width_nm: Option<i64>,
+    height_nm: Option<i64>,
+    drill: Option<DrillArg>,
+    zone_connect: Option<PadZoneConnect>,
+}
+
+impl PadPatch {
+    /// An explicit `null` means absent, except for `zone_connect`, whose
+    /// schema gives it no such meaning.
+    pub(super) fn from_args(args: &serde_json::Value) -> Result<Self, CallToolResult> {
+        type Parse<T> = fn(&serde_json::Value, &str) -> Result<T, CallToolResult>;
+        fn present<T>(
+            args: &serde_json::Value,
+            field: &str,
+            parse: Parse<T>,
+        ) -> Result<Option<T>, CallToolResult> {
+            let value = args.get(field).filter(|value| !value.is_null());
+            value.map(|value| parse(value, field)).transpose()
+        }
+        Ok(Self {
+            number: present(args, "new_number", |value, field| {
+                text_arg(value, field).map(str::to_string)
+            })?,
+            shape: present(args, "shape", shape_arg)?,
+            x_nm: present(args, "x", length_arg)?,
+            y_nm: present(args, "y", length_arg)?,
+            width_nm: present(args, "width", dimension_arg)?,
+            height_nm: present(args, "height", dimension_arg)?,
+            drill: present(args, "drill", DrillArg::parse)?,
+            zone_connect: args
+                .get("zone_connect")
+                .map(|value| zone_connect_arg(value, "zone_connect"))
+                .transpose()?,
+        })
     }
-    let mut pad = pad_block.to_string();
-    if let Some(number) = new_number {
-        pad = replace_item(&pad, 1, &konnect_sexp::quoted(number))
-            .ok_or_else(|| invalid_library_argument("new_number", "the pad has no number token"))?;
+
+    pub(super) fn apply(&self, pad_block: &str) -> Result<String, CallToolResult> {
+        if item(pad_block, 0) != Some("pad") {
+            return Err(invalid_library_argument(
+                "footprint_path",
+                "the pad is not a (pad number type shape …) list",
+            ));
+        }
+        let mut pad = pad_block.to_string();
+        if let Some(number) = &self.number {
+            pad = replace_item(&pad, 1, &konnect_sexp::quoted(number)).ok_or_else(|| {
+                invalid_library_argument("new_number", "the pad has no number token")
+            })?;
+        }
+        if let Some(shape) = self.shape {
+            pad = set_pad_shape(&pad, shape)?;
+        }
+        pad = set_child_values(&pad, "at", [("x", self.x_nm), ("y", self.y_nm)])?;
+        pad = set_child_values(
+            &pad,
+            "size",
+            [("width", self.width_nm), ("height", self.height_nm)],
+        )?;
+        pad = match self.drill {
+            None => pad,
+            Some(DrillArg::Diameter(diameter_nm)) => set_round_drill(&pad, diameter_nm)?,
+            Some(DrillArg::Shaped { hole, offset }) => set_hole(&pad, hole, offset)?,
+        };
+        match self.zone_connect {
+            None => Ok(pad),
+            Some(zone_connect) => set_pad_zone_connect(&pad, zone_connect),
+        }
     }
-    if let Some(shape) = shape {
-        pad = set_pad_shape(&pad, shape)?;
+
+    /// Read an edited pad back and hold it to this patch, before anything is
+    /// written.
+    pub(super) fn read_back(&self, pad_block: &str) -> Result<PadSpec, CallToolResult> {
+        let unreadable = |reason: String| {
+            invalid_library_argument(
+                "footprint_path",
+                format!("the edited pad cannot be read back ({reason}); nothing was written"),
+            )
+        };
+        let node =
+            konnect_sexp::parse_sexp(pad_block).map_err(|error| unreadable(error.to_string()))?;
+        let (spec, _) = PadSpec::from_sexp(&node)
+            .map_err(|refusal| unreadable(format!("{}: {refusal}", refusal.clause())))?;
+        if let Some(field) = self.first_difference(&spec) {
+            return Err(unreadable(format!(
+                "it does not hold the requested {field}"
+            )));
+        }
+        self.refuse_hole_larger_than_pad(&spec)?;
+        Ok(spec)
     }
-    pad = set_child_values(&pad, "at", args, &[(1, "x"), (2, "y")])?;
-    pad = set_child_values(&pad, "size", args, &[(1, "width"), (2, "height")])?;
-    if let Some(diameter) = args["drill"].as_f64() {
-        pad = set_round_drill(&pad, diameter)?;
+
+    fn first_difference(&self, spec: &PadSpec) -> Option<&'static str> {
+        fn differs<T: PartialEq>(wanted: &Option<T>, read: T) -> bool {
+            wanted.as_ref().is_some_and(|wanted| *wanted != read)
+        }
+        let drill_differs = self.drill.is_some_and(|wanted| {
+            let Some(drill) = spec.drill else {
+                return true;
+            };
+            let offset_differs = match wanted {
+                DrillArg::Shaped {
+                    offset: OffsetArg::Set(offset),
+                    ..
+                } => drill.offset_nm != Some(offset),
+                DrillArg::Shaped {
+                    offset: OffsetArg::Clear,
+                    ..
+                } => drill.offset_nm.is_some(),
+                _ => false,
+            };
+            drill.hole != Some(wanted.hole()) || offset_differs
+        });
+        [
+            (
+                "new_number",
+                differs(&self.number.as_deref(), spec.number.as_str()),
+            ),
+            ("shape", differs(&self.shape, spec.shape.token())),
+            ("x", differs(&self.x_nm, spec.at.x_nm)),
+            ("y", differs(&self.y_nm, spec.at.y_nm)),
+            ("width", differs(&self.width_nm, spec.size_nm.0)),
+            ("height", differs(&self.height_nm, spec.size_nm.1)),
+            ("drill", drill_differs),
+            (
+                "zone_connect",
+                differs(&self.zone_connect, spec.zone_connect),
+            ),
+        ]
+        .into_iter()
+        .find_map(|(field, differs)| differs.then_some(field))
     }
-    Ok(pad)
+
+    /// Only an edit that sets the hole or that side of the pad is refused, so
+    /// a pad already saved this way can still be moved or renumbered.
+    fn refuse_hole_larger_than_pad(&self, spec: &PadSpec) -> Result<(), CallToolResult> {
+        let set = |axis: &&str| match *axis {
+            _ if self.drill.is_some() => true,
+            "width" => self.width_nm.is_some(),
+            _ => self.height_nm.is_some(),
+        };
+        let Some(axis) = spec.oval_hole_overflow().into_iter().find(set) else {
+            return Ok(());
+        };
+        let field = match self.drill {
+            Some(_) => format!("drill.{axis}"),
+            None => axis.to_string(),
+        };
+        Err(invalid_library_argument(
+            &field,
+            format!("the oval hole would be larger than the pad's {axis}"),
+        ))
+    }
+
+    /// What the response reports for each argument given, read off the pads
+    /// as written: one value, or one per pad where they differ.
+    pub(super) fn report(&self, pads: &[PadSpec]) -> Vec<(&'static str, serde_json::Value)> {
+        let agreed = |read: &dyn Fn(&PadSpec) -> serde_json::Value| {
+            let values: Vec<_> = pads.iter().map(read).collect();
+            match values.as_slice() {
+                [first, rest @ ..] if rest.iter().all(|value| value == first) => first.clone(),
+                _ => serde_json::Value::Array(values),
+            }
+        };
+        let mut report = Vec::new();
+        if self.shape.is_some() {
+            report.push(("shape", agreed(&|pad| pad.shape.token().into())));
+        }
+        if self.drill.is_some() {
+            report.push(("drill", agreed(&|pad| pad.drill.map(Drill::to_json).into())));
+        }
+        if self.zone_connect.is_some() {
+            report.push((
+                "zone_connect",
+                agreed(&|pad| pad.zone_connect.as_str().into()),
+            ));
+        }
+        report
+    }
+}
+
+fn text_arg<'a>(value: &'a serde_json::Value, field: &str) -> Result<&'a str, CallToolResult> {
+    value
+        .as_str()
+        .ok_or_else(|| invalid_library_argument(field, "must be a string when supplied"))
+}
+
+fn shape_arg(value: &serde_json::Value, field: &str) -> Result<&'static str, CallToolResult> {
+    let shape = text_arg(value, field)?;
+    AUTHORED_SHAPES
+        .iter()
+        .find(|known| **known == shape)
+        .copied()
+        .ok_or_else(|| {
+            invalid_library_argument(
+                field,
+                format!(
+                    "unsupported standard shape '{shape}'; expected circle, rect, oval, or roundrect"
+                ),
+            )
+        })
+}
+
+fn zone_connect_arg(
+    value: &serde_json::Value,
+    field: &str,
+) -> Result<PadZoneConnect, CallToolResult> {
+    let name = text_arg(value, field)?;
+    PadZoneConnect::parse(name).ok_or_else(|| {
+        invalid_library_argument(
+            field,
+            format!(
+                "unsupported zone connection '{name}'; expected inherited, solid, thermal, or none"
+            ),
+        )
+    })
 }
 
 fn set_pad_shape(pad_block: &str, shape: &str) -> Result<String, CallToolResult> {
@@ -274,17 +455,17 @@ fn set_pad_shape(pad_block: &str, shape: &str) -> Result<String, CallToolResult>
     Ok(pad)
 }
 
-/// Replace the numeric tokens of the pad's `head` child named by the present
-/// arguments; absent arguments leave their token's bytes alone.
+/// Replace the first two numbers of the pad's `head` child with the present
+/// values; an absent one leaves its token's bytes alone.
 fn set_child_values(
     pad_block: &str,
     head: &str,
-    args: &serde_json::Value,
-    tokens: &[(usize, &'static str)],
+    values: [(&'static str, Option<i64>); 2],
 ) -> Result<String, CallToolResult> {
-    let present: Vec<(usize, &str, f64)> = tokens
-        .iter()
-        .filter_map(|&(index, field)| Some((index, field, args[field].as_f64()?)))
+    let present: Vec<(usize, &str, i64)> = values
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, (field, nm))| Some((index + 1, field, nm?)))
         .collect();
     let Some(&(_, first_field, _)) = present.first() else {
         return Ok(pad_block.to_string());
@@ -292,8 +473,8 @@ fn set_child_values(
     let mut child = editable_child(pad_block, head, first_field)?
         .ok_or_else(|| invalid_library_argument(first_field, format!("the pad has no ({head} …)")))?
         .to_string();
-    for (index, field, value) in present {
-        child = replace_item(&child, index, &fmt_f64(value)).ok_or_else(|| {
+    for (index, field, nm) in present {
+        child = replace_item(&child, index, &fmt_f64(nm_to_mm(nm))).ok_or_else(|| {
             invalid_library_argument(
                 field,
                 format!("the pad's ({head} …) has no value to replace"),
@@ -303,21 +484,56 @@ fn set_child_values(
     set_pad_child(pad_block, head, Some(&child), first_field)
 }
 
+/// KiCad 10.0.8 drops the hole of an smd or connect pad on load.
+fn refuse_pad_without_hole(pad_block: &str) -> Result<(), CallToolResult> {
+    let kind = item(pad_block, 2).unwrap_or("?");
+    if matches!(kind, "thru_hole" | "np_thru_hole") {
+        return Ok(());
+    }
+    Err(invalid_library_argument(
+        "drill",
+        format!(
+            "a {kind} pad has no hole, and KiCad drops a drill from it. Make it a \
+             thru_hole pad in KiCad's footprint editor first"
+        ),
+    ))
+}
+
+/// Give the pad `hole`, replacing any hole it has. An absent offset keeps the
+/// pad's own, so a drill that cannot be read is refused.
+fn set_hole(pad_block: &str, hole: Hole, offset: OffsetArg) -> Result<String, CallToolResult> {
+    refuse_pad_without_hole(pad_block)?;
+    let existing = editable_child(pad_block, "drill", "drill")?
+        .map(|drill| {
+            let node = konnect_sexp::parse_sexp(drill).map_err(|error| error.to_string())?;
+            read_drill(&node).map_err(|refusal| refusal.to_string())
+        })
+        .transpose()
+        .map_err(|reason| {
+            invalid_library_argument(
+                "drill",
+                format!("{reason}. Fix the pad in KiCad's footprint editor"),
+            )
+        })?;
+    let drill = Drill {
+        hole: Some(hole),
+        offset_nm: match offset {
+            OffsetArg::Absent => existing.and_then(|drill| drill.offset_nm),
+            OffsetArg::Clear => None,
+            OffsetArg::Set(offset) => Some(offset),
+        },
+    };
+    if existing == Some(drill) {
+        return Ok(pad_block.to_string());
+    }
+    set_pad_child(pad_block, "drill", Some(&drill.clause()), "drill")
+}
+
 /// Set a round hole's diameter, keeping a nested `(offset …)`, or add a
 /// round drill where KiCad writes it.
-fn set_round_drill(pad_block: &str, diameter: f64) -> Result<String, CallToolResult> {
-    let value = fmt_f64(diameter);
-    // KiCad 10.0.8 drops `(drill …)` from an smd or connect pad on load.
-    let kind = item(pad_block, 2).unwrap_or("?");
-    if !matches!(kind, "thru_hole" | "np_thru_hole") {
-        return Err(invalid_library_argument(
-            "drill",
-            format!(
-                "a {kind} pad has no hole, and KiCad drops a drill from it. Make it a \
-                 thru_hole pad in KiCad's footprint editor first"
-            ),
-        ));
-    }
+fn set_round_drill(pad_block: &str, diameter_nm: i64) -> Result<String, CallToolResult> {
+    refuse_pad_without_hole(pad_block)?;
+    let value = fmt_f64(nm_to_mm(diameter_nm));
     let Some(drill) = editable_child(pad_block, "drill", "drill")? else {
         return set_pad_child(
             pad_block,
@@ -335,7 +551,8 @@ fn set_round_drill(pad_block: &str, diameter: f64) -> Result<String, CallToolRes
             "drill",
             format!(
                 "the pad has an oval hole (drill oval {hole}); a numeric drill would make it \
-                 round. Edit oval holes in KiCad's footprint editor"
+                 round. Pass the object form, {{shape: \"oval\", width, height}} or \
+                 {{shape: \"circle\", diameter}}, to say which hole it should have"
             ),
         ));
     }

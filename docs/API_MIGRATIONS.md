@@ -3,6 +3,62 @@
 Konnect's tool schemas are public API. This file records intentional argument
 removals and the supported replacement workflow.
 
+## Unreleased: oval drills and drill offsets, written and placed live (#30)
+
+`create_footprint` pads and `edit_footprint_pad` take `drill` as a number (a
+round hole, as before) or as an object, in mm:
+`{shape: "circle", diameter}` or `{shape: "oval", width, height}`, each with an
+optional `offset: {x, y}`. The offset is the copper centre relative to the
+hole, in the pad's own frame, and the pad's `x` and `y` stay the hole centre.
+
+`edit_footprint_pad`:
+
+- The object form replaces the hole whatever its shape. A number is still
+  refused on an oval hole. Both keep the pad's offset unless the object gives
+  one; `offset: null` removes it.
+- An edited pad is read back before the file is written. A pad Konnect cannot
+  read, such as one with an unknown pad type, is refused on `footprint_path`.
+  Before, it was edited unread.
+- The response adds `changed`. `updated_count` now counts the pads whose text
+  changed, and a call that changes nothing does not write the file. `shape`,
+  `drill` and `zone_connect` are read from the edited pads; `drill` comes back
+  in the object form, whichever form the call used.
+
+`create_footprint` refuses these on the pad's field:
+
+- `drill` on an `smd` pad, and `roundrect_rratio` on a pad that is not
+  `roundrect`. Before, both were written and KiCad dropped them on load.
+- a `rotation` that is not a number. Before, it was written as 0. `null` still
+  means the default.
+
+It also writes `drill` before `layers`, the order KiCad uses.
+
+Both tools refuse an oval hole larger than its pad, also when an edit shrinks
+the pad below the hole, and any length beyond KiCad's board range of
+2147.48 mm.
+
+The silk and courtyard `create_footprint` derives from its pads now follow each
+pad's rotation and offset, and enclose its hole. Before, a 4 x 1 mm pad turned 90 degrees was
+enclosed as if it lay flat.
+
+Live placement (`place_component`, `duplicate_component`, `place_array`,
+`update_footprints_from_library`, `update_pcb_from_schematic`) and
+`repair_corrupted_footprints` carry a drill offset. Before, they refused the
+pad; repair still does for a part on the back side.
+
+Placement, refresh, sync and repair read the offsets back; one that differs is
+`ipc_outcome_unknown` with `retry_safe: false`, naming the footprint, its KIID
+and each pad's sent and read offset. Inspect the board before retrying, since
+the footprint may already be there.
+
+A hole on an `smd` or `connect` pad is no longer reported by the saved pad
+readers or sent live, as KiCad drops it when it loads the file.
+
+A pad with an offset and no hole, `(drill (offset X Y))`, which KiCad's own
+libraries contain, is now read and placed. Writing any document that held one,
+or a `(drill oval D)` with one number, was refused as a non-finite coordinate
+and now works.
+
 ## Unreleased: `batch_connect_to_net` refuses a second net name per item (#293)
 
 `batch_connect_to_net` wrote its label on a pin whose net already had another
@@ -50,7 +106,7 @@ text KiCad does not write, except where noted:
 - `repair_corrupted_footprints` reports `library_pad_parse_failed` naming the
   clause, and leaves that footprint alone, when a library pad carries a clause
   the typed rebuild cannot carry: `property` (fabrication property),
-  `zone_connect`, a drill offset, mask or paste margins, `clearance`, or
+  `zone_connect`, mask or paste margins, `clearance`, or
   another unsupported clause. KiCad writes these. Before, the repair rebuilt
   the pad without the clause, so the repaired pad lost it.
 - `get_component_pads` (saved-board fallback) and `get_footprint_info` with
@@ -188,8 +244,8 @@ write the same values. These results change:
 - `drill` on a pad whose hole is oval (`(drill oval W H)`) is refused with
   `invalid_argument` on `drill`, naming the hole, and nothing is written.
   Before, the hole was silently made round, or, with a drill offset, the call
-  was refused as a malformed `footprint_path`. Edit oval holes in KiCad's
-  footprint editor for now.
+  was refused as a malformed `footprint_path`. The object form
+  of `drill`, above, replaces an oval hole.
 - `drill` on a round hole with an offset, `(drill 1 (offset 0.5 0))`, now
   changes only the diameter and keeps the offset. Before, it was refused as a
   malformed `footprint_path`.

@@ -248,15 +248,20 @@ fn validate_coordinate_nodes(node: &crate::SexpNode, parent: &str) -> Result<(),
                 check(index, unit)?;
             }
         }
+        // KiCad 10 writes one number for an oval hole of one size, and none
+        // for a pad whose copper is offset without a hole.
         "drill" => {
-            let start = if node.get(1).and_then(crate::SexpNode::as_str) == Some("oval") {
-                2
-            } else {
-                1
-            };
-            check(start, Millimetres)?;
-            if start == 2 {
-                check(3, Millimetres)?;
+            let oval = node.get(1).and_then(crate::SexpNode::as_str) == Some("oval");
+            let first = if oval { 2 } else { 1 };
+            let is_offset =
+                |index| node.get(index).and_then(crate::SexpNode::head) == Some("offset");
+            if oval || !is_offset(first) {
+                check(first, Millimetres)?;
+            }
+            for index in first + 1..node.children().unwrap_or_default().len() {
+                if !is_offset(index) {
+                    check(index, Millimetres)?;
+                }
             }
         }
         "clearance" if parent == "options" => {}
@@ -1112,6 +1117,11 @@ mod tests {
                 "(clearance NaN)",
                 "(drill oval 1 inf)",
                 "(drill 1 (offset inf 0))",
+                "(drill oval inf)",
+                "(drill)",
+                "(drill oval)",
+                "(drill oval (offset 0 1))",
+                "(drill (offset 0 inf))",
                 "(model x (offset (xyz 0 inf 0)))",
             ] {
                 let directory = tempfile::tempdir().unwrap();
@@ -1139,6 +1149,8 @@ mod tests {
             (at 54.61 -162.56 1e308) (size 2 1)
             (pad "1" thru_hole oval (at 0 0) (size 2 3)
                 (drill oval 0.8 1.2 (offset 0.1 -0.2)))
+            (pad "2" thru_hole oval (at 0 0) (size 2 3) (drill oval 0.8))
+            (pad "3" smd rect (at 0 0) (size 2 3) (drill (offset 0.1 -0.2)))
             (model "part.step" (offset (xyz 1 2 3))
                 (scale (xyz 1e308 1 1)) (rotate (xyz 0 1e308 0)))
             (model "legacy.step" (at (xyz 1 2 3))))"#;

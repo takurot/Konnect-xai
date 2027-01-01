@@ -21,8 +21,8 @@ Line numbers are in `crates/konnect-core/src/tools/` unless a path is given.
 | G2 | No tool sets those properties on an existing library symbol | Open | No `set_symbol_properties` or other `.kicad_sym` editor: `git log -S set_symbol_properties` is empty, `tool-directory.md:353-374` lists only `create_symbol`, `delete_symbol` and readers. `edit_schematic_component` (`tool-directory.md:98`, #37 plan) edits placed instances, not the library |
 | G3 | Hide individual pins | Open | `emit_pin` (`library.rs:3446-3472`) never writes `(hide yes)`; `pin_item_schema` (`library.rs:58-90`) has no `hide`. Only symbol-wide `show_pin_names` / `show_pin_numbers` exist (`library.rs:4869-4884`) |
 | G4 | Edit a library symbol's pins in place | Open | No `edit_symbol_pin`: `git log -S edit_symbol_pin` is empty, not in `tool-directory.md` |
-| G5 | Oval (slot) drills | Partial. Read and live are done; authoring is open | Authoring: `create_footprint` schema `drill` is a number (`library.rs:119`), writer emits `(drill {d})` (`library.rs:842-846`). Read: `file_pad_drill` (`pcb_components.rs:3652-3667`). Live: `extract_pad_definitions` (`pcb_components.rs:272-288`) and `DsOblong` (`konnect-ipc/src/client.rs:4296-4300`), PR #65. **Defect found:** `edit_footprint_pad` with `drill` rewrites the clause by substring up to the first `)` (`library.rs:1554-1564`), so `(drill oval 1 2)` silently becomes `(drill 1)`, a round hole. With an offset, `(drill oval 1 2 (offset 0 1))`, the substring stops at the offset's `)` and the edited pad gains a stray `)`; the whole-document balance check (`parse_library_document`, `library.rs:1312-1345`) then refuses the write, so nothing is written, but the error blames a malformed `footprint_path` instead of the drill (both inferred from the code, not run) |
-| G6 | Drill offset | Open on every path | Authoring has no argument. Live refuses any nested drill clause (`library_footprint.rs:456-462`), a named refusal. **Defect found:** the saved-file pad reader looks for `offset` as a direct pad child (`pcb_components.rs:3732-3737`, `SexpNode::find` is direct-child only, `konnect-sexp/src/parser.rs:54`), but KiCad writes it inside `(drill … (offset x y))`, so `get_footprint_info include_pads` and saved `get_component_pads` report no offset for a pad that has one (inferred from the code) |
+| G5 | Oval (slot) drills | Done in P2. Was partial: read and live done, authoring open | Authoring: `create_footprint` schema `drill` is a number (`library.rs:119`), writer emits `(drill {d})` (`library.rs:842-846`). Read: `file_pad_drill` (`pcb_components.rs:3652-3667`). Live: `extract_pad_definitions` (`pcb_components.rs:272-288`) and `DsOblong` (`konnect-ipc/src/client.rs:4296-4300`), PR #65. **Defect found:** `edit_footprint_pad` with `drill` rewrites the clause by substring up to the first `)` (`library.rs:1554-1564`), so `(drill oval 1 2)` silently becomes `(drill 1)`, a round hole. With an offset, `(drill oval 1 2 (offset 0 1))`, the substring stops at the offset's `)` and the edited pad gains a stray `)`; the whole-document balance check (`parse_library_document`, `library.rs:1312-1345`) then refuses the write, so nothing is written, but the error blames a malformed `footprint_path` instead of the drill (both inferred from the code, not run) |
+| G6 | Drill offset | Done in P1a (read) and P2 (authoring, live). Was open on every path | Authoring has no argument. Live refuses any nested drill clause (`library_footprint.rs:456-462`), a named refusal. **Defect found:** the saved-file pad reader looks for `offset` as a direct pad child (`pcb_components.rs:3732-3737`, `SexpNode::find` is direct-child only, `konnect-sexp/src/parser.rs:54`), but KiCad writes it inside `(drill … (offset x y))`, so `get_footprint_info include_pads` and saved `get_component_pads` report no offset for a pad that has one (inferred from the code) |
 | G7 | Pad fabrication property (castellated, heatsink, testpoint, BGA, fiducial) | Open for authoring. Live refuses by name, and must keep refusing | `property` is not in the live pad clause allowlist (`library_footprint.rs:434-446`). The vendored KiCad 10 proto `Pad` message has no fabrication-property field (`konnect-ipc/proto/board/board_types.proto:632-663`; field 12 is "used in 11.0"), so the typed path cannot carry it |
 | G8 | Chamfered pad corners | Partial. Read and live are done by #14 (PR #65, `0d3813e9` … `2fae11d8`); authoring is open | Live: `pcb_components.rs:240-255`, `client.rs:4253-4281`, chamfer readback in `pcb_footprint_update.rs`. Authoring: `PAD_SHAPES` (`library.rs:23`) lacks `chamfered_rect`; `edit_footprint_pad` deletes `chamfer_ratio` / `chamfer` on any shape change (`library.rs:1427`) |
 | G9a | Footprint text items | Open | `create_footprint` writes only reference and value text (`library.rs:727-736`); `set_footprint_graphics` has line, arc, rect, circle and poly only (`footprint_graphics.rs:107-138`). Live already carries `fp_text user` (`library_footprint.rs:171-178`) |
@@ -82,7 +82,7 @@ pub(crate) enum PadShape {
     ChamferedRect { round_ratio: Option<f64>, chamfer: Chamfer },       // read-only token
 }
 pub(crate) struct Chamfer { ratio: Option<f64>, corners: Option<Corners> }
-pub(crate) struct Drill { hole: Hole, offset: Option<(i64, i64)> }
+pub(crate) struct Drill { hole: Option<Hole>, offset: Option<(i64, i64)> }   // hole None: an offset without a hole
 pub(crate) enum Hole { Round { diameter: i64 }, Oval { width: i64, height: i64 } }
 pub(crate) enum PadFabProperty {
     Bga, FiducialGlobal, FiducialLocal, Testpoint, Heatsink, Castellated, Mechanical, PressFit,
@@ -120,6 +120,9 @@ that only appear in Konnect-authored test text do not count.
 | `(zone_connect 2)`, pad child order `at size drill property layers remove_unused_layers zone_connect uuid` | Observed: same ESP32 fixture, `pad_zone_connect_*_kicad10.kicad_mod` | none needed |
 | `(drill oval W H)` | Observed: kept by headless KiCad 10.0.8 `fp upgrade --force`, `pad_drill_shapes_kicad10.kicad_mod` | P1a (measured) |
 | `(drill oval W H (offset X Y))`, `(drill D (offset X Y))` | Observed: kept, with the offset nested inside `drill` on its own line, same fixture | P1a (measured) |
+| `(drill (offset X Y))`, an offset with no hole, on an `smd` or `connect` pad | Observed: kept by the same command, and used by KiCad's stock library. `(drill D (offset X Y))` on an `smd` pad loses the diameter and keeps the offset | P2 (measured) |
+| `(drill oval D D)`; `(offset 0 0)` | Written back as `(drill oval D)`; a zero offset is dropped | P2 (measured) |
+| `roundrect_rratio` on a `rect` pad | Dropped by the same command | P2 (measured) |
 | `(offset X Y)` as a direct pad child, outside `drill` | Rejected: the same command refuses the footprint, exit 2 ("cannot load library") | P1a (measured) |
 | `(drill D)` on an `smd` or `connect` pad | Dropped: headless `fp upgrade --force` exits 0 and writes the pad without it; a `thru_hole` control keeps it. `edit_footprint_pad` refuses `drill` on such pads | P1a (measured) |
 | Pad child order `at size rect_delta drill property layers remove_unused_layers keep_end_layers roundrect_rratio chamfer_ratio chamfer die_length solder_mask_margin solder_paste_margin solder_paste_margin_ratio clearance zone_connect thermal_bridge_width thermal_bridge_angle thermal_gap options primitives teardrops tenting uuid` | Observed: three scrambled pads (round-trip `fp upgrade --force`, exit 0) were written in this order. `net pinfunction pintype` are dropped from a footprint library; KiCad-saved boards (`drc_ownership_j1.kicad_pcb`) show them after `roundrect_rratio` and before `uuid`. `zone_layer_connections` was dropped and `padstack` not tried: unverified | P1a (measured) |
@@ -457,8 +460,27 @@ their own worktree. Sizes count production and test lines together.
   Live: the offset survives `place_component` on a real KiCad (local, recorded
   in the PR, since hosted CI has no live IPC).
 - **Risk.** `PadStackLayer.offset` is documented as the shape offset from the
-  hole center. That matches the file's `(drill … (offset))` (inferred, not
-  verified). The live readback test is what proves it.
+  hole center. The live run below confirms it matches the file's
+  `(drill … (offset))`.
+
+- **Measured and decided in P2.**
+  - The USB-C footprint written by `create_footprint` keeps every clause
+    through headless `fp upgrade --force`, and `pcb drc` on its board reports
+    0 violations. The same board with offsets grown to 0.28 mm reports four
+    `annular_width` errors, so the report does see the offset.
+  - The stock KiCad 10.0.8 library has pads with an offset and no hole.
+    The pad model reads and places them; `create_footprint` does not author
+    them.
+  - A zero offset is accepted and not written.
+  - The shared writer's coordinate check refused any document with
+    `(drill (offset …))` or `(drill oval D)`. It now checks the numbers that
+    are there.
+  - Live, on a real KiCad 10.0.8 with a disposable board:
+    `a_drill_offset_survives_live_placement_and_a_kicad_save`
+    (`live_kicad_tools.rs`, ignored by default) places an oval slot with its
+    copper offset (0.1, -0.2) at 30 degrees. KiCad's readback and its saved
+    board both hold that offset, so `PadStackLayer.offset` is the file's
+    `(drill … (offset X Y))`. The back side was not placed live.
 
 ### P3. Chamfers, fab properties and mask/paste margins, authoring (M, about 500 lines)
 
@@ -745,6 +767,11 @@ in its slice:
   `x`/`y` and edits of a pad with no `at` or `size` are refused.
 - P2: live placement of a footprint with a drill offset succeeds instead of
   being refused.
+- P2: `create_footprint` refuses `drill` on an `smd` pad, `roundrect_rratio`
+  on a pad that is not `roundrect` and a non-number `rotation`; both tools
+  refuse an oval hole larger than its pad and lengths beyond the board range.
+- P2: `edit_footprint_pad` refuses a pad the model cannot read, reports
+  `changed`, and counts only changed pads in `updated_count`.
 - S1: non-string `value` or `datasheet` and non-boolean pin-visibility flags
   sent directly to the handler are refused instead of defaulted.
 - S2/S3: one or two new tools in the `library` toolset (17 of 20 today);
