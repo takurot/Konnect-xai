@@ -137,17 +137,7 @@ pub(crate) fn check_named_stub_route(
         return Ok(NamedStubRoute::AlreadyConnected);
     }
     if !allow_join {
-        let mut aliases = graph.aliases_of_root(root);
-        if !aliases.is_empty() {
-            aliases.insert(net.to_owned());
-            return Err(CallToolResult::error_kind(
-                ToolErrorKind::WouldJoinNets {
-                    nets: aliases.into_iter().collect(),
-                    at: vec![[x, y]],
-                },
-                "The selected endpoint uses a different net name or label scope. Set allow_join: true to join the nets explicitly.",
-            ));
-        }
+        refuse_named_root(&graph, root, (x, y), net)?;
         choose_route_on_graph(
             tree,
             &[vec![segment]],
@@ -159,6 +149,51 @@ pub(crate) fn check_named_stub_route(
         )?;
     }
     Ok(NamedStubRoute::Write)
+}
+
+/// Refuse to name the net at `at` `net` when it already has names and none is
+/// a `label_kind` label reading `net`. The alias half of
+/// [`check_named_stub_route`], for a caller that checks the route itself.
+pub(crate) fn check_endpoint_name(
+    tree: &SexpNode,
+    at: Point,
+    net: &str,
+    label_kind: LabelKind,
+    allow_join: bool,
+) -> Result<(), CallToolResult> {
+    if allow_join {
+        return Ok(());
+    }
+    let labels = extract_all_net_labels(tree);
+    let mut graph = net_graph_for_physical_links(tree, &extract_wires(tree), &labels);
+    let root = graph.root_at(at.0, at.1);
+    if labels.iter().any(|label| {
+        label.kind == label_kind && label.net == net && graph.root_at(label.x, label.y) == root
+    }) {
+        return Ok(());
+    }
+    refuse_named_root(&graph, root, at, net)
+}
+
+fn refuse_named_root(
+    graph: &NetGraph,
+    root: NetRoot,
+    at: Point,
+    net: &str,
+) -> Result<(), CallToolResult> {
+    let mut nets = graph.aliases_of_root(root);
+    if nets.is_empty() {
+        return Ok(());
+    }
+    let existing = nets.iter().cloned().collect::<Vec<_>>().join(", ");
+    nets.insert(net.to_owned());
+    Err(CallToolResult::error_kind(
+        ToolErrorKind::WouldJoinNets {
+            nets: nets.into_iter().collect(),
+            at: vec![[at.0, at.1]],
+        },
+        format!("The selected endpoint uses a different net name or label scope ({existing}). Set allow_join: true to join the nets explicitly."),
+    ))
 }
 
 /// The first candidate that joins no unselected net. When every candidate

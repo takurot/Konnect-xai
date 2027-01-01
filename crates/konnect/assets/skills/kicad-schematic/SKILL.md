@@ -231,7 +231,10 @@ Connect multiple pins to the same net in one call. Ideal for:
 - Connecting all GND pins
 - Bus signals across multiple ICs
 
-It writes per item and takes one net name per call. A child sheet's interface
+It writes per item and takes one net name per call. A pin whose net already
+has another name or label scope is listed in `outcome.failures` with
+`would_join_nets`, and the other pins are written. Pass `allow_join: true`
+only to join the two nets on purpose. A child sheet's interface
 is many nets, one hierarchical label each: use `batch_add_hierarchical_labels`
 (all-or-nothing, per-label name and shape), then run `import_sheet_pins` on
 the parent's sheet block and `validate_sheet_pins` to check it.
