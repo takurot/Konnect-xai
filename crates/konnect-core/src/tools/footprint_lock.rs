@@ -65,7 +65,7 @@ pub(in crate::tools) fn set_live_lock(
         client,
         &document,
         (&item, &before),
-        |message| with_lock(message, state),
+        |_, message| with_lock(message, state),
         |text, after, kiid, actual| {
             // KiCad reports the pads of a locked footprint as locked.
             let expected = FootprintInstance {
@@ -116,7 +116,7 @@ pub(super) struct FootprintEdit<'a> {
 
 impl FootprintEdit<'_> {
     /// Write the footprint `before` back in one commit as `edit` changes
-    /// KiCad's own message, and read it back.
+    /// KiCad's own message, and read it back. `edit` runs inside the commit.
     ///
     /// `difference` gets the board text before and after, the KIID and the
     /// footprint read back, and names what is not as requested.
@@ -125,7 +125,7 @@ impl FootprintEdit<'_> {
         client: &KiCadIpcClient,
         document: &DocumentSpecifier,
         (item, before): (&prost_types::Any, &FootprintInstance),
-        edit: impl Fn(&[u8]) -> anyhow::Result<Vec<u8>>,
+        edit: impl Fn(&KiCadIpcClient, &[u8]) -> anyhow::Result<Vec<u8>>,
         difference: impl FnOnce(
             &str,
             &str,
@@ -149,16 +149,14 @@ impl FootprintEdit<'_> {
         }
 
         let committed = client.run_commit_recovering_in(document.clone(), self.undo, |client| {
-            let stale = |reason: String| FieldEditStale {
-                reference: self.reference.to_string(),
-                reason,
-            };
-            let (mut item, current) = read_footprint_item(client, document, &kiid)?
-                .ok_or_else(|| stale("the footprint is no longer on the board".to_string()))?;
+            let (mut item, current) =
+                read_footprint_item(client, document, &kiid)?.ok_or_else(|| {
+                    self.stale_error("the footprint is no longer on the board".to_string())
+                })?;
             if let Some(reason) = footprint_difference(before, &current) {
-                return Err(stale(reason).into());
+                return Err(self.stale_error(reason).into());
             }
-            item.value = edit(&item.value)?;
+            item.value = edit(client, &item.value)?;
             send_footprints(client, document, BTreeMap::from([(kiid.clone(), item)]))
         });
         if let Err(error) = committed {
@@ -181,6 +179,14 @@ impl FootprintEdit<'_> {
                 "reading it back failed: {error:#}"
             ))),
         })
+    }
+
+    /// The error that stops a commit because the board changed.
+    pub(super) fn stale_error(&self, reason: String) -> FieldEditStale {
+        FieldEditStale {
+            reference: self.reference.to_string(),
+            reason,
+        }
     }
 
     fn blocked(&self, reason: &str) -> CallToolResult {
@@ -209,7 +215,7 @@ impl FootprintEdit<'_> {
                 reason: reason.to_string(),
             },
             format!(
-                "The {what} of footprint '{reference}' was not changed, because the footprint \
+                "The {what} of footprint '{reference}' was not changed, because the board \
                  changed during the call: {reason}. Call again."
             ),
         )

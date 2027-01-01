@@ -526,6 +526,8 @@ pub(super) struct Held {
     sends_units: bool,
     /// The nets KiCad lists.
     nets: Vec<String>,
+    /// The nets KiCad lists after the first time.
+    nets_later: Option<Vec<String>>,
     /// Put the pads of every footprint in the board text.
     text_with_pads: bool,
     /// Becomes `saved` when a commit is pushed.
@@ -552,6 +554,7 @@ impl Held {
             text_without_locks: false,
             sends_units: false,
             nets: Vec::new(),
+            nets_later: None,
             text_with_pads: false,
             footprints,
             snapshot: None,
@@ -651,19 +654,20 @@ pub(super) fn scene(held: Held) -> Scene {
                     "kiapi.common.commands.GetVersionResponse",
                 )
             }
-            "kiapi.board.commands.GetNets" => konnect_ipc::builders::pack_any(
-                &kiapi::board::commands::NetsResponse {
-                    nets: state
-                        .nets
-                        .iter()
-                        .map(|name| bt::Net {
-                            code: None,
-                            name: name.clone(),
-                        })
-                        .collect(),
-                },
-                "kiapi.board.commands.NetsResponse",
-            ),
+            "kiapi.board.commands.GetNets" => {
+                let nets = state.nets.iter();
+                let nets = nets.map(|name| bt::Net {
+                    code: None,
+                    name: name.clone(),
+                });
+                let response = kiapi::board::commands::NetsResponse {
+                    nets: nets.collect(),
+                };
+                if let Some(nets) = state.nets_later.take() {
+                    state.nets = nets;
+                }
+                konnect_ipc::builders::pack_any(&response, "kiapi.board.commands.NetsResponse")
+            }
             "kiapi.common.commands.GetItems" => {
                 state.get_items += 1;
                 let n = state.get_items;

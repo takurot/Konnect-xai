@@ -17,7 +17,8 @@ live KiCad holds the board.
   calls.
 - A locked footprint is refused as `plan_blocked`. So is, on an open board, a footprint with a
   part that KiCad's API would delete.
-- `previous_nets` names the nets that the pads had, with an empty name for no net.
+- `previous_nets` names the nets that the pads had, with an empty name for no net and
+  null for a clause that Konnect cannot read.
 - The tracks, vias and zone fills on the pad keep their net. Check them, refill the zones and
   run DRC.
 - "Update PCB from Schematic" puts the schematic's net back.

@@ -143,6 +143,43 @@ async fn every_copper_pad_with_the_number_gets_the_net() {
     assert_eq!(scene.saved(), expected);
 }
 
+/// A client may fill in the default that the schema names.
+#[tokio::test]
+async fn an_explicit_default_of_create_net_changes_nothing() {
+    let scene = Scene::closed().await;
+    for extra in [
+        json!({}),
+        json!({ "value": "1k" }),
+        json!({ "locked": true }),
+    ] {
+        let mut arguments = extra;
+        arguments["reference"] = json!("R1");
+        arguments["create_net"] = json!(false);
+        let body = scene.body("edit_component", arguments).await;
+        assert_eq!(body["reference"], "R1", "{body}");
+    }
+}
+
+/// A net clause without a readable name, or two of them, is no known net.
+#[tokio::test]
+async fn an_unreadable_or_doubled_net_is_replaced_by_the_requested_one() {
+    let scene = Scene::closed().await;
+    let plain = scene.saved();
+    for clause in [
+        "\n\t\t\t(net)",
+        "\n\t\t\t(net 1)",
+        "\n\t\t\t(net \"SAVED_ONLY_A\")\n\t\t\t(net \"SAVED_ONLY_B\")",
+    ] {
+        for (net, expected) in [("", ""), ("SAVED_ONLY_A", "\n\t\t\t(net \"SAVED_ONLY_A\")")] {
+            std::fs::write(&scene.board, with_pad_1(&plain, clause)).unwrap();
+            let body = set_net(&scene, "1", net).await;
+            assert_eq!(body["changed"], true, "{clause}: {body}");
+            assert_eq!(body["previous_nets"], json!([null]), "{clause}");
+            assert_eq!(scene.saved(), with_pad_1(&plain, expected), "{clause}");
+        }
+    }
+}
+
 const KICAD_9: &str = r#"(kicad_pcb (version 20241229)
   (net 0 "")
   (net 1 "GND")

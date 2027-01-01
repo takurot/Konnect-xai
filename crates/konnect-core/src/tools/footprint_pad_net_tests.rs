@@ -255,6 +255,16 @@ async fn a_live_footprint_changed_before_the_commit_is_stale() {
     assert!(scene.held().updated.is_empty());
 }
 
+/// Sent by name, a net that is gone would be created again.
+#[tokio::test]
+async fn a_net_that_disappears_before_the_commit_is_not_created() {
+    let mut held = held();
+    held.nets_later = Some(vec!["A".into()]);
+    let scene = scene(held);
+    assert_kind(&edit_net(&scene, json!({})).await, "stale_target");
+    assert!(scene.held().updated.is_empty());
+}
+
 /// Each way KiCad can hold something else after it took the commit.
 #[tokio::test]
 async fn a_live_readback_that_does_not_match_is_an_unknown_outcome() {

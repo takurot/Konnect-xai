@@ -10,7 +10,7 @@ use super::*;
 use crate::tools::pad_net::{footprint_net_difference, PadNetChange, PadNetRequest};
 use kiapi::board::types::{Net, Pad, PadType};
 use kiapi::common::types::DocumentSpecifier;
-use konnect_ipc::KiCadIpcClient;
+use konnect_ipc::{types::IpcNet, KiCadIpcClient};
 
 /// The first KiCad that this was measured on. KiCad 9 reads a net by its code.
 const PAD_NET_MIN_KICAD: (u32, u32, u32) = (10, 0, 8);
@@ -31,7 +31,7 @@ pub(in crate::tools) fn set_live_pad_net(
     let mut pads = Vec::new();
     for pad in pads_of(&before)? {
         if pad.number == request.pad {
-            pads.push((connects(&pad), net_of(&pad)));
+            pads.push((connects(&pad), Some(net_of(&pad))));
         }
     }
     let mut change = match request.change(&pads) {
@@ -55,7 +55,7 @@ pub(in crate::tools) fn set_live_pad_net(
         return Ok(LiveEdit::Refused(too_old(version.full_version)));
     }
     let nets = client.get_nets_in(document.clone())?;
-    change.net_created = match request.is_new_net(nets.iter().map(|net| net.name.as_str())) {
+    change.net_created = match request.is_new_net(names(&nets)) {
         Ok(new) => new,
         Err(refusal) => return Ok(LiveEdit::Refused(refusal)),
     };
@@ -69,7 +69,15 @@ pub(in crate::tools) fn set_live_pad_net(
         client,
         &document,
         (&item, &before),
-        |message| with_pad_net(message, &request.pad, &request.net),
+        |client, message| {
+            // Sent by name, a net that is gone would be created again.
+            let nets = client.get_nets_in(document.clone())?;
+            if request.is_new_net(names(&nets)).is_err() {
+                let reason = format!("the net '{}' is no longer on the board", request.net);
+                return Err(edit.stale_error(reason).into());
+            }
+            with_pad_net(message, &request.pad, &request.net)
+        },
         |text, after, kiid, actual| {
             let expected = with_pad_net(&before.encode_to_vec(), &request.pad, &request.net)?;
             let expected = FootprintInstance::decode(expected.as_slice())?;
@@ -88,6 +96,10 @@ pub(in crate::tools) fn set_live_pad_net(
             detail: change,
         },
     })
+}
+
+fn names(nets: &[IpcNet]) -> impl Iterator<Item = &str> {
+    nets.iter().map(|net| net.name.as_str())
 }
 
 fn pads_of(footprint: &FootprintInstance) -> anyhow::Result<Vec<Pad>> {

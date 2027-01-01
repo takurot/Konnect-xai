@@ -37,7 +37,8 @@ pub(super) struct PadNetRequest {
 #[derive(Debug, Default)]
 pub(super) struct PadNetChange {
     pub pads_changed: usize,
-    pub previous_nets: BTreeSet<String>,
+    /// `None` for a net that the board does not name clearly.
+    pub previous_nets: BTreeSet<Option<String>>,
     pub net_created: bool,
 }
 
@@ -59,7 +60,7 @@ impl PadNetRequest {
         };
         let (pad, net) = match (text("pad")?, text("net")?) {
             (Some(pad), Some(net)) => (pad, net),
-            (None, None) if given("create_net").is_none() => return Ok(None),
+            (None, None) if !create_net => return Ok(None),
             (None, None) => return Err(invalid_arg("create_net", "needs 'pad' and 'net'")),
             (Some(_), None) => return Err(invalid_arg("net", "is required with 'pad'")),
             (None, Some(_)) => return Err(invalid_arg("pad", "is required with 'net'")),
@@ -86,20 +87,26 @@ impl PadNetRequest {
 
     /// The requested change, given for each pad with the requested number
     /// whether it can carry a net, and its net.
-    pub(super) fn change(&self, pads: &[(bool, String)]) -> Result<PadNetChange, CallToolResult> {
+    pub(super) fn change(
+        &self,
+        pads: &[(bool, Option<String>)],
+    ) -> Result<PadNetChange, CallToolResult> {
         let (pad, reference) = (&self.pad, &self.reference);
         if pads.is_empty() {
             let reason = format!("footprint '{reference}' has no pad '{pad}'");
             return Err(invalid_arg("pad", &reason));
         }
         let nets = pads.iter().filter(|(connects, _)| *connects);
-        let nets: Vec<&String> = nets.map(|(_, net)| net).collect();
+        let nets: Vec<&Option<String>> = nets.map(|(_, net)| net).collect();
         if nets.is_empty() {
             let reason = format!("pad '{pad}' of '{reference}' has no copper that can carry a net");
             return Err(invalid_arg("pad", &reason));
         }
         Ok(PadNetChange {
-            pads_changed: nets.iter().filter(|net| **net != &self.net).count(),
+            pads_changed: nets
+                .iter()
+                .filter(|net| net.as_deref() != Some(self.net.as_str()))
+                .count(),
             previous_nets: nets.into_iter().cloned().collect(),
             net_created: false,
         })
@@ -235,7 +242,9 @@ fn plan_pad_net_edit(
         .into_iter()
         .filter(|pad| pad_number(pad) == Some(request.pad.as_str()))
         .collect();
-    let pads = named.iter().map(|pad| (connects(pad), pad_net(pad)));
+    let pads = named
+        .iter()
+        .map(|pad| (connects(pad), pad_net(pad).map(str::to_string)));
     let mut change = request.change(&pads.collect::<Vec<_>>())?;
     if change.pads_changed == 0 {
         return Ok((footprint, change, None));
@@ -265,8 +274,9 @@ fn plan_pad_net_edit(
     let mut edits = Vec::new();
     for (pad_start, pad_end) in find_direct_child_blocks_at(content, start) {
         let block = &content[pad_start..pad_end];
-        let target = konnect_sexp::parse_sexp(block)
-            .is_ok_and(|pad| is_target(&pad, &request.pad) && pad_net(&pad) != request.net);
+        let target = konnect_sexp::parse_sexp(block).is_ok_and(|pad| {
+            is_target(&pad, &request.pad) && pad_net(&pad) != Some(request.net.as_str())
+        });
         if target {
             edits.extend(net_clause_edits(block, pad_start, clause.as_deref()));
         }
@@ -352,9 +362,14 @@ fn is_target(pad: &SexpNode, number: &str) -> bool {
     pad.head() == Some("pad") && pad_number(pad) == Some(number) && connects(pad)
 }
 
-fn pad_net(pad: &SexpNode) -> String {
-    let name = pad.find("net").and_then(net_name);
-    name.unwrap_or_default().to_string()
+/// The net name of a pad, empty without a net. `None` if the clause gives no
+/// name or is not the only one.
+fn pad_net(pad: &SexpNode) -> Option<&str> {
+    match pad.find_all("net").as_slice() {
+        [] => Some(""),
+        [net] => net_name(net),
+        _ => None,
+    }
 }
 
 /// Re-read planned board text: every item as in `before`, except that the pads
@@ -411,6 +426,7 @@ pub(super) fn footprint_net_difference(
         if !without_net(was).eq(without_net(is)) {
             return Some(format!("more than the net of pad '{pad}' changed"));
         }
-        (pad_net(is) != net).then(|| "the board text does not show the requested net".to_string())
+        (pad_net(is) != Some(net))
+            .then(|| "the board text does not show the requested net".to_string())
     })
 }
