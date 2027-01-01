@@ -4008,6 +4008,10 @@ mod library_fab_tests;
 mod library_outline_tests;
 
 #[cfg(test)]
+#[path = "library_symbol_tests.rs"]
+mod library_symbol_tests;
+
+#[cfg(test)]
 #[path = "library_validation_tests.rs"]
 mod library_validation_tests;
 
