@@ -8,8 +8,8 @@ use crate::mcp::protocol::CallToolResult;
 use konnect_sexp::parser::SexpNode;
 use serde_json::{json, Map, Value};
 
-const KEYWORDS: &str = "ki_keywords";
-const FP_FILTERS: &str = "ki_fp_filters";
+pub(super) const KEYWORDS: &str = "ki_keywords";
+pub(super) const FP_FILTERS: &str = "ki_fp_filters";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct SymbolProperties {
@@ -86,6 +86,24 @@ impl SymbolProperties {
             .collect()
     }
 
+    /// The properties `given` names, by the name KiCad stores each under.
+    pub(super) fn settings(&self, given: &Value) -> Vec<(String, String)> {
+        let filters = self.fp_filters.join(" ");
+        let fields = self.fields.iter();
+        [
+            ("footprint", "Footprint", &self.footprint),
+            ("datasheet", "Datasheet", &self.datasheet),
+            ("description", "Description", &self.description),
+            ("keywords", KEYWORDS, &self.keywords),
+            ("fp_filters", FP_FILTERS, &filters),
+        ]
+        .into_iter()
+        .filter(|(argument, _, _)| given.get(argument).is_some())
+        .map(|(_, name, value)| (name.to_owned(), value.clone()))
+        .chain(fields.map(|(name, value)| (name.as_str().to_owned(), value.clone())))
+        .collect()
+    }
+
     /// Read a symbol's own properties. The error names a property that
     /// `clauses` would not have written.
     pub(super) fn from_symbol(symbol: &SexpNode) -> Result<Self, String> {
@@ -128,7 +146,7 @@ impl SymbolProperties {
     }
 }
 
-fn hidden_property(name: &str, value: &str) -> String {
+pub(super) fn hidden_property(name: &str, value: &str) -> String {
     let name = konnect_sexp::escaped_string(name);
     let value = konnect_sexp::escaped_string(value);
     format!(

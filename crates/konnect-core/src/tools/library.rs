@@ -304,6 +304,20 @@ pub fn tools() -> Vec<ToolDef> {
             |args, ctx| async move { handle_create_symbol(args, ctx).await }
         ),
         tool!(
+            "edit_library_symbol",
+            "Set, remove or rename properties of an existing symbol in a .kicad_sym library: \
+             footprint, datasheet, description, keywords, footprint filters and user fields. \
+             Everything in one call is checked first and written together, or nothing is. \
+             Only the named symbol changes. A symbol that extends another shows its parent's \
+             value where it has none of its own: removing or renaming a field it only inherits \
+             is refused with plan_blocked (not_own_field), and setting one gives it its own \
+             copy. Repeating a call writes nothing. Parts already on a schematic do not change: \
+             update_symbols_from_library refreshes their definition, and \
+             edit_schematic_component sets their fields.",
+            symbol_edit::schema(),
+            |args, ctx| async move { handle_edit_library_symbol(args, ctx).await }
+        ),
+        tool!(
             "delete_symbol",
             "Delete a symbol definition from a .kicad_sym library file.",
             json!({
@@ -4213,6 +4227,14 @@ mod library_outline_tests;
 #[path = "library_symbol_tests.rs"]
 mod library_symbol_tests;
 
+#[path = "library_symbol_edit.rs"]
+mod symbol_edit;
+use symbol_edit::handle_edit_library_symbol;
+
+#[cfg(test)]
+#[path = "library_symbol_edit_tests.rs"]
+mod library_symbol_edit_tests;
+
 #[cfg(test)]
 #[path = "library_keepout_tests.rs"]
 mod library_keepout_tests;
@@ -5063,15 +5085,10 @@ fn descendants_with_head<'a>(node: &'a SexpNode, head: &str) -> Vec<&'a SexpNode
     out
 }
 
-/// Resolve the effective pins of a symbol, following `(extends "BASE")` so
-/// derived symbols inherit pins from their base. Walks from the most-derived
-/// symbol (`sym_node`) up through each base found among `root`'s top-level
-/// symbols, collecting pin nodes with most-derived precedence (a pin number
-/// declared on a derived symbol shadows the same number on a base). A visited
-/// set guards against cyclic `extends`; a missing base stops the walk
-/// gracefully and returns whatever pins were collected.
-fn resolve_symbol_pins<'a>(root: &'a SexpNode, sym_node: &'a SexpNode) -> Vec<&'a SexpNode> {
-    // Build the chain [sym_node, base, base-of-base, ...] (most-derived first).
+/// `sym_node` and the symbols it extends, most-derived first, found among
+/// `root`'s top-level symbols. A cyclic `extends` or a missing base ends the
+/// chain.
+fn extends_chain<'a>(root: &'a SexpNode, sym_node: &'a SexpNode) -> Vec<&'a SexpNode> {
     let mut chain: Vec<&SexpNode> = Vec::new();
     let mut visited: std::collections::HashSet<&str> = std::collections::HashSet::new();
     let mut current = sym_node;
@@ -5092,11 +5109,16 @@ fn resolve_symbol_pins<'a>(root: &'a SexpNode, sym_node: &'a SexpNode) -> Vec<&'
         };
         current = base;
     }
+    chain
+}
 
-    // Collect pins most-derived first, dedup by number.
+/// Resolve the effective pins of a symbol, following `(extends "BASE")` so
+/// derived symbols inherit pins from their base. A pin number declared on a
+/// derived symbol shadows the same number on a base.
+fn resolve_symbol_pins<'a>(root: &'a SexpNode, sym_node: &'a SexpNode) -> Vec<&'a SexpNode> {
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut pins: Vec<&SexpNode> = Vec::new();
-    for sym in &chain {
+    for sym in extends_chain(root, sym_node) {
         for pin in descendants_with_head(sym, "pin") {
             let number = pin.find_str("number").unwrap_or("").to_owned();
             if seen.insert(number) {
