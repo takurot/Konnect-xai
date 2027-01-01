@@ -29,6 +29,9 @@ const OPERATION: &str = "edit_library_symbol";
 const DESCRIPTION: &str = "Description";
 /// Where KiCad 7 and older keep the description. KiCad 10 still reads it.
 const LEGACY_DESCRIPTION: &str = "ki_description";
+/// The library format of KiCad 10, which no longer reads a `~` datasheet as an
+/// empty one.
+const KICAD_10_FORMAT: f64 = 20251024.0;
 
 pub(super) fn schema() -> Value {
     json!({
@@ -134,11 +137,22 @@ fn is_user_field(name: &str) -> bool {
     !is_mandatory(name) && !is_kicad_key(name)
 }
 
-/// The text a symbol itself gives `name`. KiCad shows the parent's value for
-/// an empty built-in property, while an empty user field hides the parent's.
-fn own_text(symbol: &SexpNode, name: &str) -> Option<String> {
-    let text = own_properties(symbol).remove(name)?.swap_remove(0);
-    (is_user_field(name) || !text.is_empty()).then_some(text)
+/// The text `symbol` itself gives `name`, as KiCad reads it from `library`.
+/// KiCad shows the parent's value for an empty built-in property, while an
+/// empty user field hides the parent's.
+fn own_text(library: &SexpNode, symbol: &SexpNode, name: &str) -> Option<String> {
+    let mut own = own_properties(symbol);
+    let text = match name {
+        DESCRIPTION | LEGACY_DESCRIPTION => own
+            .remove(DESCRIPTION)
+            .or_else(|| own.remove(LEGACY_DESCRIPTION)),
+        _ => own.remove(name),
+    }?
+    .swap_remove(0);
+    let format = library.find("version").and_then(|node| node.get_f64(1));
+    let placeholder =
+        name == "Datasheet" && text == "~" && format.is_some_and(|format| format < KICAD_10_FORMAT);
+    (is_user_field(name) || !(text.is_empty() || placeholder)).then_some(text)
 }
 
 /// The one edit a call makes, computed before anything is written.
@@ -173,11 +187,16 @@ impl SymbolEditPlan {
             .collect()
     }
 
-    /// Properties of the symbol in `library` that are not as planned.
+    /// What of the symbol in `library` is not as planned.
     fn disagreements(&self, library: &SexpNode) -> Vec<String> {
-        let observed = find_symbol(library, &self.symbol)
-            .map(own_properties)
-            .unwrap_or_default();
+        let symbols = library.find_all("symbol");
+        let mut named = symbols
+            .iter()
+            .filter(|symbol| symbol_name(symbol) == self.symbol);
+        let (Some(symbol), None) = (named.next(), named.next()) else {
+            return vec![format!("the symbol '{}' itself", self.symbol)];
+        };
+        let observed = own_properties(symbol);
         let names = self.expected.keys().chain(observed.keys());
         let mut names: Vec<String> = names
             .filter(|name| self.expected.get(*name) != observed.get(*name))
@@ -202,10 +221,10 @@ impl SymbolEditPlan {
                 let chain = extends_chain(library, symbol);
                 changed
                     .iter()
-                    .filter(|name| own_text(symbol, name).is_none())
+                    .filter(|name| own_text(library, symbol, name).is_none())
                     .filter_map(|name| {
                         let from = |parent: &&SexpNode| {
-                            let value = own_text(parent, name)?;
+                            let value = own_text(library, parent, name)?;
                             Some(json!({"name": name, "value": value, "from": symbol_name(parent)}))
                         };
                         chain[1..].iter().find_map(from)
@@ -218,7 +237,7 @@ impl SymbolEditPlan {
             .filter_map(|derived| {
                 let own = changed
                     .iter()
-                    .filter(|name| own_text(derived, name).is_some());
+                    .filter(|name| own_text(library, derived, name).is_some());
                 let own: Vec<_> = own.collect();
                 (!own.is_empty()).then(|| json!({"name": symbol_name(derived), "own_copies": own}))
             })
@@ -279,6 +298,7 @@ fn symbol_block(content: &str, root: usize, name: &str) -> Result<(usize, usize)
 
 /// Why the requested edit cannot be made. Empty when it can.
 struct Refusals<'a> {
+    library: &'a SexpNode,
     name: &'a str,
     own: &'a Properties,
     /// The symbols `name` extends, nearest first.
@@ -302,7 +322,7 @@ impl Refusals<'_> {
     /// The parent that gives the symbol a field it has no copy of.
     fn owner(&self, name: &str) -> Option<&str> {
         let mut parents = self.parents.iter();
-        let owner = parents.find(|parent| own_text(parent, name).is_some())?;
+        let owner = parents.find(|parent| own_text(self.library, parent, name).is_some())?;
         Some(symbol_name(owner))
     }
 
@@ -321,11 +341,11 @@ impl Refusals<'_> {
 
     /// A derived symbol shows its parent's fields next to its own, so a name
     /// differing only in case would appear twice on one part.
-    fn refuse_case_variant(&mut self, new: &str, source: &str) {
+    fn refuse_case_variant(&mut self, new: &str) {
         for relative in &self.relatives {
             let properties = own_properties(relative);
             let mut names = properties.keys();
-            if let Some(name) = names.find(|name| *name != new && collides(name, new, source)) {
+            if let Some(name) = names.find(|name| collides(name, new, new)) {
                 self.reasons.push(format!(
                     "'{new}' differs only in case from '{name}' of '{}', and '{}' and '{}' are \
                      related by extends",
@@ -355,6 +375,7 @@ pub(super) fn plan_edit(
     let own = own_properties(&symbol);
     let chain = extends_chain(&library, &symbol);
     let mut refusals = Refusals {
+        library: &library,
         name,
         own: &own,
         parents: &chain[1..],
@@ -381,12 +402,15 @@ pub(super) fn plan_edit(
             refusals.reasons.push(reason);
         }
     }
+    for (old, _, _) in &plan.already_renamed {
+        refusals.refuse_inherited(old);
+    }
     for (field, _) in &plan.removed {
         refusals.refuse_repeated(field);
     }
     for (old, new, _) in &plan.renamed {
         refusals.refuse_repeated(old);
-        refusals.refuse_case_variant(new, old);
+        refusals.refuse_case_variant(new);
     }
 
     let mut set = Vec::new();
@@ -411,7 +435,7 @@ pub(super) fn plan_edit(
                 let reason = format!("'{name}' already has a '{other}' field, which differs from '{field}' only in case");
                 refusals.reasons.push(reason);
             }
-            refusals.refuse_case_variant(field, field);
+            refusals.refuse_case_variant(field);
         }
         // KiCad reads an absent built-in property as an empty one.
         let same = match held {
@@ -438,8 +462,6 @@ pub(super) fn plan_edit(
         let values = expected.remove(old).unwrap_or_default();
         expected.insert(new.clone(), values);
     }
-    let gone = plan.absent_names();
-    let text_references = text_variable_references(block, name, &[(0, block.len())], &gone);
     let mut edited = apply_edits(block.to_owned(), std::mem::take(&mut plan.edits));
     for (field, value) in &set {
         edited = set_property(&edited, field, value)?;
@@ -448,6 +470,10 @@ pub(super) fn plan_edit(
             false => expected.insert(field.clone(), vec![value.clone()]),
         };
     }
+
+    // `${NAME}` no longer resolves to a field that is gone.
+    let text_references =
+        text_variable_references(&edited, name, &[(0, edited.len())], &plan.absent_names());
 
     let changed = edited != block;
     let plan = SymbolEditPlan {
@@ -576,7 +602,7 @@ pub(super) fn published(
     let wrong = plan.disagreements(&library);
     if !wrong.is_empty() {
         let wrong = wrong.join(", ");
-        return Err(uncertain(format!("these properties differ: {wrong}")));
+        return Err(uncertain(format!("these are not as requested: {wrong}")));
     }
     Ok(library)
 }

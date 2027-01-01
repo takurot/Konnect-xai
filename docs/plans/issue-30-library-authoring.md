@@ -709,7 +709,8 @@ their own worktree. Sizes count production and test lines together.
   - `not_own_field` starts a reason of `plan_blocked`, so a call with several
     refusals still lists them all.
   - A new name that differs only in case from one on a parent or derived symbol
-    is refused, because both would show on one part.
+    is refused, because both would show on one part. To change the case of a
+    field both hold, remove the derived copy, rename, and set it again.
   - `Reference` and `Value` are not editable, and unknown names in `properties`
     are refused.
   - Conflict, readback and the library's other symbols are handled on the whole

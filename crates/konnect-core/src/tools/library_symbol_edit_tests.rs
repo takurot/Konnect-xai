@@ -311,6 +311,8 @@ async fn a_field_a_derived_symbol_only_inherits_cannot_be_removed_or_renamed() {
     for args in [
         json!({"remove_fields": ["Vendor"]}),
         json!({"rename_fields": {"Vendor": "Maker"}}),
+        // `Derived` has an `MPN`, which does not make this rename done.
+        json!({"rename_fields": {"Vendor": "MPN"}, "properties": {"description": "x"}}),
     ] {
         let reasons = library.blocked("Derived", args).await;
         assert_eq!(reasons.len(), 1, "{reasons:?}");
@@ -344,6 +346,12 @@ async fn a_new_name_may_not_differ_only_in_case_along_the_extends_chain() {
         let reasons = library.blocked(symbol, args.clone()).await;
         assert_eq!(reasons.len(), 1, "{args}: {reasons:?}");
     }
+    // The copy on `Derived` would stay next to the renamed field.
+    let library = Library::new(LIB);
+    let reasons = library
+        .blocked("Base", json!({"rename_fields": {"MPN": "mpn"}}))
+        .await;
+    assert_eq!(reasons.len(), 1, "{reasons:?}");
     // Following a parent's change of case is the way out of such a pair.
     let library = Library::new(&LIB.replace("\"MPN\" \"D-1\"", "\"mpn\" \"D-1\""));
     let response = library
@@ -401,6 +409,59 @@ async fn clearing_a_derived_copy_reports_the_value_it_falls_back_to() {
         ]),
         "{response}"
     );
+}
+
+/// KiCad reads a `~` datasheet in a file older than its version 10 as empty,
+/// and a parent's `ki_description` as its description.
+#[tokio::test]
+async fn older_spellings_of_an_empty_or_inherited_property_are_understood() {
+    let tilde = LIB.replace(
+        "\"Derived\" (at 0 5.08 0))\n\t\t(property \"Footprint\" \"Package_SO:TSSOP-8\" (at 0 0 0) (hide yes))\n\t\t(property \"Datasheet\" \"\"",
+        "\"Derived\" (at 0 5.08 0))\n\t\t(property \"Footprint\" \"Package_SO:TSSOP-8\" (at 0 0 0) (hide yes))\n\t\t(property \"Datasheet\" \"~\"",
+    );
+    assert_ne!(tilde, LIB);
+    let args = json!({"properties": {"datasheet": "https://example.com"}});
+    let own = json!([{"name": "Derived", "own_copies": ["Datasheet"]}]);
+    for (version, derived) in [("20251024", own), ("20241209", json!([]))] {
+        let library = Library::new(&tilde.replace("20251024", version));
+        let response = library.edit("Base", args.clone()).await;
+        assert_eq!(response["derived_symbols"], derived, "{version}");
+    }
+    let source = LIB
+        .replace(
+            "(property \"Description\" \"Base",
+            "(property \"ki_description\" \"Base",
+        )
+        .replace("\"Description\" \"\"", "\"Description\" \"Own\"");
+    let response = Library::new(&source)
+        .edit("Derived", json!({"properties": {"description": ""}}))
+        .await;
+    assert_eq!(
+        response["inherited_fields"],
+        json!([{"name": "Description", "value": "Base part", "from": "Base"}])
+    );
+}
+
+/// `${NAME}` stops resolving when the field goes, so the edited symbol is
+/// what counts.
+#[tokio::test]
+async fn text_that_still_names_a_removed_or_renamed_field_is_reported() {
+    let source = LIB.replace("\"Acme\"", "\"${MPN}\"");
+    for (fields, left) in [
+        (
+            json!({"LCSC": "see ${MPN}"}),
+            json!(["${MPN}", "see ${MPN}"]),
+        ),
+        (json!({"Vendor": "${Part}"}), json!([])),
+    ] {
+        let response = Library::new(&source)
+            .edit(
+                "Base",
+                json!({"properties": {"fields": fields}, "rename_fields": {"MPN": "Part"}}),
+            )
+            .await;
+        assert_eq!(response["text_variable_references"], left);
+    }
 }
 
 #[tokio::test]
@@ -583,6 +644,16 @@ fn a_file_that_reads_back_differently_is_an_uncertain_outcome() {
             vec!["ki_locked"],
         ),
         ("not a library", "(kicad_sch)".to_string(), vec![]),
+        (
+            "no symbol",
+            good.replace("(symbol \"Base\"", "(symbol \"Gone\""),
+            vec!["Base"],
+        ),
+        (
+            "two symbols",
+            good.replace("(symbol \"Other\"", "(symbol \"Base\""),
+            vec!["Base"],
+        ),
     ] {
         let refused = published(path, &plan, Ok(observed)).expect_err(case);
         let error = &body(&refused)["error"];

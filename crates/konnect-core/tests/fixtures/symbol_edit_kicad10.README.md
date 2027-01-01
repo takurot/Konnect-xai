@@ -42,6 +42,8 @@ this way on 10.0.8:
 | User field absent | The parent's field |
 | User field present but empty | The empty field |
 | `Footprint`, `Datasheet`, `Description` absent or empty | The parent's value |
+| `Datasheet` is `~`, library format 20241209 or older | The parent's value |
+| `Datasheet` is `~`, library format 20251024 | `~` |
 | `ki_keywords`, `ki_fp_filters` absent | The parent's value |
 
 `kicad-cli sch export bom` cannot show this, because it reads the fields of the
