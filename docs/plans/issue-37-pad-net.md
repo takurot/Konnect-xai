@@ -66,9 +66,6 @@ board text.
   clauses are compared. The closed-file check uses the same comparison.
 - KiCad older than 10.0.8 is refused, as for user fields: older versions read nets by code,
   and nothing was measured there.
-- KiCad can give the tracks and vias that touch the pad the new net when it takes the
-  commit. The two board texts are compared for this, and the result reports the number as
-  `copper_net_changes`.
 
 ### Results
 
@@ -95,9 +92,9 @@ dropped parts.
 - **Locked footprint: refused in both modes.** KiCad reports the pads of a locked footprint
   as locked and would store that as the lock of each pad. `edit_footprint_fields` refuses
   it too. Unlock, edit, lock.
-- **Konnect does not edit the copper on the pad.** In the saved file, tracks, vias and zone
-  fills keep their net, so the board can have a short or an open connection until they are
-  edited. Live, KiCad decides. The result says which, and asks for a zone refill and DRC.
+- **The copper on the pad is not edited.** Tracks, vias and zone fills keep their net, so the
+  board can have a short or an open connection until they are edited. The result says so and
+  asks for a zone refill and DRC.
 - **The edit is board-only.** "Update PCB from Schematic" puts the schematic's net back. The
   result says so.
 - **`pinfunction` and `pintype` stay.** They come from the symbol.
@@ -117,12 +114,15 @@ Nets of tracks and vias (a separate #37 item), #320, and #327.
 3. Live double: one commit that changes only the net and keeps unknown fields of pad,
    definition and footprint; repeat without a commit; new net; a disconnect answered with an
    empty net; locked; no lock state; old KiCad; class block; stale; net not stored; other pad
-   changed; a clause of the target pad lost; text without the net; tracks that changed net.
+   changed; a clause of the target pad lost.
 4. The readback check of the planned text refuses each kind of other change.
 
 Outside unit tests: the built server over stdio, then kicad-cli 10.0.8 loads the board,
 `pcb upgrade --force` keeps the net, and DRC reports the new connection. The live path needs
-a run against the PCB Editor 10.0.8.
+a run against the PCB Editor 10.0.8. Done on the demo board `complex_hierarchy`: one pad of
+each of 65 footprints went to another net, a new net, none and back, and 3 footprints with a
+`point` were refused. KiCad did not change the net of any track or via with the pad, so the
+result does not report such a change.
 
 ## Documents
 

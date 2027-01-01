@@ -781,3 +781,6 @@ async fn a_lock_is_refused_while_an_editor_lock_file_is_present() {
     );
     assert_eq!(scene.saved(), before);
 }
+
+#[path = "pad_net_tests.rs"]
+mod pad_net;

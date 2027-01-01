@@ -7,10 +7,11 @@
 use crate::mcp::protocol::CallToolResult;
 use crate::tool;
 use crate::tools::board_source::{self, BoardSource};
-use crate::tools::footprint_fields::lock::{set_live_lock, LockOutcome};
+use crate::tools::footprint_fields::lock::{set_live_lock, LiveEdit};
 use crate::tools::footprint_zones::{carry_zones, Anchor, LIBRARY_ORIGIN};
 use crate::tools::library::{footprint_lib_nickname_for_dir, is_lib_id, resolve_footprint_path};
 use crate::tools::live_board;
+use crate::tools::pad_net::{edit_pad_net, PadNetRequest};
 use crate::tools::pad_spec::{ipc_pad_definitions, saved_pad_info};
 use crate::tools::pcb_board::{attempt_ipc_write, board_write_route, BoardWrite};
 use crate::tools::pcb_saved_reads;
@@ -1019,7 +1020,7 @@ pub(crate) enum ClosedBoardError {
 const CLOSED_BOARD_EDIT: &str = "closed-board footprint edit";
 
 /// A replacement that failed after its rename is not a refusal.
-fn persist_failure(error: konnect_sexp::SexpError) -> ClosedBoardError {
+pub(crate) fn persist_failure(error: konnect_sexp::SexpError) -> ClosedBoardError {
     match error {
         konnect_sexp::SexpError::MutationOutcomeUncertain { path, reason } => {
             ClosedBoardError::Uncertain { path, reason }
@@ -1993,16 +1994,20 @@ pub fn tools() -> Vec<ToolDef> {
         .with_board_access(crate::tools::BoardAccess::LiveOnly),
         tool!(
             "edit_component",
-            "Set the Value of a placed footprint, or lock or unlock it ('locked'), and report its \
-             reference, value, footprint and lock. One of the two per call. \
+            "Set the Value of a placed footprint, lock or unlock it ('locked'), or set the net of \
+             one of its pads ('pad' and 'net'), and report its reference, value, footprint and \
+             lock. One of the three per call. \
              Uses live KiCAD IPC when the board is open; otherwise edits only that part of \
              the closed board file with revision checks ('source' says which, and 'changed' is \
-             false when the board already held that state). Omit both to read the footprint \
+             false when the board already held that state). Omit all to read the footprint \
              without editing. The placement planners hold a locked footprint and \
              edit_footprint_fields refuses it; the move, rotate, flip, placement and delete \
              tools do not check the lock. A lock on the group that holds a footprint is \
              separate and is not changed. A Value edit is board-only: KiCad's 'Update PCB from \
-             Schematic' puts the schematic's Value back. To set the Reference, Datasheet, \
+             Schematic' puts the schematic's Value back, and a pad's net too. A net edit covers \
+             every copper pad with that number, refuses a locked footprint and a net that the \
+             board does not have unless 'create_net' is true, and does not edit the copper on \
+             the pad: check its tracks, refill the zones and run DRC. To set the Reference, Datasheet, \
              Description or a user field, use edit_footprint_fields with 'text'.",
             json!({
                 "type": "object",
@@ -2010,7 +2015,10 @@ pub fn tools() -> Vec<ToolDef> {
                     "board":     { "type": "string" },
                     "reference": { "type": "string" },
                     "value":     { "type": "string", "description": "New Value text (optional); no control characters" },
-                    "locked":    { "type": "boolean", "description": "true locks the footprint, false unlocks it (optional; not with 'value')" }
+                    "locked":    { "type": "boolean", "description": "true locks the footprint, false unlocks it (optional; not with 'value')" },
+                    "pad":       { "type": "string", "description": "Pad number whose net to set (with 'net'; not with 'value' or 'locked')" },
+                    "net":       { "type": "string", "description": "Net name for 'pad'; \"\" disconnects it" },
+                    "create_net": { "type": "boolean", "default": false, "description": "Allow a 'net' that the board does not have yet" }
                 },
                 "required": ["board", "reference"]
             }),
@@ -2781,6 +2789,11 @@ pub(super) async fn handle_edit_component(
         },
         Some(_) => return Ok(crate::tools::invalid_arg("value", "must be a string")),
     };
+    match PadNetRequest::parse(args, &reference) {
+        Ok(None) => {}
+        Ok(Some(request)) => return edit_pad_net(ctx, &board, request).await,
+        Err(refusal) => return Ok(refusal),
+    }
     match args.get("locked") {
         None | Some(serde_json::Value::Null) => {}
         Some(serde_json::Value::Bool(_)) if value.is_some() => {
@@ -2862,6 +2875,28 @@ pub(super) async fn handle_edit_component(
     }
 }
 
+impl<T> LiveEdit<T> {
+    /// The footprint KiCad now holds and the detail of the edit, or the result
+    /// to hand back. `what` is the part of the footprint that was edited.
+    pub(super) fn held(
+        self,
+        reference: &str,
+        what: &str,
+    ) -> Result<(konnect_ipc::IpcFootprint, T), CallToolResult> {
+        match self {
+            Self::Held { footprint, detail } => Ok((footprint, detail)),
+            Self::Refused(result) => Err(result),
+            Self::NotFound => Err(reference_not_on_board(reference, "the board open in KiCad")),
+            Self::Ambiguous => {
+                Err(ClosedBoardError::ReferenceAmbiguous(reference.to_string()).into_result())
+            }
+            Self::Unverified(reason) => Err(crate::tools::ipc_uncertain_result(&format!(
+                "{what} of '{reference}' was committed in KiCad, but {reason}"
+            ))),
+        }
+    }
+}
+
 /// Lock or unlock `reference`, live or in the saved board.
 async fn edit_lock(
     ctx: &ToolContext,
@@ -2875,19 +2910,11 @@ async fn edit_lock(
     })
     .await?;
     Ok(match board_write_route(board, "footprint lock", observed) {
-        BoardWrite::Refused(result) | BoardWrite::Ipc(LockOutcome::Refused(result)) => result,
-        BoardWrite::Ipc(LockOutcome::NotFound) => {
-            reference_not_on_board(reference, "the board open in KiCad")
-        }
-        BoardWrite::Ipc(LockOutcome::Ambiguous) => {
-            ClosedBoardError::ReferenceAmbiguous(reference.to_string()).into_result()
-        }
-        BoardWrite::Ipc(LockOutcome::Unverified(reason)) => crate::tools::ipc_uncertain_result(
-            &format!("the lock of '{reference}' was committed in KiCad, but {reason}"),
-        ),
-        BoardWrite::Ipc(LockOutcome::Held { footprint, changed }) => {
-            live_edit_result(&footprint, changed)
-        }
+        BoardWrite::Refused(result) => result,
+        BoardWrite::Ipc(outcome) => match outcome.held(reference, "the lock") {
+            Ok((footprint, changed)) => live_edit_result(&footprint, changed),
+            Err(result) => result,
+        },
         BoardWrite::File(reason) => match edit_closed_board(board, |content| {
             pcb_saved_reads::plan_lock_edit(content, reference, locked)
         }) {

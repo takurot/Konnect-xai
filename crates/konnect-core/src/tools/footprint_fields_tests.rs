@@ -524,6 +524,10 @@ pub(super) struct Held {
     text_without_locks: bool,
     /// Send `symbol_units` with each footprint, as KiCad 10.0.8 does.
     sends_units: bool,
+    /// The nets KiCad lists.
+    nets: Vec<String>,
+    /// Put the pads of every footprint in the board text.
+    text_with_pads: bool,
     /// Becomes `saved` when a commit is pushed.
     saved_after_commit: Option<String>,
     /// Runs before answering the n-th GetItems (1-based).
@@ -547,6 +551,8 @@ impl Held {
             saved_after_commit: None,
             text_without_locks: false,
             sends_units: false,
+            nets: Vec::new(),
+            text_with_pads: false,
             footprints,
             snapshot: None,
             commands: Vec::new(),
@@ -584,12 +590,23 @@ impl Held {
             .footprints
             .iter()
             .filter(|fp| !self.text_without_locks && fp.locked == ct::LockedState::LsLocked as i32);
-        locked
+        let text = locked
             .filter_map(kiid_of)
             .fold(self.saved.clone(), |text, id| {
                 let uuid = format!("(uuid \"{id}\")");
                 text.replacen(&uuid, &format!("(locked yes) {uuid}"), 1)
-            })
+            });
+        if !self.text_with_pads {
+            return text;
+        }
+        self.footprints.iter().fold(text, |text, footprint| {
+            let uuid = format!("(uuid \"{}\")", kiid_of(footprint).unwrap());
+            text.replacen(
+                &uuid,
+                &format!("{uuid}{}", pad_net::pads_text(footprint)),
+                1,
+            )
+        })
     }
 
     fn count(&self, command: &str) -> usize {
@@ -634,6 +651,19 @@ pub(super) fn scene(held: Held) -> Scene {
                     "kiapi.common.commands.GetVersionResponse",
                 )
             }
+            "kiapi.board.commands.GetNets" => konnect_ipc::builders::pack_any(
+                &kiapi::board::commands::NetsResponse {
+                    nets: state
+                        .nets
+                        .iter()
+                        .map(|name| bt::Net {
+                            code: None,
+                            name: name.clone(),
+                        })
+                        .collect(),
+                },
+                "kiapi.board.commands.NetsResponse",
+            ),
             "kiapi.common.commands.GetItems" => {
                 state.get_items += 1;
                 let n = state.get_items;
@@ -1755,3 +1785,6 @@ fn renaming_onto_a_reference_the_board_already_doubles_is_a_conflict() {
 
 #[path = "footprint_lock_tests.rs"]
 mod lock;
+
+#[path = "footprint_pad_net_tests.rs"]
+mod pad_net;
