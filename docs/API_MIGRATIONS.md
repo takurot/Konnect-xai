@@ -366,11 +366,21 @@ one power rail in one write, where `add_power_symbol` takes one call per pin.
 
 - `power_net` names the rail and `pins` lists `{reference, pin_number}` items.
   `allow_join` (default `false`) works as in `add_power_symbol`.
-- Every pin gets its own symbol for now. No wire is drawn, and each entry of
-  `groups` has `kind: "single"`, an empty `wires` and a null
-  `not_joined_reason`. Joining a row of pins under one symbol comes later.
+- A row of pins shares one symbol on a bar. Pins are a row when they face the
+  same way, end at the same depth (within 0.01 mm) and are at most `max_gap`
+  (default 10.16 mm, inclusive) from their neighbour, on one part or several.
+  A stub of `stub_length` (default 2.54 mm, a multiple of 1.27) runs out from
+  each pin, one wire joins the stub ends, and the symbol sits on the end of
+  the middle stub. `max_gap: 0` gives every pin its own symbol.
+- Each entry of `groups` has `kind` `"bar"` or `"single"`, and lists the new
+  `wires` and `junctions`.
+- A bar that would touch a connection of another net, or run along any wire,
+  is not drawn. Each pin of the row then gets its own symbol, and
+  `not_joined_reason` names what is in the way. Symbol bodies are not checked.
+  A `PWR_FLAG` names no net, so it never gets a bar.
 - Pins stacked on one point share one symbol, and so do pins that existing
-  wiring already joins. That symbol goes on the middle pin of the row.
+  wiring already joins. That symbol goes on the middle pin of the row, and no
+  new wire is drawn.
 - The call is all-or-nothing, like `batch_add_hierarchical_labels` and unlike
   the per-item batch tools. One refused pin refuses the call and nothing is
   written. `outcome.failures` lists every refused pin with its own kind.
