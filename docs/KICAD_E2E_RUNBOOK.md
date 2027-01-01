@@ -108,7 +108,7 @@ PRでは`run:e2e-kicad`ラベルを**付けるイベント**でも起動でき�
 
 [macOS・Linuxの実KiCad CI](../.github/workflows/e2e-kicad-unix.yml) は同じラベルまたは
 `gh workflow run e2e-kicad-unix.yml --repo takurot/Konnect-xai --ref <評価ブランチまたはタグ>`
-で起動できる。KiCad 10.0.8でC01〜C07を検証する。macOSでDMGにデモが含まれない場合は、
+で起動できる。KiCad 10.0.8でC01〜C07を検証する。macOSのhosted runnerが確保できないため、macOSレーンは一時停止中（#286）。macOSでDMGにデモが含まれない場合は、
 同じバージョンのKiCadソースから取得する。成功ログで全デモの解析件数と4件のデモ実行結果を確認する。
 リリースゲートへの追加判断は週次スケジュールの3回連続成功を得た後に行う。
 
