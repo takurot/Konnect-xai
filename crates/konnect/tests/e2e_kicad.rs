@@ -816,6 +816,82 @@ fn footprint_keepouts_survive_kicad_upgrade_and_follow_the_footprint() {
     }
 }
 
+/// KiCad takes the outlines `add_board_outline_path` writes as valid boards, and
+/// the tool recognises them after KiCad has saved them in its own way.
+#[test]
+#[ignore = "requires kicad-cli; run via e2e workflow"]
+fn outlines_of_any_shape_are_valid_boards_and_survive_kicad_upgrade() {
+    let kicad_cli = find_kicad_cli().expect("kicad-cli not found; set KICAD_CLI or install KiCad");
+    let area = tempfile::tempdir().unwrap();
+    let mut mcp = Mcp::spawn_with_home(&kicad_cli, Some(&area.path().join("home")));
+    mcp.load("pcb_board");
+    let run = |args: &[&str], board: &std::path::Path| {
+        let result = Command::new(&kicad_cli).args(args).arg(board).output();
+        let result = result.unwrap();
+        assert!(result.status.success(), "{result:?}");
+    };
+    let invalid_outlines = |board: &std::path::Path| {
+        let report = board.with_extension("json");
+        let output = report.to_str().unwrap();
+        run(
+            &[
+                "pcb",
+                "drc",
+                "--format",
+                "json",
+                "--severity-all",
+                "-o",
+                output,
+            ],
+            board,
+        );
+        let report = serde_json::from_slice(&std::fs::read(&report).unwrap()).unwrap();
+        drc_rules(&report).remove("invalid_outline").unwrap_or(0)
+    };
+
+    // A card with round corners and a round notch, given by points that are not
+    // the middle of their arcs, and a round board.
+    let card = json!([
+        {"x": 0, "y": 2, "arc_through": {"x": 0.267949, "y": 1}}, {"x": 2, "y": 0},
+        {"x": 58, "y": 0, "arc_through": {"x": 59.414214, "y": 0.585786}}, {"x": 60, "y": 2},
+        {"x": 60, "y": 40}, {"x": 50, "y": 40}, {"x": 50, "y": 48}, {"x": 31.9, "y": 48},
+        {"x": 31.9, "y": 41, "arc_through": {"x": 30.95, "y": 40.05}}, {"x": 30, "y": 41},
+        {"x": 30, "y": 48}, {"x": 20, "y": 48}, {"x": 20, "y": 40}, {"x": 0, "y": 40}
+    ]);
+    let round = json!([
+        {"x": 80, "y": 33.333333, "arc_through": {"x": 100, "y": 13.333333}},
+        {"x": 120, "y": 33.333333, "arc_through": {"x": 100, "y": 53.333333}}
+    ]);
+    for (name, points, lines, arcs) in [("card", card, 11, 3), ("round", round, 0, 2)] {
+        let board = empty_board_project(&area.path().join(name));
+        let drawn = std::fs::read_to_string(&board).unwrap();
+        let bare: Vec<&str> = drawn.lines().filter(|l| !l.contains("gr_rect")).collect();
+        std::fs::write(&board, bare.join("\n")).unwrap();
+        assert_eq!(invalid_outlines(&board), 1, "{name}: no outline yet");
+
+        let request = json!({"board": board, "points": points});
+        let added = body(&mcp.tool("add_board_outline_path", request.clone()));
+        assert_eq!(added["line_count"], lines, "{added}");
+        assert_eq!(added["arc_count"], arcs, "{added}");
+        assert_eq!(invalid_outlines(&board), 0, "{name}");
+
+        let written = std::fs::read_to_string(&board).unwrap();
+        run(&["pcb", "upgrade", "--force"], &board);
+        let saved = std::fs::read_to_string(&board).unwrap();
+        assert_ne!(saved, written, "KiCad saved the board");
+        let again = body(&mcp.tool("add_board_outline_path", request));
+        assert_eq!(again["already_present"], true, "{again}");
+        assert_eq!(std::fs::read_to_string(&board).unwrap(), saved);
+
+        // Control: KiCad does report a second outline.
+        mcp.tool(
+            "add_board_outline",
+            json!({"board": board, "x1": 10, "y1": 30, "x2": 110, "y2": 35}),
+        );
+        assert_ne!(invalid_outlines(&board), 0, "{name}: stacked");
+    }
+}
+
 /// The properties and hidden pins `create_symbol` writes keep their KiCad
 /// meaning, and a placed copy agrees with its library.
 #[test]

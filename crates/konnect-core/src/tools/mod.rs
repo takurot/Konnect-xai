@@ -33,6 +33,9 @@ pub(crate) mod live_board;
 pub mod manufacturing;
 pub(crate) mod navigation_target;
 mod odb_archive;
+mod outline_path;
+#[cfg(test)]
+mod outline_path_tests;
 mod pad_net;
 #[cfg(test)]
 mod pad_readers_tests;
@@ -43,6 +46,9 @@ pub mod pcb_board;
 pub mod pcb_components;
 pub mod pcb_export;
 pub(crate) mod pcb_footprint_update;
+mod pcb_outline_path;
+#[cfg(test)]
+mod pcb_outline_path_tests;
 pub mod pcb_routing;
 mod pcb_rule_areas;
 #[cfg(test)]

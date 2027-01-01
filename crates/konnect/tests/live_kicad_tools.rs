@@ -1073,6 +1073,54 @@ fn a_zone_is_listed_and_deleted_on_the_live_board() {
     assert_eq!(std::fs::read(&board).unwrap(), before_file);
 }
 
+/// #37: an outline of lines and arcs is created once, read back and removed. The
+/// open board must have no shape on Edge.Cuts.
+#[test]
+#[ignore = "requires KiCad's PCB Editor holding KONNECT_LIVE_KICAD_BOARD"]
+fn a_board_outline_path_is_added_once_on_the_live_board() {
+    let board = std::path::PathBuf::from(
+        std::env::var("KONNECT_LIVE_KICAD_BOARD")
+            .expect("KONNECT_LIVE_KICAD_BOARD must name the open board"),
+    );
+    let socket = std::env::var("KICAD_API_SOCKET").expect("KICAD_API_SOCKET is required");
+    let before_file = std::fs::read(&board).unwrap();
+    let mut mcp = McpProcess::spawn(&socket);
+    mcp.tool("load_toolset", json!({"name": "pcb_board"}));
+    let mut call = |tool: &str, args: Value| -> Value {
+        let result = mcp.tool(tool, args);
+        serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+    let card = json!([
+        {"x": 100, "y": 102, "arc_through": {"x": 100.267949, "y": 101}}, {"x": 102, "y": 100},
+        {"x": 158, "y": 100, "arc_through": {"x": 159.414214, "y": 100.585786}},
+        {"x": 160, "y": 102}, {"x": 160, "y": 140}, {"x": 131.9, "y": 140},
+        {"x": 131.9, "y": 131, "arc_through": {"x": 130.95, "y": 130.05}},
+        {"x": 130, "y": 131}, {"x": 130, "y": 140}, {"x": 100, "y": 140}
+    ]);
+    let round = json!([
+        {"x": 80, "y": 33.333333, "arc_through": {"x": 100, "y": 13.333333}},
+        {"x": 120, "y": 33.333333, "arc_through": {"x": 100, "y": 53.333333}}
+    ]);
+    for (points, lines, arcs) in [(card, 7, 3), (round, 0, 2)] {
+        let request = json!({"board": board, "points": points});
+        let added = call("add_board_outline_path", request.clone());
+        println!("LIVE_OUTLINE {added}");
+        assert_eq!(added["source"], "ipc", "{added}");
+        assert_eq!(added["already_present"], false);
+        assert_eq!(added["line_count"], lines);
+        assert_eq!(added["arc_count"], arcs);
+        let again = call("add_board_outline_path", request);
+        assert_eq!(again["already_present"], true, "{again}");
+        assert_eq!(again["uuids"], added["uuids"]);
+        let gone = call(
+            "delete_graphics",
+            json!({"board": board, "uuids": added["uuids"]}),
+        );
+        assert_eq!(gone["deleted"], lines + arcs, "{gone}");
+    }
+    assert_eq!(std::fs::read(&board).unwrap(), before_file);
+}
+
 /// Turn the lock of every footprint of the open board over and back. Nothing
 /// else of the board may change, pads included.
 #[test]

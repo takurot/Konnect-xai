@@ -321,7 +321,10 @@ pub fn arc_bbox(start: (f64, f64), mid: (f64, f64), end: (f64, f64)) -> (f64, f6
 
 type Point = (f64, f64);
 
-fn arc_parameters(start: Point, mid: Point, end: Point) -> Option<(Point, f64, f64, f64)> {
+/// The circle through three points, as `(centre, radius, start angle, sweep)` in
+/// radians. The sweep goes from `start` through `mid` to `end`, and its sign is
+/// the direction. `None` when the points lie on one line.
+pub fn arc_parameters(start: Point, mid: Point, end: Point) -> Option<(Point, f64, f64, f64)> {
     let (x1, y1) = start;
     let (x2, y2) = mid;
     let (x3, y3) = end;
@@ -359,7 +362,10 @@ fn arc_parameters(start: Point, mid: Point, end: Point) -> Option<(Point, f64, f
     (r.is_finite() && r > 0.0).then_some(((ux, uy), r, a_s, sweep))
 }
 
-pub(crate) fn flatten_arc(start: Point, mid: Point, end: Point) -> Option<Vec<Point>> {
+/// The arc as a chain of points whose chords stay within
+/// [`CURVE_MAX_CHORD_ERROR_MM`] of it, or `None` when that takes more than 2048.
+/// The first and last point are exactly `start` and `end`.
+pub fn flatten_arc(start: Point, mid: Point, end: Point) -> Option<Vec<Point>> {
     let Some((center, radius, angle, sweep)) = arc_parameters(start, mid, end) else {
         return Some(vec![start, mid, end]);
     };
@@ -369,7 +375,7 @@ pub(crate) fn flatten_arc(start: Point, mid: Point, end: Point) -> Option<Vec<Po
     Some(points)
 }
 
-pub(crate) const CURVE_MAX_CHORD_ERROR_MM: f64 = 0.001;
+pub const CURVE_MAX_CHORD_ERROR_MM: f64 = 0.001;
 
 pub(crate) fn flatten_circle_arc(
     center: Point,

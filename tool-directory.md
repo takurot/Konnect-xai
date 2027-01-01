@@ -13,7 +13,7 @@ Compatibility notes for removed or narrowed arguments are recorded in
 ## Overview
 
 - **21 toolsets** organized into 10 categories
-- **244 registered tools** + **7 always-visible meta-tools** = **251 total**
+- **245 registered tools** + **7 always-visible meta-tools** = **252 total**
 - **Discovery pattern**: the server pre-loads only the **starter kit** (`project`, `config`) so baseline `tools/list` costs ~2K tokens instead of ~23K. The LLM reads `list_toolboxes` → calls `load_toolset(name)` to expose additional tools on demand; `unload_toolset(name)` prunes them. `tools/list_changed` is notified on every mutation. If the LLM calls a tool whose toolset isn't loaded, the error names the owning toolset so recovery is a single `load_toolset` hop. `load_toolset` also accepts an array of names to load several toolsets with a single `tools/list` refresh.
 - **Live-only tools**: every tool registered with `BoardAccess::LiveOnly` serves a description that starts with "Requires KiCad running with the board open; there is no saved-file fallback." The server adds the sentence from `board_access` (`ToolDef::served_description`), so the tool sources do not repeat it.
 - **Observability**: every `tools/call` is recorded — ring buffer of the last 100 calls + per-tool counters + JSONL at `<konnect dir>/logs/calls.jsonl`. The LLM self-diagnoses via `get_recent_calls` and `server_stats`.
@@ -240,7 +240,7 @@ and Windows servers do not.
 
 ## PCB
 
-### `pcb_board` · 17 tools
+### `pcb_board` · 18 tools
 **Purpose:** Board outline, layers, physical stackup, zones and rule areas (add, list, delete), mounting holes, board text, SVG logo import, title block.
 **Source:** [`crates/konnect-core/src/tools/pcb_board.rs`](crates/konnect-core/src/tools/pcb_board.rs)
 
@@ -254,6 +254,7 @@ and Windows servers do not.
 | `add_layer` | Add a new inner copper or technical layer to the board stack, numbered with KiCad's own ordinal for that name in the file's numbering scheme. Inner copper is added as the next pair (`In1.Cu` or `In2.Cu` on a 2-layer board adds both) in front of `B.Cu`, so the copper count stays even; `layer_type` applies to the named layer and its partner is `signal`; the answer lists every entry in `added_layers` with the new `copper_layer_count`. Refuses a layer already on the board, a non-canonical layer name (KiCad refuses to open a board containing one), a `layer_type` that does not fit the layer, and a copper, mask, paste or silkscreen layer on a board that defines a stackup (change it in KiCad's Board Setup). |
 | `set_active_layer` | Return `unsupported_capability` without writing: active layer is editor-session state and the bundled stable KiCad IPC protocol exposes no supported mutation/readback. |
 | `add_board_outline` | Add a rectangular Edge.Cuts outline with sharp or circular rounded corners, identically over IPC and file fallback. Appends — clear the old edges with `delete_graphics` first. |
+| `add_board_outline_path` | Add an outline of any shape on a board that has none: one closed contour of straight edges and arcs on Edge.Cuts, given as `points` (`{x, y, arc_through?}`; `arc_through` makes the edge to the next corner an arc through that point). Refuses a contour that crosses or comes within 0.01 mm of itself, an arc KiCad cannot plot, and a board whose Edge.Cuts already holds any shape. Live KiCad first, as one undo step with a readback; edits the saved file only when no live KiCad holds the board. Repeating a call adds nothing (`already_present`). Returns the `uuids`. Draws no cutouts. |
 | `delete_graphics` | Delete board graphics (lines, rects, arcs, circles, polys, curves, text, textboxes, dimensions) matching a UUID/layer/type filter; `dry_run` lists them instead. |
 | `add_mounting_hole` | Add an NPTH mounting hole footprint at the specified position, under the MountingHole library name stock KiCad 10 ships for that drill; a drill with no shipped footprint is refused. |
 | `add_board_text` | Add a silkscreen or fabrication text string to the board. |
