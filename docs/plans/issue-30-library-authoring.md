@@ -639,7 +639,10 @@ their own worktree. Sizes count production and test lines together.
     `parse_symbol_items`, which gained `hide` and the checks for the values
     that were defaulted.
   - A hidden pin may share a point with a pin of the same name in
-    `power_pins`, which refused every shared point before.
+    `power_pins`, which refused every shared point before. The automatic
+    layouts (power unit, glyph supplies, the triangle's power split) keep the
+    pair together, or the hidden pin would be left unconnected or sit on
+    another supply.
   - `sch erc` does not compare a pin's visibility, so the `sym upgrade`
     comparison covers `hide`.
 

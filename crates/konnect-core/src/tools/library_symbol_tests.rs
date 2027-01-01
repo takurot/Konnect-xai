@@ -402,6 +402,16 @@ async fn a_hidden_power_pin_may_stack_on_the_visible_pin_of_the_same_name() {
         ("hidden duplicate", "GND", ground("9", "GND", true), true),
         ("visible duplicate", "GND", ground("9", "GND", false), false),
         ("another net", "GND", ground("9", "VEE", true), false),
+        (
+            "a pin given another point",
+            "GND",
+            {
+                let mut elsewhere = ground("9", "GND", true);
+                elsewhere["y"] = json!(-5.08);
+                elsewhere
+            },
+            false,
+        ),
         ("unnamed pins", "~", ground("9", "~", true), false),
         ("blank names", "", ground("9", "", true), false),
     ] {
@@ -429,15 +439,58 @@ async fn the_power_layout_keeps_a_hidden_duplicate_on_its_visible_pin() {
     ]);
     let unit = json!({"pins": [pin("1", "input", json!({}))]});
     let (response, _) = created(json!({"units": [unit], "power_pins": supplies})).await;
-    let pins = response["units"][1]["pins"].as_array().unwrap();
-    let at = |number: &str| {
-        let pin = pins.iter().find(|pin| pin["number"] == number).unwrap();
-        (pin["x"].as_f64().unwrap(), pin["y"].as_f64().unwrap())
-    };
+    let at = |number: &str| position(&response, number);
     assert_eq!(at("9"), at("4"), "{response}");
     for (one, other) in [("8", "4"), ("7", "4"), ("7", "8")] {
         assert_ne!(at(one), at(other), "{response}");
     }
+}
+
+/// The unit a pin is on and where it ended up.
+fn position(response: &serde_json::Value, number: &str) -> (u64, f64, f64) {
+    let units = response["units"].as_array().unwrap().iter();
+    let mut pins = units.flat_map(|unit| {
+        let pins = unit["pins"].as_array().unwrap().iter();
+        pins.map(move |pin| (unit["unit"].as_u64().unwrap(), pin))
+    });
+    let (unit, pin) = pins.find(|(_, pin)| pin["number"] == number).unwrap();
+    (unit, pin["x"].as_f64().unwrap(), pin["y"].as_f64().unwrap())
+}
+
+#[tokio::test]
+async fn glyphs_keep_a_hidden_duplicate_on_its_visible_supply() {
+    let signals = |inputs: usize| {
+        let mut pins: Vec<_> = (1..=inputs)
+            .map(|n| pin(&n.to_string(), "input", json!({})))
+            .collect();
+        pins.push(pin("3", "output", json!({})));
+        pins
+    };
+    let supply = |number: &str, kind: &str, name: &str, hide: bool| {
+        pin(number, kind, json!({"name": name, "hide": hide}))
+    };
+    for (glyph, inputs, duplicate) in [("and", 2, "power_in"), ("buffer", 1, "passive")] {
+        let mut pins = signals(inputs);
+        pins.extend([
+            supply("8", "power_in", "VCC", false),
+            supply("4", "power_in", "GND", false),
+            supply("9", duplicate, "GND", true),
+        ]);
+        let (response, _) = created(json!({"glyph": glyph, "pins": pins})).await;
+        assert_eq!(response["units"][0]["body"], glyph, "{response}");
+        let at = |number: &str| position(&response, number);
+        assert_eq!(at("9"), at("4"), "{response}");
+        assert_ne!(at("9"), at("8"), "{response}");
+    }
+    // A glyph has room for two supplies. A third used to land on the first.
+    let mut pins = signals(2);
+    pins.extend(["VCC", "GND", "VDDIO"].map(|name| {
+        let point = json!({"name": name, "y": name.len() as f64 * 2.54, "x": name.as_bytes()[1]});
+        pin(name, "power_in", point)
+    }));
+    let (response, _) = created(json!({"glyph": "and", "pins": pins})).await;
+    assert_eq!(response["units"][0]["body"], "rectangle", "{response}");
+    assert_ne!(position(&response, "VDDIO"), position(&response, "VCC"));
 }
 
 const ARGS: &str = include_str!("../../tests/fixtures/symbol_properties.args.json");

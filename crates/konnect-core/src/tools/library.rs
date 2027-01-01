@@ -3071,19 +3071,23 @@ fn is_power_pin(p: &serde_json::Value) -> bool {
     matches!(p["type"].as_str(), Some("power_in") | Some("power_out"))
 }
 
-/// The number of the pin whose layout slot `pin` shares: its own, or that of
-/// the visible pin the caller stacked this hidden duplicate on.
+/// The visible pin a hidden duplicate is stacked on: the one of the same name
+/// for which the caller gave the same point, or for neither of them a point.
+fn stack_host<'a>(
+    pin: &serde_json::Value,
+    mut pins: impl Iterator<Item = &'a serde_json::Value>,
+) -> Option<&'a serde_json::Value> {
+    let point = |pin: &serde_json::Value| (pin["x"].as_f64(), pin["y"].as_f64());
+    if !pin_hidden(pin) || !is_named(pin["name"].as_str().unwrap_or("~")) {
+        return None;
+    }
+    pins.find(|host| !pin_hidden(host) && host["name"] == pin["name"] && point(host) == point(pin))
+}
+
+/// The number of the pin whose layout slot `pin` shares.
 fn layout_slot<'a>(pin: &'a serde_json::Value, power: &'a [serde_json::Value]) -> &'a str {
-    let point = |pin: &serde_json::Value| Some((pin["x"].as_f64()?, pin["y"].as_f64()?));
-    let visible = power.iter().find(|host| {
-        pin_hidden(pin)
-            && !pin_hidden(host)
-            && is_named(host["name"].as_str().unwrap_or("~"))
-            && host["name"] == pin["name"]
-            && point(pin).is_some()
-            && point(host) == point(pin)
-    });
-    visible.unwrap_or(pin)["number"].as_str().unwrap_or("1")
+    let host = stack_host(pin, power.iter()).unwrap_or(pin);
+    host["number"].as_str().unwrap_or("1")
 }
 
 /// Lay out power pins for a standalone rectangular power unit: vertical, V+/V-
@@ -3439,6 +3443,32 @@ fn glyph_geom(g: Glyph) -> GlyphGeom {
     }
 }
 
+/// Which of a glyph's two supply anchors each power pin takes, alternating in
+/// the caller's order, with a hidden duplicate on its visible pin's. `None`
+/// when pins of different names would share an anchor and so be connected.
+fn glyph_supply_slots(powers: &[&serde_json::Value]) -> Option<Vec<usize>> {
+    let pins = || powers.iter().copied();
+    let hosts: Vec<_> = pins()
+        .filter(|pin| stack_host(pin, pins()).is_none())
+        .collect();
+    let slots: Vec<usize> = pins()
+        .map(|pin| {
+            let host = stack_host(pin, pins()).unwrap_or(pin);
+            let index = hosts.iter().position(|other| std::ptr::eq(*other, host));
+            index.unwrap_or_default() % 2
+        })
+        .collect();
+    let agree = [0, 1].into_iter().all(|slot| {
+        let mut names = pins()
+            .zip(&slots)
+            .filter(|(_, taken)| **taken == slot)
+            .map(|(pin, _)| &pin["name"]);
+        let first = names.next();
+        names.all(|name| Some(name) == first)
+    });
+    agree.then_some(slots)
+}
+
 /// Build a glyph unit: the fixed body plus auto-placed pins. Returns `Err(msg)`
 /// when the unit's pins don't fit the glyph (wrong input count, not exactly one
 /// output, or unsupported pin types) so the caller can fall back to a rectangle.
@@ -3481,6 +3511,13 @@ fn build_glyph_unit(
             g.name()
         ));
     }
+
+    let supply_slots = glyph_supply_slots(&powers).ok_or_else(|| {
+        format!(
+            "glyph '{}' has room for two supplies; drew a rectangle instead",
+            g.name()
+        )
+    })?;
 
     let geom = glyph_geom(g);
     let mut sexp = geom.body.clone();
@@ -3534,13 +3571,13 @@ fn build_glyph_unit(
 
     // Power pins (e.g. a single op-amp's V+/V-) enter vertically, alternating
     // top/bottom, with their roots on the body outline so they touch the shape.
-    for (i, p) in powers.iter().enumerate() {
+    for (p, slot) in powers.iter().zip(supply_slots) {
         let number = p["number"].as_str().unwrap_or("1");
         let name = p["name"].as_str().unwrap_or("~");
         let ptype = p["type"].as_str().unwrap_or("power_in");
         let style = pin_style_token(p["style"].as_str());
         let length = 2.54;
-        let (x, y, angle) = if i % 2 == 0 {
+        let (x, y, angle) = if slot == 0 {
             let (ax, ay) = geom.power_top;
             (ax, ay + length, 270.0) // bulb above, root on the top edge
         } else {
@@ -4306,7 +4343,10 @@ impl ResolvedPin {
     /// Whether one pin of the pair is a hidden copy of the other, such as a
     /// second ground. Stacking them is how they are connected.
     fn is_hidden_duplicate(&self, other: &Self) -> bool {
-        is_named(&self.name) && (self.hide || other.hide) && self.name == other.name
+        is_named(&self.name)
+            && (self.hide || other.hide)
+            && self.name == other.name
+            && self.requested == other.requested
     }
 
     /// How far the pin was moved, or `None` when the caller named no position.
@@ -4570,6 +4610,9 @@ async fn handle_create_symbol(
         let split_power = sym_graphics.is_none()
             && matches!(sym_glyph, Some(g) if g.is_triangular())
             && pins_val.iter().any(is_power_pin);
+        // A hidden duplicate follows the supply it is stacked on.
+        let on_power_unit =
+            |pin: &serde_json::Value| is_power_pin(stack_host(pin, pins_val.iter()).unwrap_or(pin));
         if sym_graphics.is_some() {
             if let Err(error) = validate_drawn_pin_coordinates(&pins_val, "pins") {
                 return Ok(error);
@@ -4578,12 +4621,12 @@ async fn handle_create_symbol(
         if split_power {
             let signal: Vec<serde_json::Value> = pins_val
                 .iter()
-                .filter(|p| !is_power_pin(p))
+                .filter(|p| !on_power_unit(p))
                 .cloned()
                 .collect();
             let power: Vec<serde_json::Value> = pins_val
                 .iter()
-                .filter(|p| is_power_pin(p))
+                .filter(|p| on_power_unit(p))
                 .cloned()
                 .collect();
             // Unit 1: the triangle with its signal pins.

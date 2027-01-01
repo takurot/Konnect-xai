@@ -28,8 +28,11 @@ Changed results:
 - A control character, such as a line break, is refused in `name`,
   `reference_prefix`, `value`, `datasheet` and a pin's `name` or `number`.
 - `power_pins` may place a hidden pin on a visible pin of the same name, and
-  the automatic layout keeps the two together. Two visible pins at one point
+  the automatic layouts keep the two together. Two visible pins at one point
   are still refused.
+- A gate glyph with supplies of more than two names is drawn as a rectangle,
+  with a warning. Before, the third supply landed on the first, which connected
+  them.
 - Adding a symbol to an older library updates only the header's own `version`
   and `generator_version`. Before, the same text inside a property was
   rewritten too.
