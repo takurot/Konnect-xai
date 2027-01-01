@@ -311,6 +311,11 @@ impl PinTarget {
             placement: (instance.reference.clone(), instance.uuid.clone()),
         })
     }
+
+    /// The same pin reached through a wire that ends at `at`.
+    pub(super) fn moved_to(self, at: (f64, f64)) -> Self {
+        Self { at, ..self }
+    }
 }
 
 /// The rotation in {0, 90, 180, 270} that turns a power symbol whose pin

@@ -123,6 +123,7 @@ pattern.
 | Bus signals (D0-D7)                     | `connect_to_net`        | Net labels with bus naming               |
 | Cross-sheet signal                      | Global label            | Connects across schematic sheets         |
 | Multiple pins to same net (3+)          | `batch_connect_to_net`  | Efficient bulk operation                 |
+| Many pins to one rail                   | `batch_add_power_symbol` | One write, all-or-nothing; a row of pins shares one symbol on a bar |
 | Sheet interface (many named signals)    | `batch_add_hierarchical_labels` | One write, all-or-nothing; then `import_sheet_pins` on the parent |
 
 ### connect_pins
@@ -187,6 +188,10 @@ add_power_symbol(schematic, power_net, x, y, rotation?)
   down; pass `direction: "down"` only where the symbol will not cross the
   part. Calling it again on a pin already on the rail writes nothing
   (`already_connected`).
+- For several pins on one rail, such as a row of decoupling capacitors, use
+  `batch_add_power_symbol` (toolset `sch_batch`). It joins nearby pins under
+  one symbol and draws the wires. Place the parts first and leave 2.54mm clear
+  in front of the pins: it does not check symbol bodies.
 - A point (`x`, `y`) is for a free spot, such as the end of a wire you drew.
   It is snapped to the 1.27mm grid, like every other placer, and the
   response reports where the symbol landed. Give one anchor, not both.

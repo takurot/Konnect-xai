@@ -13,6 +13,8 @@
 ```
 **Tools**: `add_schematic_component` (cap) → `add_power_symbol` (+3V3, `reference` C1, `pin_number` 1) → `add_power_symbol` (GND, `reference` C1, `pin_number` 2) → `connect_pins` (cap pin 1 to IC VCC)
 
+**Several capacitors**: place them in a row, at most 10.16mm apart → `batch_add_power_symbol` (+3V3, pin 1 of each) → `batch_add_power_symbol` (GND, pin 2 of each). Each call draws one bar with one symbol.
+
 ## Pattern 2: Pull-up Resistor
 ```
     +3V3
@@ -53,7 +55,7 @@
     OSC_OUT ─┤     ├── GND
          └── C2 ──┘
 ```
-**Tools**: Place crystal + 2 load caps → `connect_pins` (XTAL pin 1 to C1 pin 1) → `connect_pins` (XTAL pin 2 to C2 pin 1) → `add_power_symbol` GND with `reference` + `pin_number` on C1 pin 2, then on C2 pin 2 → `connect_to_net` (XTAL pin 1, "OSC_IN") → `connect_to_net` (XTAL pin 2, "OSC_OUT")
+**Tools**: Place crystal + 2 load caps → `connect_pins` (XTAL pin 1 to C1 pin 1) → `connect_pins` (XTAL pin 2 to C2 pin 1) → `batch_add_power_symbol` GND with `pins` C1 pin 2 and C2 pin 2 (one symbol on a bar when the two are at most 10.16mm apart) → `connect_to_net` (XTAL pin 1, "OSC_IN") → `connect_to_net` (XTAL pin 2, "OSC_OUT")
 
 ## Pattern 6: USB Type-C Power Sink (5V only)
 ```
@@ -73,6 +75,7 @@
 | Two specific pins on two components | `connect_pins` | Auto-routes, knows pin coordinates |
 | Pin to a named net (signal bus) | `connect_to_net` | Adds stub + label, clean |
 | Pin to power rail | `add_power_symbol` with `reference` + `pin_number` | Lands on the pin, faces away from the part, no-op if already on the rail |
+| Several pins to one power rail | `batch_add_power_symbol` | One write; a row of pins shares one symbol on a bar |
 | Multiple pins to same net | `batch_connect_to_net` | Single atomic write |
 | Two points already known by coordinates | `add_schematic_connection` | Auto H+V routing, or V+H when only V+H avoids other nets |
 | Simple horizontal/vertical wire | `add_wire` | Manual, use sparingly |

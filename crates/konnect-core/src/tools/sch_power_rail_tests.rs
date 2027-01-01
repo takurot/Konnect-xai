@@ -1,10 +1,11 @@
-//! #37 slice B1: `batch_add_power_symbol` with single symbols. Case numbers
-//! refer to slice B's "Tests (Red first)" in
+//! #37 slice B1: `batch_add_power_symbol` with single symbols; bars are in
+//! `sch_power_bar_tests.rs`. Case numbers refer to slice B's "Tests (Red first)" in
 //! `docs/plans/issue-37-power-symbols.md`. Expected endpoints are the pin
 //! positions kicad-cli 10.0.8 ERC reports for the fixture
 //! (`power_rows_kicad10.README.md`).
 
-use super::rail::{add_rail, RailRequest};
+use super::rail::add_rail;
+use super::rail_args::RailRequest;
 use super::tests::{
     assert_kind, body, ctx, fixture, junctions, label, part, read, resistor, sheet, sheet_block,
     wire,
@@ -25,14 +26,14 @@ pub(super) fn kicad_fixture() -> (tempfile::TempDir, PathBuf) {
     (dir, path)
 }
 
-fn served() -> ToolDef {
+pub(super) fn served() -> ToolDef {
     crate::tools::sch_batch::tools()
         .into_iter()
         .find(|tool| tool.name == TOOL)
         .unwrap_or_else(|| panic!("{TOOL} is served"))
 }
 
-async fn call(path: &Path, mut args: Value) -> CallToolResult {
+pub(super) async fn call(path: &Path, mut args: Value) -> CallToolResult {
     args["schematic"] = json!(path.display().to_string());
     (served().handler)(&args, Arc::new(ctx())).await.unwrap()
 }
@@ -56,7 +57,7 @@ pub(super) async fn wrote(path: &Path, args: Value) -> Value {
 
 /// Refused with `kind`, nothing written, and the failing items as
 /// (index, kind).
-async fn refused(path: &Path, args: Value, kind: &str) -> (Value, Vec<(u64, String)>) {
+pub(super) async fn refused(path: &Path, args: Value, kind: &str) -> (Value, Vec<(u64, String)>) {
     let before = read(path);
     let result = call(path, args).await;
     assert_kind(&result, kind);
@@ -80,12 +81,12 @@ async fn refused(path: &Path, args: Value, kind: &str) -> (Value, Vec<(u64, Stri
     (body, failures)
 }
 
-fn failing(items: &[(u64, &str)]) -> Vec<(u64, String)> {
+pub(super) fn failing(items: &[(u64, &str)]) -> Vec<(u64, String)> {
     items.iter().map(|&(i, kind)| (i, kind.into())).collect()
 }
 
 /// Every placed `lib_id` symbol as (reference, x, y, rotation), by position.
-fn placements(path: &Path, lib_id: &str) -> Vec<(String, f64, f64, f64)> {
+pub(super) fn placements(path: &Path, lib_id: &str) -> Vec<(String, f64, f64, f64)> {
     let tree = konnect_sexp::parse_sexp(&read(path)).unwrap();
     konnect_sexp::schematic::extract_symbol_instances(&tree)
         .into_iter()
@@ -94,7 +95,7 @@ fn placements(path: &Path, lib_id: &str) -> Vec<(String, f64, f64, f64)> {
         .collect()
 }
 
-fn points(path: &Path, lib_id: &str) -> Vec<(f64, f64)> {
+pub(super) fn points(path: &Path, lib_id: &str) -> Vec<(f64, f64)> {
     placements(path, lib_id)
         .into_iter()
         .map(|(_, x, y, _)| (x, y))
@@ -111,8 +112,9 @@ fn wire_count(path: &Path) -> usize {
 #[tokio::test]
 async fn each_pin_gets_its_own_symbol_in_one_write() {
     let (_dir, path) = kicad_fixture();
-    let pins = [("C1", "2"), ("C2", "2"), ("C3", "2")];
-    let body = wrote(&path, rail("GND", &pins)).await;
+    let mut args = rail("GND", &[("C1", "2"), ("C2", "2"), ("C3", "2")]);
+    args["max_gap"] = json!(0);
+    let body = wrote(&path, args).await;
     let expected = [
         ("#PWR01".to_owned(), 165.1, 105.41, 0.0),
         ("#PWR02".to_owned(), 172.72, 105.41, 0.0),
@@ -164,7 +166,9 @@ async fn the_symbol_extends_away_from_the_part() {
 async fn stacked_pins_share_one_symbol() {
     let (_dir, path) = kicad_fixture();
     let pins = [("U1", "23"), ("U1", "35"), ("U1", "8"), ("U1", "47")];
-    let body = wrote(&path, rail("GND", &pins)).await;
+    let mut args = rail("GND", &pins);
+    args["max_gap"] = json!(0);
+    let body = wrote(&path, args).await;
     assert_eq!(
         points(&path, "power:GND"),
         [(101.6, 142.24), (104.14, 142.24)]
@@ -646,7 +650,7 @@ async fn a_failed_readback_is_uncertain() {
     let body = body(&result);
     assert_eq!(body["outcome"]["status"], "uncertain", "{body}");
     assert_eq!(body["outcome"]["applied"], json!([]), "{body}");
-    assert_eq!(points(&path, "power:GND").len(), 2);
+    assert_eq!(points(&path, "power:GND").len(), 1);
 }
 
 #[test]
@@ -747,26 +751,6 @@ async fn a_document_that_is_not_a_schematic_is_refused() {
         assert_eq!(body(&result)["error"]["field"], "schematic", "{name}");
         assert_eq!(read(&path), content);
     }
-}
-
-/// Bars, and so `max_gap` and `stub_length`, come with slice B2.
-#[test]
-fn the_schema_advertises_only_what_b1_does() {
-    let tool = served();
-    let schema = &tool.input_schema;
-    assert_eq!(
-        schema["required"],
-        json!(["schematic", "power_net", "pins"])
-    );
-    let properties: Vec<&String> = schema["properties"].as_object().unwrap().keys().collect();
-    let mut names: Vec<&str> = properties.iter().map(|name| name.as_str()).collect();
-    names.sort_unstable();
-    assert_eq!(names, ["allow_join", "pins", "power_net", "schematic"]);
-    assert_eq!(schema["properties"]["allow_join"]["default"], false);
-    assert_eq!(schema["properties"]["pins"]["minItems"], 1);
-    let item = &schema["properties"]["pins"]["items"];
-    assert_eq!(item["additionalProperties"], false);
-    assert_eq!(item["required"], json!(["reference", "pin_number"]));
 }
 
 /// 1: through the served dispatch, once `sch_batch` is loaded.
