@@ -156,6 +156,29 @@ pub fn transform_pad(
     rotate_about(local_x, local_y, fp_x, fp_y, rotation_deg)
 }
 
+/// Half the width and height of the axis-aligned box round a pad of size
+/// `w` x `h` turned `rotation_deg`. `round` pads (circle, oval) have half-circle
+/// ends, so their box is smaller than that of their corners.
+///
+/// # Examples
+///
+/// ```
+/// use konnect_sexp::geometry::pad_half_extents;
+///
+/// let (x, y) = pad_half_extents(4.0, 1.0, false, 90.0);
+/// assert_eq!((x, y), (0.5, 2.0));
+/// assert_eq!(pad_half_extents(2.0, 2.0, true, 45.0), (1.0, 1.0));
+/// ```
+pub fn pad_half_extents(w: f64, h: f64, round: bool, rotation_deg: f64) -> (f64, f64) {
+    let radius = if round { w.min(h) / 2.0 } else { 0.0 };
+    let (sin, cos) = rotation_deg.to_radians().sin_cos();
+    let (half_w, half_h) = (w / 2.0 - radius, h / 2.0 - radius);
+    (
+        round6(half_w * cos.abs() + half_h * sin.abs() + radius),
+        round6(half_w * sin.abs() + half_h * cos.abs() + radius),
+    )
+}
+
 /// The inverse of [`transform_pad`]: a board-space point as footprint-local
 /// coordinates of a footprint at `(fp_x, fp_y)` turned `rotation_deg`.
 ///

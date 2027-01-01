@@ -4260,6 +4260,7 @@ impl KiCadIpcClient {
                         pad.number
                     ),
                 };
+                let (offset_x, offset_y) = pad.drill_offset.unwrap_or_default();
                 // Always F_Cu: it is KiCad's ALL_LAYERS sentinel for a
                 // PST_NORMAL stack, not a statement about which side the pad
                 // is on (that is `layers`). PADSTACK::unpackCopperLayer
@@ -4280,7 +4281,7 @@ impl KiCadIpcClient {
                         }
                     }),
                     custom_anchor_shape: shape as i32,
-                    offset: Some(crate::builders::vec2(0.0, 0.0)?),
+                    offset: Some(crate::builders::vec2(offset_x, offset_y)?),
                     ..Default::default()
                 };
                 let drill = pad
@@ -4458,8 +4459,10 @@ impl KiCadIpcClient {
         )?;
         let presentation = crate::FootprintPresentation::from_items([&item])?;
         let chamfers = crate::FootprintChamfers::from_items([&item])?;
+        let offsets = crate::FootprintPadOffsets::from_items([&item])?;
         self.create_items_in(document.clone(), vec![item])?;
         self.verify_footprint_chamfers_in(document.clone(), &chamfers)?;
+        self.verify_footprint_pad_offsets_in(document.clone(), &offsets)?;
         self.verify_footprint_presentation_in(document.clone(), &presentation)?;
         let footprints = self.list_footprints_in(document)?;
         footprints
@@ -4494,6 +4497,29 @@ impl KiCadIpcClient {
         .map_err(|error| {
             anyhow::Error::new(IpcOutcomeUnknown {
                 command: "footprint presentation readback".into(),
+                reason: format!(
+                    "{error:#}. A write already occurred; inspect the live board before retrying"
+                ),
+            })
+        })
+    }
+
+    pub fn verify_footprint_pad_offsets_in(
+        &self,
+        document: kiapi::common::types::DocumentSpecifier,
+        expected: &crate::FootprintPadOffsets,
+    ) -> Result<()> {
+        if expected.is_empty() {
+            return Ok(());
+        }
+        self.get_items_in(
+            document,
+            kiapi::common::types::KiCadObjectType::KotPcbFootprint,
+        )
+        .and_then(|items| expected.verify(&items))
+        .map_err(|error| {
+            anyhow::Error::new(IpcOutcomeUnknown {
+                command: "footprint pad offset readback".into(),
                 reason: format!(
                     "{error:#}. A write already occurred; inspect the live board before retrying"
                 ),
@@ -6716,6 +6742,7 @@ mod footprint_graphics_tests {
             drill_x: None,
             drill_y: None,
             drill_oval: false,
+            drill_offset: None,
             roundrect_ratio: 0.0,
             chamfer_ratio: 0.0,
             chamfered_corners: None,
@@ -6866,6 +6893,7 @@ mod footprint_graphics_tests {
             drill_x: None,
             drill_y: None,
             drill_oval: false,
+            drill_offset: None,
             roundrect_ratio: 0.0,
             chamfer_ratio: 0.0,
             chamfered_corners: None,
@@ -7487,6 +7515,7 @@ mod issue14_shape_tests {
             drill_x: None,
             drill_y: None,
             drill_oval: false,
+            drill_offset: None,
             layers: vec!["F.Cu".into()],
             roundrect_ratio: 0.0,
             chamfer_ratio: 0.0,

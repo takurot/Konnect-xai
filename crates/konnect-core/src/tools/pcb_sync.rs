@@ -536,6 +536,7 @@ pub(crate) async fn handle_update_pcb_from_schematic(
             let presentation = konnect_ipc::FootprintPresentation::from_items(creates.iter().chain(updates.iter()))?;
             let symbol_paths = FootprintSymbolPaths::prepare(&creates, &updates)?;
             let chamfers = konnect_ipc::FootprintChamfers::from_items(creates.iter().chain(updates.iter()))?;
+            let offsets = konnect_ipc::FootprintPadOffsets::from_items(creates.iter().chain(updates.iter()))?;
             let native_expected = native_assembly_expectations(&plan);
             // Create/UpdateItems validate command and per-item acknowledgements.
             // KiCad exposes the changes through GetItems only after EndCommit.
@@ -550,6 +551,7 @@ pub(crate) async fn handle_update_pcb_from_schematic(
                 )?;
                 symbol_paths.verify_items(&items)?;
                 chamfers.verify(&items).context("footprint chamfer readback")?;
+                offsets.verify(&items).context("footprint pad offset readback")?;
                 presentation.verify(&items).context("footprint presentation readback")?;
                 verify_board_matches_what_was_sent(&items, &expected, &native_expected)
             })()
@@ -2842,8 +2844,14 @@ fn footprint_dimensions(
         max_y = max_y.max(y);
     };
     for pad in pads {
-        include(pad.x - pad.size_x / 2.0, pad.y - pad.size_y / 2.0);
-        include(pad.x + pad.size_x / 2.0, pad.y + pad.size_y / 2.0);
+        let (x, y) = pad.drill_offset.map_or((pad.x, pad.y), |(x, y)| {
+            konnect_sexp::geometry::transform_pad(x, y, pad.x, pad.y, pad.rotation)
+        });
+        let round = matches!(pad.shape.as_str(), "circle" | "oval");
+        let (half_x, half_y) =
+            konnect_sexp::geometry::pad_half_extents(pad.size_x, pad.size_y, round, pad.rotation);
+        include(x - half_x, y - half_y);
+        include(x + half_x, y + half_y);
     }
     for graphic in graphics {
         match graphic {
@@ -4663,6 +4671,7 @@ mod tests {
                 drill_x: None,
                 drill_y: None,
                 drill_oval: false,
+                drill_offset: None,
                 layers: vec!["F.Cu".to_string()],
                 roundrect_ratio: 0.0,
                 chamfer_ratio: 0.0,
@@ -4952,6 +4961,7 @@ mod tests {
                 drill_x: None,
                 drill_y: None,
                 drill_oval: false,
+                drill_offset: None,
                 layers: vec!["F.Cu".to_string()],
                 roundrect_ratio: 0.0,
                 chamfer_ratio: 0.0,
@@ -7811,13 +7821,30 @@ mod tests {
                 refusal.1
             );
         }
+    }
+
+    /// The staging box of a synced part covers the copper, not the hole.
+    #[test]
+    fn live_sync_carries_a_drill_offset_into_the_pad_and_its_staging_box() {
         let source = r#"(footprint "F" (layer "F.Cu")
-            (pad "1" thru_hole circle (at 0 0) (size 2 2)
-                (drill 1 (offset 0.2 0)) (layers "*.Cu")))"#;
-        assert!(prepare_footprint_source(source)
-            .unwrap_err()
-            .1
-            .contains("drill"));
+            (pad "1" thru_hole circle (at 0 0 90) (size 2 2)
+                (drill 1 (offset 3 0)) (layers "*.Cu"))
+            (pad "2" smd rect (at 0 0) (size 2 2) (layers "F.Cu")))"#;
+        let part = prepare_footprint_source(source).unwrap();
+        assert_eq!(part.pads[0].drill_offset, Some((3.0, 0.0)));
+        assert_eq!(part.pads[1].drill_offset, None);
+        assert_eq!((part.width, part.height), (2.0, 5.0));
+
+        // KiCad drops the hole of an smd pad on load and keeps its offset.
+        let smd = r#"(footprint "F" (layer "F.Cu")
+            (pad "1" smd rect (at 0 0) (size 2 2) (drill 0.8 (offset 0.1 0)) (layers "F.Cu")))"#;
+        let pad = prepare_footprint_source(smd).unwrap().pads.remove(0);
+        assert_eq!((pad.drill_x, pad.drill_offset), (None, Some((0.1, 0.0))));
+
+        let long = r#"(footprint "F" (layer "F.Cu")
+            (pad "1" smd rect (at 0 0 90) (size 10 1) (layers "F.Cu")))"#;
+        let part = prepare_footprint_source(long).unwrap();
+        assert_eq!((part.width, part.height), (1.0, 10.0));
     }
 }
 

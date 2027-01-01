@@ -330,6 +330,7 @@ pub(crate) async fn handle_update_footprints_from_library(
             let presentation = konnect_ipc::FootprintPresentation::from_items(&plan.prepared_items)?;
             let expected_layers = footprint_layer_states(&plan.prepared_items)?;
             let chamfers = konnect_ipc::FootprintChamfers::from_items(&plan.prepared_items)?;
+            let offsets = konnect_ipc::FootprintPadOffsets::from_items(&plan.prepared_items)?;
             // KiCad reads the published footprint while the update is staged.
             // Check the UpdateItems acknowledgement, commit once, then verify the live result.
             client.run_commit("Update footprints from libraries", |client| {
@@ -338,6 +339,7 @@ pub(crate) async fn handle_update_footprints_from_library(
             (|| {
                 let observed = client.get_items_in(document, ObjectType::KotPcbFootprint)?;
                 chamfers.verify(&observed).context("footprint chamfer readback")?;
+                offsets.verify(&observed).context("footprint pad offset readback")?;
                 verify_footprint_layer_readback(&expected_layers, &observed)?;
                 presentation.verify(&observed).context("footprint presentation readback")
             })()
@@ -1518,6 +1520,7 @@ fn mirror_pad(
     let mut mirrored = pad.clone();
     mirrored.y = -mirrored.y;
     mirrored.rotation = -mirrored.rotation;
+    mirrored.drill_offset = mirrored.drill_offset.map(|(x, y)| (x, -y));
     if let Some(corners) = mirrored.chamfered_corners.as_mut() {
         std::mem::swap(&mut corners.top_left, &mut corners.bottom_left);
         std::mem::swap(&mut corners.top_right, &mut corners.bottom_right);
@@ -5488,6 +5491,21 @@ mod tests {
 #[cfg(test)]
 mod issue14_chamfer_tests {
     use super::*;
+
+    /// KiCad's top-to-bottom flip negates a pad offset's y, as it does the
+    /// pad's own y and rotation.
+    #[test]
+    fn back_side_refresh_mirrors_the_pad_offset() {
+        let source = r#"(footprint "F" (layer "F.Cu")
+            (pad "1" thru_hole oval (at 1 2 30) (size 2 1)
+                (drill oval 1 0.5 (offset 0.3 0.1)) (layers "*.Cu")))"#;
+        let pad = super::super::pad_spec::ipc_pad_definitions(source)
+            .unwrap()
+            .remove(0);
+        let mirrored = mirror_pad(&pad, 2).unwrap();
+        assert_eq!(mirrored.drill_offset, Some((0.3, -0.1)));
+        assert_eq!((mirrored.y, mirrored.rotation), (-2.0, -30.0));
+    }
 
     #[test]
     fn back_side_refresh_mirrors_chamfer_corners() {

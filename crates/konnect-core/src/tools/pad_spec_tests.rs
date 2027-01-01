@@ -81,7 +81,7 @@ fn every_committed_footprint_pad_places_or_is_refused_on_a_clause_live_cannot_ca
     );
     assert_eq!(
         refused,
-        BTreeSet::from(["drill", "property", "shape", "zone_connect"].map(String::from)),
+        BTreeSet::from(["property", "shape", "zone_connect"].map(String::from)),
     );
 }
 
@@ -165,18 +165,6 @@ fn the_live_refusal_matrix_refuses_through_to_ipc_with_the_same_diagnostics() {
         ),
         (
             pad(&format!(
-                "thru_hole circle {FULL} (drill 0.8 (offset 0.1 0))"
-            )),
-            "nested drill clauses are not supported",
-        ),
-        (
-            pad(&format!(
-                "thru_hole circle {FULL} (drill 0.8 0.8 (offset 0.1 0))"
-            )),
-            "nested drill clauses are not supported",
-        ),
-        (
-            pad(&format!(
                 "thru_hole rect {FULL} (drill 1) (property pad_prop_heatsink)"
             )),
             "pad clause 'property' is not supported",
@@ -209,6 +197,8 @@ fn the_live_refusal_matrix_refuses_through_to_ipc_with_the_same_diagnostics() {
         format!("thru_hole circle {FULL} (drill 0.8) (remove_unused_layers no)"),
         format!("thru_hole oval {FULL} (drill oval 0.8 1.2)"),
         format!("thru_hole circle {FULL} (drill 0.8 0.8)"),
+        format!("thru_hole oval {FULL} (drill oval 0.8 1.2 (offset 0.1 0))"),
+        format!("smd rect {FULL} (drill (offset 0.1 0))"),
         format!("smd rect stray_atom {FULL} (uuid \"u\")"),
     ] {
         let text = pad(&body);
@@ -363,7 +353,7 @@ fn a_kicad_saved_drill_offset_and_oval_hole_read_in_nanometres() {
     let drills: Vec<_> = pad_texts(&source)
         .into_iter()
         .map(|text| read(text).drill.unwrap())
-        .map(|drill| (drill.hole, drill.offset_nm))
+        .map(|drill| (drill.hole.unwrap(), drill.offset_nm))
         .collect();
     use super::pad_spec::Hole::{Oval, Round};
     assert_eq!(
@@ -399,6 +389,18 @@ fn a_kicad_saved_drill_offset_and_oval_hole_read_in_nanometres() {
     );
 }
 
+/// KiCad 10.0.8 drops the hole of an smd or connect pad on load, and keeps
+/// its offset.
+#[test]
+fn a_hole_on_a_pad_type_without_one_is_not_read() {
+    for kind in ["smd", "connect"] {
+        let drill = |clause: &str| read(&pad(&format!("{kind} rect {FULL} {clause}"))).drill;
+        assert_eq!(drill("(drill 0.8)"), None);
+        let offset = drill("(drill 0.8 (offset 0.1 0))").unwrap();
+        assert_eq!((offset.hole, offset.offset_nm), (None, Some((100_000, 0))));
+    }
+}
+
 #[test]
 fn an_equal_drill_pair_reads_as_a_round_hole() {
     use super::pad_spec::Hole::Round;
@@ -408,7 +410,7 @@ fn an_equal_drill_pair_reads_as_a_round_hole() {
     ] {
         let spec = read(&pad(&format!("thru_hole circle {FULL} {drill}"))).drill;
         assert_eq!(
-            spec.map(|drill| (drill.hole, drill.offset_nm)),
+            spec.map(|drill| (drill.hole.unwrap(), drill.offset_nm)),
             Some((
                 Round {
                     diameter_nm: 800_000
@@ -436,7 +438,7 @@ fn margins_and_kind_read_from_their_clauses() {
         (Some(-50_000), Some(100_000), Some(-0.2))
     );
     assert_eq!(
-        spec.drill.unwrap().hole,
+        spec.drill.unwrap().hole.unwrap(),
         super::pad_spec::Hole::Oval {
             width_nm: 1_500_000,
             height_nm: 1_500_000
@@ -460,6 +462,10 @@ fn malformed_or_repeated_modelled_clauses_are_refused_by_name() {
         ("thru_hole circle (at 0 0) (size 1 1) (drill 1 2) (layers \"*.Cu\")", "drill"),
         ("thru_hole circle (at 0 0) (size 1 1) (drill 1 2 (offset 0 0)) (layers \"*.Cu\")", "drill"),
         ("thru_hole circle (at 0 0) (size 1 1) (drill 0) (layers \"*.Cu\")", "drill"),
+        ("thru_hole circle (at 0 0) (size 1 1) (drill (offset 1 0)) (layers \"*.Cu\")", "drill"),
+        ("np_thru_hole circle (at 0 0) (size 1 1) (drill (offset 1 0)) (layers \"*.Cu\")", "drill"),
+        ("thru_hole circle (at 0 0) (size 1 1) (drill 1 (offset 0 3000)) (layers \"*.Cu\")", "drill"),
+        ("thru_hole circle (at 0 0) (size 1 1) (drill 1 (offset 0 -2147.483648)) (layers \"*.Cu\")", "drill"),
         ("thru_hole circle (at 0 0) (size 1 1) (drill 1 (offset 0 0) (offset 1 1)) (layers \"*.Cu\")", "drill"),
         ("thru_hole circle (at 0 0) (size 1 1) (drill 1 (offset x 0)) (layers \"*.Cu\")", "drill"),
         ("thru_hole circle (at 0 0) (size 1 1) (drill 1) (layers \"*.Cu\") (remove_unused_layers maybe)", "remove_unused_layers"),
