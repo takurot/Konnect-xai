@@ -1,0 +1,26 @@
+[
+  {
+    "symbol_name": "Base",
+    "properties": {
+      "footprint": "Package_DIP:DIP-8_W7.62mm",
+      "datasheet": "https://example.com/new.pdf",
+      "description": "Edited, \"wide\" range",
+      "keywords": "edited part",
+      "fp_filters": ["DIP*W7.62mm*", "SOIC*"],
+      "fields": {"MPN": "B-2", "Notes": "C:\\parts (at 1 2)"}
+    },
+    "remove_fields": ["Vendor"],
+    "rename_fields": {"Maker": "Manufacturer"}
+  },
+  {
+    "symbol_name": "Derived",
+    "properties": {
+      "footprint": "Package_DIP:DIP-8_W7.62mm",
+      "description": "Own text",
+      "keywords": "derived",
+      "fields": {"MPN": "B-2"}
+    },
+    "remove_fields": ["Lot"],
+    "rename_fields": {"Grade": "Class"}
+  }
+]

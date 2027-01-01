@@ -20,6 +20,7 @@ using Konnect MCP tools. ALL modifications go through MCP tools — never edit
 
 ```
 load_toolset('library')    # search_symbols, search_footprints, create_symbol, create_footprint,
+                           # edit_library_symbol,
                            # edit_footprint_pad, set_footprint_graphics, set_footprint_metadata,
                            # set_footprint_models, get_footprint_info, register_symbol_library,
                            # register_footprint_library, get_symbol_info
@@ -227,6 +228,21 @@ create_symbol(
 
 Placing the symbol copies its footprint, datasheet and description, not its
 user `fields`. Set those on the placed part with `edit_schematic_component`.
+
+To change these on a symbol that already exists, use `edit_library_symbol`. Never
+delete and re-create the symbol for this:
+
+```
+edit_library_symbol(
+  library_path, symbol_name,
+  properties={"footprint": "Package_SO:SOIC-8_3.9x4.9mm_P1.27mm", "fields": {"MPN": "LM358DR"}},
+  remove_fields=["Vendor"], rename_fields={"Maker": "Manufacturer"}
+)
+```
+
+It cannot change pins. A symbol that extends another shows its parent's value where
+it has none of its own, so edit the parent to change them all. For parts already
+placed, call `update_symbols_from_library` and then `edit_schematic_component`.
 
 ### Hidden Pins
 
