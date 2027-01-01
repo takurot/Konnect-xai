@@ -838,15 +838,44 @@ fn symbol_properties_and_hidden_pins_survive_kicad_upgrade_and_erc() {
 }
 
 /// Each ERC violation's rule and places. Whether the footprint's library is
-/// installed depends on the host, so that rule is left out.
+/// installed depends on the host, so that rule is left out. Before 10.0.7 KiCad
+/// wrote these positions 100 times too small (`erc_coordinate_scale.README.md`).
 fn erc_places(report: &Value) -> Vec<(String, Vec<String>)> {
     let sheets = report["sheets"].as_array().unwrap();
-    let violations: Vec<&Value> = sheets
+    let version = report["kicad_version"].as_str().unwrap();
+    let version: Vec<u32> = version
+        .split('.')
+        .map(|part| part.parse().unwrap())
+        .collect();
+    let scale = if version < vec![10, 0, 7] { 100.0 } else { 1.0 };
+    let mut violations: Vec<Value> = sheets
         .iter()
         .flat_map(|sheet| sheet["violations"].as_array().unwrap())
         .filter(|violation| violation["type"] != "footprint_link_issues")
+        .cloned()
         .collect();
+    for violation in &mut violations {
+        for item in violation["items"].as_array_mut().unwrap() {
+            for axis in ["x", "y"] {
+                let position = item["pos"][axis].as_f64().unwrap() * scale;
+                item["pos"][axis] = json!((position * 1e4).round() / 1e4);
+            }
+        }
+    }
     drc_places(&json!({ "violations": violations }))
+}
+
+#[test]
+fn erc_places_agree_across_the_kicad_10_0_7_coordinate_fix() {
+    let fixtures =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../konnect-core/tests/fixtures");
+    let places = |name: &str| {
+        let report = std::fs::read(fixtures.join(name)).unwrap();
+        erc_places(&serde_json::from_slice(&report).unwrap())
+    };
+    let fixed = places("erc_coordinate_scale_kicad10_0_7.json");
+    assert!(!fixed.is_empty());
+    assert_eq!(places("erc_coordinate_scale_kicad10_0_6.json"), fixed);
 }
 
 /// Each violation's rule and where its items are. KiCad translates the item
