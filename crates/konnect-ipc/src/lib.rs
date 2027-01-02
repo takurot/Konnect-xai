@@ -6,8 +6,8 @@ mod chamfer;
 pub use chamfer::FootprintChamfers;
 pub mod client;
 mod endpoint;
-mod pad_offset;
-pub use pad_offset::FootprintPadOffsets;
+mod pad_readback;
+pub use pad_readback::FootprintPads;
 mod presentation;
 pub use presentation::{
     normalize_footprint_field, normalize_footprint_graphic_geometry, FootprintPresentation,

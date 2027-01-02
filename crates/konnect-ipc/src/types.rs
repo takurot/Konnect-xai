@@ -360,6 +360,16 @@ pub struct IpcChamferCorners {
     pub bottom_right: bool,
 }
 
+/// A pad's own solder mask and paste margins. `None` follows the footprint and
+/// the board; zero overrides them.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct IpcPadMargins {
+    pub solder_mask_mm: Option<f64>,
+    pub solder_paste_mm: Option<f64>,
+    /// Fraction of the pad size, not percent.
+    pub solder_paste_ratio: Option<f64>,
+}
+
 #[derive(Debug, Clone)]
 pub struct IpcPadDefinition {
     pub number: String,
@@ -376,6 +386,7 @@ pub struct IpcPadDefinition {
     /// Copper centre relative to the pad position, in mm and in the pad's own
     /// unrotated frame. A pad without a hole can have one.
     pub drill_offset: Option<(f64, f64)>,
+    pub margins: IpcPadMargins,
     pub layers: Vec<String>,
     pub roundrect_ratio: f64,
     pub chamfer_ratio: f64,

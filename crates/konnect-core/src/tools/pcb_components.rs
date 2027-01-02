@@ -3177,23 +3177,6 @@ fn merge_corrupted_footprint_candidate(
     }
 }
 
-/// Repair rebuilds pads as the front side has them. A back-side offset has the
-/// other sign in y, so the copper would move.
-fn refuse_back_side_offsets(
-    pads: Vec<konnect_ipc::IpcPadDefinition>,
-    is_back: bool,
-) -> anyhow::Result<Vec<konnect_ipc::IpcPadDefinition>> {
-    if is_back {
-        if let Some(pad) = pads.iter().find(|pad| pad.drill_offset.is_some()) {
-            anyhow::bail!(
-                "pad '{}': a drill offset cannot be repaired on the back side",
-                pad.number
-            );
-        }
-    }
-    Ok(pads)
-}
-
 struct CorruptedFootprintRepair {
     reference: String,
     footprint: String,
@@ -3283,11 +3266,14 @@ async fn handle_repair_corrupted_footprints(
         "legacy footprint repair",
         move |client| {
             let document = client.find_open_board(&board_for_ipc)?;
-            let summaries = client
-                .list_footprints_in(document.clone())?
-                .into_iter()
-                .map(|footprint| (footprint.reference.clone(), footprint))
-                .collect::<HashMap<_, _>>();
+            let mut summaries = HashMap::new();
+            let mut shared_references = HashSet::new();
+            for footprint in client.list_footprints_in(document.clone())? {
+                let reference = footprint.reference.clone();
+                if summaries.insert(reference.clone(), footprint).is_some() {
+                    shared_references.insert(reference);
+                }
+            }
             let items = client.get_items_in(
                 document.clone(),
                 kiapi::common::types::KiCadObjectType::KotPcbFootprint,
@@ -3317,6 +3303,14 @@ async fn handle_repair_corrupted_footprints(
                     continue;
                 }
 
+                if shared_references.contains(&reference) {
+                    diagnostics.push(json!({
+                        "reference": reference,
+                        "code": "ambiguous_reference",
+                        "message": "more than one footprint on the open board has this reference; give each its own before the repair"
+                    }));
+                    continue;
+                }
                 let Some(summary) = summaries.get(&reference) else {
                     diagnostics.push(json!({
                         "reference": reference,
@@ -3337,9 +3331,7 @@ async fn handle_repair_corrupted_footprints(
                     }
                 };
                 let is_back = footprint.layer == kiapi::board::types::BoardLayer::BlBCu as i32;
-                let pads = match ipc_pad_definitions(&source)
-                    .and_then(|pads| refuse_back_side_offsets(pads, is_back))
-                {
+                let pads = match ipc_pad_definitions(&source) {
                     Ok(pads) => pads,
                     Err(error) => {
                         diagnostics.push(json!({
@@ -3360,6 +3352,15 @@ async fn handle_repair_corrupted_footprints(
                         }));
                         continue;
                     }
+                };
+                let (pads, graphics) = if is_back {
+                    let copper_layers = super::pcb_footprint_update::live_copper_layer_count(
+                        client,
+                        document.clone(),
+                    )?;
+                    super::pcb_footprint_update::back_side(&pads, &graphics, copper_layers)?
+                } else {
+                    (pads, graphics)
                 };
                 let expected_graphics = graphics
                     .iter()
@@ -3485,11 +3486,11 @@ async fn handle_repair_corrupted_footprints(
                 .iter()
                 .map(|repair| repair.repaired_item.clone())
                 .collect::<Vec<_>>();
-            let offsets = konnect_ipc::FootprintPadOffsets::from_items(&repaired_items)?;
+            let pads = konnect_ipc::FootprintPads::from_items(&repaired_items)?;
             client.run_commit("Repair legacy-corrupted footprint graphics", |client| {
                 client.update_items_in(document.clone(), repaired_items)
             })?;
-            client.verify_footprint_pad_offsets_in(document.clone(), &offsets)?;
+            client.verify_footprint_pads_in(document.clone(), &pads)?;
 
             let updated = client.get_items_in(
                 document,
@@ -4106,10 +4107,10 @@ async fn handle_place_array(
             .collect::<anyhow::Result<Vec<_>>>()?;
         let presentation = konnect_ipc::FootprintPresentation::from_items(&items)?;
         let chamfers = konnect_ipc::FootprintChamfers::from_items(&items)?;
-        let offsets = konnect_ipc::FootprintPadOffsets::from_items(&items)?;
+        let pads = konnect_ipc::FootprintPads::from_items(&items)?;
         c.run_commit("Place footprint array", |c| c.create_items(items))?;
         c.verify_footprint_chamfers_in(document.clone(), &chamfers)?;
-        c.verify_footprint_pad_offsets_in(document.clone(), &offsets)?;
+        c.verify_footprint_pads_in(document.clone(), &pads)?;
         c.verify_footprint_presentation_in(document, &presentation)?;
 
         let mut created = c
@@ -4476,6 +4477,14 @@ mod tests {
                         },
                         "kiapi.common.commands.GetItemsResponse",
                     ))
+                } else if command.type_url.ends_with("GetBoardEnabledLayers") {
+                    Some(konnect_ipc::builders::pack_any(
+                        &kiapi::board::commands::BoardEnabledLayersResponse {
+                            copper_layer_count: 2,
+                            layers: Vec::new(),
+                        },
+                        "kiapi.board.commands.BoardEnabledLayersResponse",
+                    ))
                 } else if command.type_url.ends_with("CreateItems") {
                     state.writes.push("create".into());
                     let request =
@@ -4671,6 +4680,309 @@ mod tests {
             assert_eq!(creates, 1, "{tool}: the placement must not be repeated");
             assert_eq!(std::fs::read(&board).unwrap(), before, "{tool}");
         }
+    }
+
+    const MARGIN_LIBRARY: &str = r#"(footprint "Margins" (version 20260206) (layer "F.Cu")
+        (fp_text reference "REF**" (at 0 -3) (layer "F.SilkS"))
+        (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu" "F.Mask" "F.Paste") (solder_mask_margin 0.05))
+        (pad "2" smd rect (at 3 0) (size 1 1) (layers "F.Cu" "F.Mask" "F.Paste") (solder_paste_margin 0) (solder_paste_margin_ratio -0.1))
+        (pad "3" smd rect (at 6 0) (size 1 1) (layers "F.Cu" "F.Mask" "F.Paste")))"#;
+
+    /// A footprint as KiCad stores it, with `change` made to each pad's
+    /// `(number, front and back layers)`.
+    fn stored_with_outer_layers(
+        item: prost_types::Any,
+        change: impl Fn(&str, &mut Option<konnect_ipc::gen::kiapi::board::types::PadStackOuterLayer>),
+    ) -> prost_types::Any {
+        use konnect_ipc::gen::kiapi;
+        let item = stored_by_kicad(item, true);
+        let mut footprint =
+            kiapi::board::types::FootprintInstance::decode(item.value.as_slice()).unwrap();
+        for child in &mut footprint.definition.as_mut().unwrap().items {
+            if !child.type_url.ends_with("kiapi.board.types.Pad") {
+                continue;
+            }
+            let mut pad = kiapi::board::types::Pad::decode(child.value.as_slice()).unwrap();
+            let stack = pad.pad_stack.as_mut().unwrap();
+            change(&pad.number, &mut stack.front_outer_layers);
+            change(&pad.number, &mut stack.back_outer_layers);
+            *child = konnect_ipc::builders::pack_any(&pad, "kiapi.board.types.Pad");
+        }
+        konnect_ipc::builders::pack_any(&footprint, "kiapi.board.types.FootprintInstance")
+    }
+
+    async fn place_margins(tool: &str, board: &Path, ctx: &ToolContext) -> CallToolResult {
+        if tool == "place" {
+            handle_place_component(
+                &json!({"board": board, "footprint": "Conn:Margins", "reference": "J1", "x": 10.0, "y": 20.0, "rotation": 90.0}),
+                ctx,
+            )
+            .await
+        } else {
+            handle_place_array(
+                &json!({"board": board, "footprint": "Conn:Margins", "start_x": 10.0, "start_y": 20.0,
+                    "count_x": 1, "count_y": 1, "spacing_x": 5.0, "ref_prefix": "J", "ref_start": 1}),
+                ctx,
+            )
+            .await
+        }
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn live_placement_sends_each_pad_margin_and_leaves_absent_ones_out() {
+        use konnect_ipc::gen::kiapi;
+        for tool in ["place", "array"] {
+            let directory = tempfile::tempdir().unwrap();
+            let board =
+                placement_fidelity_fixture(directory.path(), "Conn:Margins", MARGIN_LIBRARY);
+            let (server, state) =
+                live_components_storing(&board, Vec::new(), |item| stored_by_kicad(item, true));
+            let ctx = ctx_talking_to(server.address().to_string());
+            let placed = place_margins(tool, &board, &ctx).await;
+            assert!(!placed.is_error, "{tool}: {}", result_text(&placed));
+            let state = state.lock().unwrap();
+            let footprint =
+                kiapi::board::types::FootprintInstance::decode(state.items[0].value.as_slice())
+                    .unwrap();
+            let margins: Vec<_> = footprint
+                .definition
+                .unwrap()
+                .items
+                .iter()
+                .filter(|child| child.type_url.ends_with("kiapi.board.types.Pad"))
+                .map(|child| {
+                    let pad = kiapi::board::types::Pad::decode(child.value.as_slice()).unwrap();
+                    let outer = pad
+                        .pad_stack
+                        .unwrap()
+                        .front_outer_layers
+                        .unwrap_or_default();
+                    let paste = outer.solder_paste_settings.unwrap_or_default();
+                    (
+                        outer
+                            .solder_mask_settings
+                            .and_then(|mask| mask.solder_mask_margin)
+                            .map(|mask| mask.value_nm),
+                        paste.solder_paste_margin.map(|paste| paste.value_nm),
+                        paste.solder_paste_margin_ratio.map(|ratio| ratio.value),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                margins,
+                [
+                    (Some(50_000), None, None),
+                    (None, Some(0), Some(-0.1)),
+                    (None, None, None)
+                ],
+                "{tool}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_live_readback_that_changed_a_pad_margin_is_uncertain_and_names_it() {
+        use konnect_ipc::gen::kiapi::{board::types::PadStackOuterLayer, common::types::Distance};
+        type Change = fn(&str, &mut Option<PadStackOuterLayer>);
+        let lost: Change = |_, outer| *outer = None;
+        let zeroed: Change = |number, outer| {
+            if number == "3" {
+                outer
+                    .get_or_insert_with(Default::default)
+                    .solder_mask_settings
+                    .get_or_insert_with(Default::default)
+                    .solder_mask_margin = Some(Distance { value_nm: 0 });
+            }
+        };
+        for (change, differences) in [
+            (
+                lost,
+                vec![
+                    "pad '1'",
+                    "sent solder_mask_margin 0.05, read no margins",
+                    "pad '2'",
+                    "sent solder_paste_margin 0, solder_paste_margin_ratio -0.1, read no margins",
+                ],
+            ),
+            (
+                zeroed,
+                vec!["pad '3'", "sent no margins, read solder_mask_margin 0"],
+            ),
+        ] {
+            for tool in ["place", "array"] {
+                let directory = tempfile::tempdir().unwrap();
+                let board =
+                    placement_fidelity_fixture(directory.path(), "Conn:Margins", MARGIN_LIBRARY);
+                let (server, state) = live_components_storing(&board, Vec::new(), move |item| {
+                    stored_with_outer_layers(item, change)
+                });
+                let ctx = ctx_talking_to(server.address().to_string());
+                let result = place_margins(tool, &board, &ctx).await;
+                assert!(result.is_error, "{tool}: {}", result_text(&result));
+                let error = parsed(&result)["error"].clone();
+                assert_eq!(error["kind"], "ipc_outcome_unknown", "{tool}: {error}");
+                assert_eq!(error["retry_safe"], false, "{tool}: {error}");
+                let reason = error["reason"].as_str().unwrap();
+                for expected in ["'J1'", "placed-kiid"].iter().chain(&differences) {
+                    assert!(reason.contains(expected), "{tool} {expected}: {reason}");
+                }
+                let writes = state.lock().unwrap().writes.clone();
+                let creates = writes.iter().filter(|write| *write == "create").count();
+                assert_eq!(creates, 1, "{tool}: the placement must not be repeated");
+            }
+        }
+    }
+
+    /// The repaired pad has the library's margins, on either side, and none
+    /// where the library has none.
+    #[tokio::test]
+    async fn repair_restores_pad_margins_on_both_sides_and_reads_them_back() {
+        use konnect_ipc::gen::kiapi;
+        let source = MARGIN_LIBRARY.replacen(
+            "(pad \"1\"",
+            "(fp_line (start 0 0) (end 1 0) (stroke (width 0.1) (type solid)) (layer \"F.Fab\"))\n(pad \"1\"",
+            1,
+        );
+        for back in [false, true] {
+            for kept in [true, false] {
+                let directory = tempfile::tempdir().unwrap();
+                let board = placement_fidelity_fixture(directory.path(), "Conn:Slots", &source);
+                // The corrupted part lost its margins when it was placed.
+                let corrupted =
+                    stored_with_outer_layers(corrupted_slots(&source, back), |_, outer| {
+                        *outer = None;
+                    });
+                let (server, state) =
+                    live_components_storing(&board, vec![corrupted], move |item| {
+                        stored_with_outer_layers(item, |_, outer| {
+                            if !kept {
+                                *outer = None;
+                            }
+                        })
+                    });
+                let ctx = ctx_talking_to(server.address().to_string());
+                let plan = parsed(
+                    &handle_repair_corrupted_footprints(&json!({"board": board}), &ctx)
+                        .await
+                        .unwrap(),
+                );
+                assert_eq!(plan["status"], "ready", "back {back}: {plan}");
+                let applied = parsed(
+                    &handle_repair_corrupted_footprints(
+                        &json!({"board": board, "dry_run": false, "expected_plan_revision": plan["plan_revision"]}),
+                        &ctx,
+                    )
+                    .await
+                    .unwrap(),
+                );
+                if !kept {
+                    assert_eq!(applied["error"]["kind"], "ipc_outcome_unknown", "{applied}");
+                    assert_eq!(applied["error"]["retry_safe"], false, "{applied}");
+                    continue;
+                }
+                assert_eq!(applied["applied"], true, "back {back}: {applied}");
+                let state = state.lock().unwrap();
+                let repaired =
+                    kiapi::board::types::FootprintInstance::decode(state.items[0].value.as_slice())
+                        .unwrap();
+                let with_margins = repaired
+                    .definition
+                    .unwrap()
+                    .items
+                    .iter()
+                    .filter(|child| child.type_url.ends_with("kiapi.board.types.Pad"))
+                    .filter(|child| {
+                        let pad = kiapi::board::types::Pad::decode(child.value.as_slice()).unwrap();
+                        pad.pad_stack.unwrap().back_outer_layers.is_some()
+                    })
+                    .count();
+                assert_eq!(with_margins, 2, "back {back}");
+            }
+        }
+    }
+
+    /// A reference names the part's place and side here, so two parts with one
+    /// reference could rebuild one where the other lies.
+    #[tokio::test]
+    async fn repair_refuses_a_reference_that_two_parts_share() {
+        let source = SLOT_LIBRARY.replacen(
+            "(pad \"1\"",
+            "(fp_line (start 0 0) (end 1 0) (stroke (width 0.1) (type solid)) (layer \"F.Fab\"))\n(pad \"1\"",
+            1,
+        );
+        let directory = tempfile::tempdir().unwrap();
+        let board = placement_fidelity_fixture(directory.path(), "Conn:Slots", &source);
+        let healthy = KiCadIpcClient::build_footprint_item(
+            "Conn:Slots",
+            "U1",
+            "",
+            &ipc_pad_definitions(&source).unwrap(),
+            &extract_graphic_definitions(&source).unwrap(),
+            &Default::default(),
+            50.0,
+            20.0,
+            0.0,
+            "F.Cu",
+        )
+        .unwrap();
+        let (server, state) = live_components_storing(
+            &board,
+            vec![corrupted_slots(&source, true), healthy],
+            |item| item,
+        );
+        let ctx = ctx_talking_to(server.address().to_string());
+        let plan = handle_repair_corrupted_footprints(&json!({"board": board}), &ctx)
+            .await
+            .unwrap();
+        let plan = parsed(&plan);
+        assert_eq!(plan["status"], "conflict", "{plan}");
+        assert_eq!(
+            plan["diagnostics"][0]["code"], "ambiguous_reference",
+            "{plan}"
+        );
+        assert!(state.lock().unwrap().writes.is_empty());
+    }
+
+    /// The library has no margin and no offset, so only the update can show
+    /// that the board still has one.
+    #[tokio::test]
+    async fn repair_is_uncertain_when_the_board_keeps_a_margin_the_library_lacks() {
+        use konnect_ipc::gen::kiapi::{board::types, common::types::Distance};
+        let source = r#"(footprint "Plain" (version 20260206) (layer "F.Cu")
+            (fp_text reference "REF**" (at 0 -3) (layer "F.SilkS"))
+            (fp_line (start 0 0) (end 1 0) (stroke (width 0.1) (type solid)) (layer "F.Fab"))
+            (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu" "F.Mask")))"#;
+        let directory = tempfile::tempdir().unwrap();
+        let board = placement_fidelity_fixture(directory.path(), "Conn:Slots", source);
+        let (server, _) =
+            live_components_storing(&board, vec![corrupted_slots(source, false)], |item| {
+                stored_with_outer_layers(item, |_, outer| {
+                    *outer = Some(types::PadStackOuterLayer {
+                        solder_mask_settings: Some(types::SolderMaskOverrides {
+                            solder_mask_margin: Some(Distance { value_nm: 200_000 }),
+                        }),
+                        ..Default::default()
+                    });
+                })
+            });
+        let ctx = ctx_talking_to(server.address().to_string());
+        let plan = handle_repair_corrupted_footprints(&json!({"board": board}), &ctx)
+            .await
+            .unwrap();
+        let applied = handle_repair_corrupted_footprints(
+            &json!({"board": board, "dry_run": false, "expected_plan_revision": parsed(&plan)["plan_revision"]}),
+            &ctx,
+        )
+        .await
+        .unwrap();
+        let error = parsed(&applied)["error"].clone();
+        assert_eq!(error["kind"], "ipc_outcome_unknown", "{error}");
+        let reason = error["reason"].as_str().unwrap();
+        assert!(
+            reason.contains("sent no margins, read solder_mask_margin 0.2"),
+            "{reason}"
+        );
     }
 
     #[tokio::test]
@@ -5708,21 +6020,29 @@ mod tests {
         assert_eq!(texts, ["custom-board-text"]);
     }
 
-    /// `SLOT_LIBRARY` with one line, placed as U1 with the line replaced by
-    /// the phantom pad of issue #244.
+    /// `source`, which has a line, placed as U1 on the named side with the line
+    /// replaced by the phantom pad of issue #244.
     fn corrupted_slots(source: &str, back: bool) -> prost_types::Any {
         use konnect_ipc::gen::kiapi;
+        let (mut pads, mut graphics) = (
+            ipc_pad_definitions(source).unwrap(),
+            extract_graphic_definitions(source).unwrap(),
+        );
+        if back {
+            (pads, graphics) =
+                crate::tools::pcb_footprint_update::back_side(&pads, &graphics, 2).unwrap();
+        }
         let item = KiCadIpcClient::build_footprint_item(
             "Conn:Slots",
             "U1",
             "",
-            &ipc_pad_definitions(source).unwrap(),
-            &extract_graphic_definitions(source).unwrap(),
+            &pads,
+            &graphics,
             &extract_field_placement(source).unwrap(),
             10.0,
             20.0,
             0.0,
-            "F.Cu",
+            if back { "B.Cu" } else { "F.Cu" },
         )
         .unwrap();
         let item = stored_by_kicad(item, true);
@@ -5733,41 +6053,22 @@ mod tests {
                 *child = test_pad("", vec![], "phantom", None);
             }
         }
-        if back {
-            footprint.layer = kiapi::board::types::BoardLayer::BlBCu as i32;
-        }
         konnect_ipc::builders::pack_any(&footprint, "kiapi.board.types.FootprintInstance")
     }
 
     #[tokio::test]
-    async fn repair_reads_pad_offsets_back_and_refuses_them_on_the_back_side() {
+    async fn repair_rebuilds_each_side_as_it_lies_and_reads_pad_offsets_back() {
+        use konnect_ipc::gen::kiapi;
         let source = SLOT_LIBRARY.replacen(
             "(pad \"1\"",
             "(fp_line (start 0 0) (end 1 0) (stroke (width 0.1) (type solid)) (layer \"F.Fab\"))\n(pad \"1\"",
             1,
-        );
-        for (back, keep_offsets) in [(false, true), (false, false), (true, true)] {
+        )
+        .replace("(at 3 0)", "(at 3 1)");
+        for (back, keep_offsets) in [(false, true), (false, false), (true, true), (true, false)] {
             let directory = tempfile::tempdir().unwrap();
             let board = placement_fidelity_fixture(directory.path(), "Conn:Slots", &source);
-            let mut items = vec![corrupted_slots(&source, back)];
-            if back {
-                // A healthy front-side part that shares the reference.
-                items.push(
-                    KiCadIpcClient::build_footprint_item(
-                        "Conn:Slots",
-                        "U1",
-                        "",
-                        &[],
-                        &[],
-                        &Default::default(),
-                        50.0,
-                        20.0,
-                        0.0,
-                        "F.Cu",
-                    )
-                    .unwrap(),
-                );
-            }
+            let items = vec![corrupted_slots(&source, back)];
             let (server, state) = live_components_storing(&board, items, move |item| {
                 stored_by_kicad(item, keep_offsets)
             });
@@ -5776,13 +6077,6 @@ mod tests {
                 .await
                 .unwrap();
             let plan = parsed(&plan);
-            if back {
-                assert_eq!(plan["status"], "conflict", "{plan}");
-                let diagnostic = &plan["diagnostics"][0];
-                assert_eq!(diagnostic["code"], "library_pad_parse_failed", "{plan}");
-                assert!(diagnostic["message"].as_str().unwrap().contains("pad '1'"));
-                continue;
-            }
             assert_eq!(plan["status"], "ready", "{plan}");
             let applied = handle_repair_corrupted_footprints(
                 &json!({"board": board, "dry_run": false, "expected_plan_revision": plan["plan_revision"]}),
@@ -5797,7 +6091,46 @@ mod tests {
                 assert_eq!(applied["error"]["kind"], "ipc_outcome_unknown", "{applied}");
                 assert_eq!(applied["error"]["retry_safe"], false, "{applied}");
             }
-            assert_eq!(state.lock().unwrap().writes, ["begin", "update", "end"]);
+            let state = state.lock().unwrap();
+            assert_eq!(state.writes, ["begin", "update", "end"]);
+            if !keep_offsets {
+                continue;
+            }
+            let repaired =
+                kiapi::board::types::FootprintInstance::decode(state.items[0].value.as_slice())
+                    .unwrap();
+            let children = repaired.definition.unwrap().items;
+            let pad = children
+                .iter()
+                .filter(|child| child.type_url.ends_with("kiapi.board.types.Pad"))
+                .map(|child| kiapi::board::types::Pad::decode(child.value.as_slice()).unwrap())
+                .find(|pad| pad.number == "2")
+                .unwrap();
+            let stack = pad.pad_stack.unwrap();
+            let line = children
+                .iter()
+                .find(|child| child.type_url.ends_with("BoardGraphicShape"))
+                .map(|child| {
+                    kiapi::board::types::BoardGraphicShape::decode(child.value.as_slice()).unwrap()
+                })
+                .unwrap();
+            // KiCad's own flip of this part, measured on 10.0.8: y and layers turn.
+            use kiapi::board::types::BoardLayer::*;
+            let (layers, y_nm, drawing) = if back {
+                ([BlBCu, BlBMask], 19_000_000, BlBFab)
+            } else {
+                ([BlFCu, BlFMask], 21_000_000, BlFFab)
+            };
+            let mut expected = layers.map(|layer| layer as i32);
+            expected.sort_unstable();
+            assert_eq!(stack.layers, expected, "back {back}");
+            let position = pad.position.unwrap();
+            assert_eq!(
+                (position.x_nm, position.y_nm),
+                (13_000_000, y_nm),
+                "back {back}"
+            );
+            assert_eq!(line.layer, drawing as i32, "back {back}");
         }
     }
 
@@ -6254,9 +6587,6 @@ mod tests {
             ("pad", "(thermal_bridge_width 0.3)"),
             ("pad", "(thermal_gap 0.2)"),
             ("pad", "(clearance 0.2)"),
-            ("pad", "(solder_mask_margin 0.1)"),
-            ("pad", "(solder_paste_margin 0.1)"),
-            ("pad", "(solder_paste_margin_ratio 0.1)"),
             ("pad", "(property pad_prop_bga)"),
         ]
         .into_iter()

@@ -81,9 +81,7 @@ fn every_committed_footprint_pad_places_or_is_refused_on_a_clause_live_cannot_ca
     );
     assert_eq!(
         refused,
-        BTreeSet::from(
-            ["property", "shape", "solder_mask_margin", "zone_connect"].map(String::from)
-        ),
+        BTreeSet::from(["property", "shape", "zone_connect"].map(String::from)),
     );
 }
 
@@ -150,8 +148,10 @@ fn the_live_refusal_matrix_refuses_through_to_ipc_with_the_same_diagnostics() {
         ),
         (pad("smd"), "missing its shape"),
         (
-            pad(&format!("smd rect {FULL} (solder_mask_margin 0.1)")),
-            "pad clause 'solder_mask_margin' is not supported",
+            pad(&format!(
+                "smd rect {FULL} (solder_mask_margin 0.1) (zone_connect 2)"
+            )),
+            "pad clause 'zone_connect' is not supported",
         ),
         (
             pad(&format!(
@@ -582,4 +582,64 @@ fn identity_clauses_place_and_every_other_unmodelled_clause_is_refused_live() {
             Outcome::Placed(pad) => panic!("{text}: {pad}"),
         }
     }
+}
+
+/// `None` is a pad that follows the footprint and the board; zero is an
+/// override, which KiCad reads only from format 20240202 on.
+#[test]
+fn the_live_payload_carries_each_margin_and_reads_zero_as_kicad_does() {
+    let live = |format: &str, clauses: &str| {
+        let source = format!(
+            "(footprint \"F\" {format} (layer \"F.Cu\") (pad \"1\" smd rect {FULL} {clauses}))"
+        );
+        let margins = super::pad_spec::ipc_pad_definitions(&source)
+            .unwrap()
+            .remove(0)
+            .margins;
+        (
+            margins.solder_mask_mm,
+            margins.solder_paste_mm,
+            margins.solder_paste_ratio,
+        )
+    };
+    const ZEROS: &str =
+        "(solder_mask_margin 0) (solder_paste_margin 0) (solder_paste_margin_ratio 0)";
+    const KICAD_10: &str = "(version 20260206)";
+    assert_eq!(live(KICAD_10, ""), (None, None, None));
+    assert_eq!(
+        live(KICAD_10, "(solder_mask_margin 0.05)"),
+        (Some(0.05), None, None)
+    );
+    assert_eq!(
+        live(KICAD_10, "(solder_paste_margin -0.03)"),
+        (None, Some(-0.03), None)
+    );
+    assert_eq!(
+        live(KICAD_10, "(solder_paste_margin_ratio -0.1)"),
+        (None, None, Some(-0.1))
+    );
+    let zeros = (Some(0.0), Some(0.0), Some(0.0));
+    assert_eq!(live(KICAD_10, ZEROS), zeros);
+    assert_eq!(live("(version 20240202)", ZEROS), zeros);
+    for old in ["(version 20240201)", ""] {
+        assert_eq!(live(old, ZEROS), (None, None, None), "{old}");
+        assert_eq!(
+            live(old, "(solder_mask_margin 0.05) (solder_paste_margin 0)"),
+            (Some(0.05), None, None),
+            "{old}"
+        );
+    }
+}
+
+/// KiCad saves a ratio with 10 digits. Sending more would make a refresh see
+/// a change after each reload of the board.
+#[test]
+fn a_live_paste_ratio_has_the_digits_kicad_saves() {
+    let source = format!(
+        "(footprint \"F\" (pad \"1\" smd rect {FULL} (solder_paste_margin_ratio -0.3333333333333333)))"
+    );
+    let pad = super::pad_spec::ipc_pad_definitions(&source)
+        .unwrap()
+        .remove(0);
+    assert_eq!(pad.margins.solder_paste_ratio, Some(-0.3333333333));
 }
