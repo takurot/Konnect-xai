@@ -29,6 +29,25 @@ the footprint. Measured on KiCad 10.0.8.
   `repair_corrupted_footprints`, which as before keeps what the board part has
   and does not report the library's.
 
+## Unreleased: `add_layer` adds inner copper to a board with a stackup (#178)
+
+`add_layer` takes an optional `stackup` object. Before, inner copper on a board that defines a
+stackup was always refused. Calls for other layers and boards do not change.
+
+- `dielectrics` has the three dielectrics from the last copper layer above `B.Cu` down to `B.Cu`,
+  each with `type` (`core` or `prepreg`), `thickness_mm`, `material`, `epsilon_r` and
+  `loss_tangent`. `copper_thickness_mm` has the two new copper layers. All values are required:
+  they come from the fabricator. A missing one is `invalid_argument`, naming it.
+- The dielectric in the gap that the pair splits is replaced. `replaced_dielectric` returns its
+  text. The other entries stay, so from 4 to 6 layers the board gets thicker unless you also
+  change them in Board Setup.
+- `(general (thickness))` becomes the total of the new stackup. `board_thickness_mm` has `old`
+  and `new`.
+- A board whose stackup does not match its layer table, or has an entry without a thickness, is
+  refused. So is a split dielectric with a locked thickness.
+- `stackup` is refused where it would be ignored.
+- Mask, paste and silkscreen layers are still refused on a board with a stackup.
+
 ## Unreleased: edit many tracks and vias in one transaction (#37)
 
 Two new tools in `pcb_routing`. No existing tool changes.
