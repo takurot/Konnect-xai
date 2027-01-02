@@ -202,8 +202,8 @@ shape, position, rotation, size, round or oval drill, layers, roundrect ratio
 and chamfer only. It has no margin, fabrication property, zone connect or
 offset field, and that is deliberate except for the offset: P2 adds
 `drill_offset: Option<(f64, f64)>`, and `client.rs:4283` sends it as
-`PadStackLayer.offset` instead of the fixed `(0, 0)`. Margins, fabrication
-property and pad `zone_connect` stay off the allowlist
+`PadStackLayer.offset` instead of the fixed `(0, 0)`. P3b adds the margins.
+Fabrication property and pad `zone_connect` stay off the allowlist
 (`library_footprint.rs:434-446`), so live placement keeps refusing them by
 clause name (P3).
 
@@ -529,6 +529,77 @@ their own worktree. Sizes count production and test lines together.
   - `get_footprint_info include_pads` reports the new clauses.
     `get_component_pads` does not: its live and file answers have one shape,
     and the live API cannot fill them.
+
+### P3b. Pad margins on an open board ([#312](https://github.com/takurot/Konnect-xai/issues/312))
+
+- **Scope.** `place_component`, `place_component_array`, `duplicate_component`,
+  `add_mounting_hole`, `update_pcb_from_schematic`, `update_footprints_from_library` and
+  `repair_corrupted_footprints` send `solder_mask_margin`,
+  `solder_paste_margin` and `solder_paste_margin_ratio` of a pad, and read them
+  back after the commit.
+- **Out of scope.** A margin on the footprint itself, `property`,
+  `zone_connect` and every other refused clause: they keep their named refusal.
+  Repair never checked clauses on the footprint itself, and still does not.
+  `get_component_pads` keeps its answer.
+- **Measured on a live KiCad 10.0.8** (a probe pad per case through
+  `CreateItems`, `UpdateItems`, a save, a reload and KiCad's own flip).
+
+  | Sent | KiCad |
+  |---|---|
+  | Each of the three alone, and all together | Kept in the readback, the save and after a reload |
+  | Zero, each of the three | Kept as zero, and saved as `(… 0)` |
+  | No message, or a message with no value | No message in the readback, and no clause in the save |
+  | The mask and paste modes | Always read back as unknown |
+  | Only one of two fields of the paste message | The other stays absent |
+  | Negative margins, ratio -1/3 and 1000 | Kept. The save writes 10 digits of the ratio |
+  | `front_outer_layers` only, or different values for front and back | The live pad keeps them as sent. The save writes the front value, and a reload gives it to both sides |
+  | `back_outer_layers` only | The save loses it |
+  | The same ratio with more than 10 digits | Kept until a reload, then the 10 saved digits |
+  | `UpdateItems` with a pad that no longer has a margin | The margin is removed |
+  | KiCad's flip | Values stay, on both sides |
+
+- **Design.**
+  - `IpcPadDefinition.margins: IpcPadMargins` holds three `Option`s, so absent
+    is not zero. The builder sends the same values for front and back, as KiCad
+    holds a pad it loaded from a file. A pad without a margin has no outer
+    layer message. Otherwise a later refresh would always plan a change.
+  - A zero margin in a footprint older than format 20240202 is sent as absent,
+    because KiCad reads it so. A footprint without a `version` counts as older.
+    `ipc_pad_definitions` decides this, since it has the footprint. The
+    constant is the one authoring uses.
+  - The paste ratio is sent with the 10 digits KiCad saves, so that a reload
+    does not make a refresh plan a change.
+  - The readback of pad offsets becomes one readback of pad offsets and
+    margins, `FootprintPads`. It matches pads by number and position, per
+    footprint KIID or reference. It is skipped only for a created footprint with
+    neither. One that has a KIID replaces a part on the board and may have to
+    remove a margin, so it is always checked. Front and back are both compared,
+    and a pad without a margin in a checked footprint must read back without
+    one. A difference is `ipc_outcome_unknown`, `retry_safe: false`, naming the
+    pad and the clause.
+  - Repair takes the library's margins, as it takes the pad's size and shape. A
+    board placed by the version that caused #244 may lack them, and repair
+    cannot tell that from a margin removed by hand. It rebuilds a part on the
+    back with the refresh's mirroring. The review found that it put such a part
+    on the front layers, and a live KiCad confirmed it.
+- **Red first.** The payload of each clause alone, of zero and of absent, on
+  both sides; the old-format zero; placement, array, sync, refresh (front and
+  back, and a second refresh that is a no-op) and repair succeed; a readback
+  that drops a margin, turns absent into zero or changes only the back side is
+  uncertain and is not repeated.
+- **Acceptance.** An ignored live test places, saves and refreshes pads with
+  each clause, zero and absent. `property`, `zone_connect` and a footprint-level
+  margin (repair aside) are still refused before any write.
+- **Live result.** `pad_margins_survive_live_placement_a_save_and_a_refresh`
+  passes on KiCad 10.0.8. Driven by hand on the same KiCad: schematic sync (then
+  `noop`, and a value change that updates a part at 37 degrees),
+  `duplicate_component`, a refresh of a footprint flipped to the back, and a
+  repair on each side, which gives the pads and drawings of KiCad's own flip.
+  After a reload a refresh plans `pads` for
+  any SMD footprint, with or without margins
+  ([#333](https://github.com/takurot/Konnect-xai/issues/333)). Closed-board
+  placement keeps the zero of an old-format footprint
+  ([#334](https://github.com/takurot/Konnect-xai/issues/334)).
 
 ### P4. Silk outline control and back-side courtyard (S, about 200 lines)
 

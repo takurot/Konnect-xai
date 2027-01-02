@@ -1420,3 +1420,147 @@ fn bulk_track_and_via_edits_are_one_step_in_kicad() {
     }
     assert_eq!(std::fs::read(&board).unwrap(), before_file);
 }
+
+/// Issue #312: each pad margin through live placement, a KiCad save and a
+/// library refresh. Zero, absent and each clause alone must stay apart.
+/// `KONNECT_LIVE_KICAD_BOARD` is the open board; the test writes its library
+/// and library table next to it.
+#[test]
+#[ignore = "requires a running KiCad GUI, API socket, and a disposable open board"]
+fn pad_margins_survive_live_placement_a_save_and_a_refresh() {
+    let board = std::env::var("KONNECT_LIVE_KICAD_BOARD")
+        .expect("KONNECT_LIVE_KICAD_BOARD must name the disposable open board");
+    let socket = std::env::var("KICAD_API_SOCKET").expect("KICAD_API_SOCKET is required");
+    let project = std::path::Path::new(&board).parent().unwrap();
+    let library = project.join("Live.pretty");
+    std::fs::create_dir_all(&library).unwrap();
+    std::fs::write(
+        project.join("fp-lib-table"),
+        r#"(fp_lib_table (version 7)
+  (lib (name "Live") (type "KiCad") (uri "${KIPRJMOD}/Live.pretty") (options "") (descr "")))
+"#,
+    )
+    .unwrap();
+    let write_library = |format: &str, pads: &[&str]| {
+        let pads: String = pads
+            .iter()
+            .enumerate()
+            .map(|(index, clauses)| {
+                format!(
+                    "  (pad \"{}\" smd rect (at {} 0) (size 1 1) (layers \"F.Cu\" \"F.Mask\" \"F.Paste\") {clauses})\n",
+                    index + 1,
+                    index * 3
+                )
+            })
+            .collect();
+        std::fs::write(
+            library.join("Margins.kicad_mod"),
+            format!(
+                "(footprint \"Margins\" (version {format}) (generator \"konnect\") (layer \"F.Cu\") (attr smd)\n\
+                 \x20 (property \"Reference\" \"REF**\" (at 0 -2 0) (layer \"F.SilkS\") (effects (font (size 1 1) (thickness 0.15))))\n\
+                 \x20 (property \"Value\" \"Margins\" (at 0 2 0) (layer \"F.Fab\") (effects (font (size 1 1) (thickness 0.15))))\n{pads})\n"
+            ),
+        )
+        .unwrap();
+    };
+    let clauses = [
+        "",
+        "(solder_mask_margin 0.05)",
+        "(solder_paste_margin -0.03)",
+        "(solder_paste_margin_ratio -0.3333333333333333)",
+        "(solder_mask_margin 0)",
+        "(solder_paste_margin 0)",
+        "(solder_paste_margin_ratio 0)",
+        "(solder_mask_margin 0.05) (solder_paste_margin 0) (solder_paste_margin_ratio -0.1)",
+    ];
+    let saved_margins = |reference: &str| -> Vec<[Option<f64>; 3]> {
+        KiCadIpcClient::new(&socket)
+            .save_board()
+            .expect("failed to save board");
+        let tree = parse_sexp(&std::fs::read_to_string(&board).unwrap()).unwrap();
+        footprint(&tree, reference)
+            .find_all("pad")
+            .into_iter()
+            .map(|pad| {
+                [
+                    "solder_mask_margin",
+                    "solder_paste_margin",
+                    "solder_paste_margin_ratio",
+                ]
+                .map(|clause| pad.find(clause).and_then(|node| node.get_f64(1)))
+            })
+            .collect()
+    };
+    let body = |result: Value| -> Value {
+        serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+    let mut mcp = McpProcess::spawn(&socket);
+    for toolset in ["pcb_components", "library"] {
+        mcp.tool("load_toolset", json!({"name": toolset}));
+    }
+
+    write_library("20260206", &clauses);
+    let placed = body(mcp.tool(
+        "place_component",
+        json!({"board": board, "footprint": "Live:Margins", "reference": "J931", "x": 42.0, "y": 67.0, "rotation": 30.0}),
+    ));
+    assert_eq!(placed["source"], "ipc", "{placed}");
+    assert_eq!(
+        saved_margins("J931"),
+        [
+            [None, None, None],
+            [Some(0.05), None, None],
+            [None, Some(-0.03), None],
+            [None, None, Some(-0.3333333333)],
+            [Some(0.0), None, None],
+            [None, Some(0.0), None],
+            [None, None, Some(0.0)],
+            [Some(0.05), Some(0.0), Some(-0.1)],
+        ]
+    );
+
+    let refresh = |mcp: &mut McpProcess| {
+        let plan = body(mcp.tool(
+            "update_footprints_from_library",
+            json!({"board": board, "references": ["J931"]}),
+        ));
+        if plan["status"] == "noop" {
+            return plan;
+        }
+        assert_eq!(plan["status"], "ready", "{plan}");
+        body(mcp.tool(
+            "update_footprints_from_library",
+            json!({"board": board, "references": ["J931"], "dry_run": false,
+                "expected_plan_revision": plan["plan_revision"]}),
+        ))
+    };
+    refresh(&mut mcp);
+    let again = refresh(&mut mcp);
+    assert_eq!(again["status"], "noop", "a refresh must settle: {again}");
+
+    // Every margin gives way to its neighbour's, and the last to none.
+    let mut moved = clauses;
+    moved.rotate_left(1);
+    write_library("20260206", &moved);
+    let refreshed = refresh(&mut mcp);
+    assert_eq!(refreshed["status"], "applied", "{refreshed}");
+    let margins = saved_margins("J931");
+    assert_eq!(margins[0], [Some(0.05), None, None]);
+    assert_eq!(margins[3], [Some(0.0), None, None]);
+    assert_eq!(margins[7], [None, None, None]);
+
+    // KiCad reads zero in this older format as no override.
+    write_library(
+        "20240108",
+        &["(solder_mask_margin 0)", "(solder_mask_margin 0.05)"],
+    );
+    let placed = body(mcp.tool(
+        "place_component",
+        json!({"board": board, "footprint": "Live:Margins", "reference": "J932", "x": 42.0, "y": 77.0}),
+    ));
+    assert_eq!(placed["source"], "ipc", "{placed}");
+    assert_eq!(
+        saved_margins("J932"),
+        [[None, None, None], [Some(0.05), None, None]]
+    );
+}

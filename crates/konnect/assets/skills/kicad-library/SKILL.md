@@ -319,8 +319,8 @@ Each pad may also set:
 - `layers` using only canonical pad layers: `F.Cu`, `B.Cu`, `F.Paste`, `B.Paste`,
   `F.Mask`, `B.Mask`, `*.Cu`, and `*.Mask`.
 
-KiCad's live API cannot carry `fab_property`, the margins or `zone_connect`, so
-placing such a footprint on an open board is refused. Close the PCB editor and
+KiCad's live API cannot carry `fab_property` or `zone_connect`, so placing such a
+footprint on an open board is refused. Close the PCB editor and
 place it then.
 
 ```text

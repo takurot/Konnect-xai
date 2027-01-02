@@ -536,7 +536,7 @@ pub(crate) async fn handle_update_pcb_from_schematic(
             let presentation = konnect_ipc::FootprintPresentation::from_items(creates.iter().chain(updates.iter()))?;
             let symbol_paths = FootprintSymbolPaths::prepare(&creates, &updates)?;
             let chamfers = konnect_ipc::FootprintChamfers::from_items(creates.iter().chain(updates.iter()))?;
-            let offsets = konnect_ipc::FootprintPadOffsets::from_items(creates.iter().chain(updates.iter()))?;
+            let pads = konnect_ipc::FootprintPads::from_items(creates.iter().chain(updates.iter()))?;
             let native_expected = native_assembly_expectations(&plan);
             // Create/UpdateItems validate command and per-item acknowledgements.
             // KiCad exposes the changes through GetItems only after EndCommit.
@@ -551,7 +551,7 @@ pub(crate) async fn handle_update_pcb_from_schematic(
                 )?;
                 symbol_paths.verify_items(&items)?;
                 chamfers.verify(&items).context("footprint chamfer readback")?;
-                offsets.verify(&items).context("footprint pad offset readback")?;
+                pads.verify(&items).context("footprint pad readback")?;
                 presentation.verify(&items).context("footprint presentation readback")?;
                 verify_board_matches_what_was_sent(&items, &expected, &native_expected)
             })()
@@ -4672,6 +4672,7 @@ mod tests {
                 drill_y: None,
                 drill_oval: false,
                 drill_offset: None,
+                margins: Default::default(),
                 layers: vec!["F.Cu".to_string()],
                 roundrect_ratio: 0.0,
                 chamfer_ratio: 0.0,
@@ -4962,6 +4963,7 @@ mod tests {
                 drill_y: None,
                 drill_oval: false,
                 drill_offset: None,
+                margins: Default::default(),
                 layers: vec!["F.Cu".to_string()],
                 roundrect_ratio: 0.0,
                 chamfer_ratio: 0.0,
@@ -6644,6 +6646,8 @@ mod tests {
         WrongBom,
         WrongPosition,
         WrongAssemblyAfterCommit,
+        /// What was sent with each pad's mask and paste margins gone.
+        WithoutPadMargins,
         InvalidAfterCommit(InvalidFootprintReadback),
     }
 
@@ -7127,6 +7131,26 @@ mod tests {
                 *flag = !*flag;
                 konnect_ipc::builders::pack_any(&footprint, "kiapi.board.types.FootprintInstance")
             }
+            Readback::WithoutPadMargins => {
+                let mut footprint =
+                    konnect_ipc::gen::kiapi::board::types::FootprintInstance::decode(
+                        item.value.as_slice(),
+                    )
+                    .expect("a footprint");
+                for child in &mut footprint.definition.as_mut().unwrap().items {
+                    if konnect_ipc::builders::any_is(child, "kiapi.board.types.Pad") {
+                        let mut pad = konnect_ipc::gen::kiapi::board::types::Pad::decode(
+                            child.value.as_slice(),
+                        )
+                        .unwrap();
+                        let stack = pad.pad_stack.as_mut().unwrap();
+                        stack.front_outer_layers = None;
+                        stack.back_outer_layers = None;
+                        *child = konnect_ipc::builders::pack_any(&pad, "kiapi.board.types.Pad");
+                    }
+                }
+                konnect_ipc::builders::pack_any(&footprint, "kiapi.board.types.FootprintInstance")
+            }
             Readback::WithoutDnp => {
                 let mut footprint =
                     konnect_ipc::gen::kiapi::board::types::FootprintInstance::decode(
@@ -7466,6 +7490,57 @@ mod tests {
         assert!(models[0].visible);
     }
 
+    /// The sync sends a library pad's margins. A board that did not keep them
+    /// has changed already, so it is uncertain and not to be repeated.
+    #[tokio::test]
+    async fn a_sync_sends_pad_margins_and_is_uncertain_when_the_board_lost_them() {
+        for (readback, kept) in [
+            (Readback::AsSent, true),
+            (Readback::WithoutPadMargins, false),
+        ] {
+            let served = ServedSync::reading_back(readback).await;
+            let library = served
+                .board
+                .with_file_name("Capacitor_SMD.pretty")
+                .join("C_0603_1608Metric.kicad_mod");
+            let source = std::fs::read_to_string(&library).unwrap();
+            let margined = source.replacen(
+                "(roundrect_rratio 0.25)",
+                "(roundrect_rratio 0.25) (solder_mask_margin 0.05) (solder_paste_margin 0)",
+                1,
+            );
+            assert_ne!(margined, source);
+            std::fs::write(&library, margined).unwrap();
+
+            let plan = served
+                .dry_run(&exported_netlist(&[("C1", STOCK_0603, &["1", "2"])]))
+                .await;
+            assert_eq!(plan["status"], "ready", "{plan:#}");
+            let (_, applied) = served
+                .call(serde_json::json!({
+                    "schematic": served.schematic, "board": served.board, "dry_run": false,
+                    "expected_plan_revision": plan["plan_revision"]
+                }))
+                .await;
+            if kept {
+                assert_eq!(applied["status"], "applied", "{applied:#}");
+                assert_eq!(applied["diagnostics"], serde_json::json!([]), "{applied:#}");
+                continue;
+            }
+            assert_eq!(
+                applied["error"]["kind"], "ipc_outcome_unknown",
+                "{applied:#}"
+            );
+            assert_eq!(applied["error"]["retry_safe"], false, "{applied:#}");
+            let text = applied.to_string();
+            assert!(
+                text.contains("sent solder_mask_margin 0.05, solder_paste_margin 0"),
+                "{text}"
+            );
+            assert_eq!(served.sent_footprints().len(), 1);
+        }
+    }
+
     /// The readback holds the board to the mounting style and model files
     /// that were sent. A board that kept neither, which is what the sync used
     /// to build, is reported. It is not refused: the commit has already been
@@ -7797,9 +7872,6 @@ mod tests {
             "(thermal_bridge_angle 45)",
             "(thermal_bridge_width 0.2)",
             "(clearance 0.2)",
-            "(solder_mask_margin 0.1)",
-            "(solder_paste_margin -0.1)",
-            "(solder_paste_margin_ratio -0.1)",
             "(property pad_prop_heatsink)",
         ] {
             let source = format!(

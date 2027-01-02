@@ -25,9 +25,6 @@ const MAX_CHAMFER_RATIO: f64 = 0.5;
 /// KiCad keeps any paste ratio. At -0.5 no paste is left, and its dialogs show
 /// percent, so the bound is what refuses `-10` meant as -10 %.
 const MAX_PASTE_RATIO: f64 = 1.0;
-/// Footprint format from which KiCad 10.0.8 keeps a zero margin; in an older
-/// file it reads zero as no override.
-const ZERO_MARGIN_FORMAT: f64 = 20240202.0;
 const AUTHORED_LAYERS: &[&str] = &[
     "F.Cu", "B.Cu", "F.Paste", "B.Paste", "F.Mask", "B.Mask", "*.Cu", "*.Mask",
 ];
@@ -459,7 +456,7 @@ impl PadMargins {
         format: Option<f64>,
         at: impl Fn(&str) -> String,
     ) -> Result<(), CallToolResult> {
-        if format.is_some_and(|format| format >= ZERO_MARGIN_FORMAT) {
+        if super::keeps_zero_margins(format) {
             return Ok(());
         }
         let zero = [

@@ -4,7 +4,8 @@
 
 use konnect_ipc::builders::nm_to_mm;
 use konnect_ipc::{
-    IpcChamferCorners, IpcPad, IpcPadDefinition, IpcPadDrill, IpcPadLayerGeometry, IpcVector2,
+    IpcChamferCorners, IpcPad, IpcPadDefinition, IpcPadDrill, IpcPadLayerGeometry, IpcPadMargins,
+    IpcVector2,
 };
 use konnect_sexp::SexpNode;
 
@@ -222,6 +223,36 @@ pub(crate) struct PadMargins {
     pub(crate) solder_mask_nm: Option<i64>,
     pub(crate) solder_paste_nm: Option<i64>,
     pub(crate) solder_paste_ratio: Option<f64>,
+}
+
+impl PadMargins {
+    fn to_ipc(self) -> IpcPadMargins {
+        IpcPadMargins {
+            solder_mask_mm: self.solder_mask_nm.map(nm_to_mm),
+            solder_paste_mm: self.solder_paste_nm.map(nm_to_mm),
+            solder_paste_ratio: self.solder_paste_ratio.map(saved_ratio),
+        }
+    }
+}
+
+/// `ratio` with the 10 digits KiCad saves, so that a reloaded board still has
+/// the value that was sent.
+fn saved_ratio(ratio: f64) -> f64 {
+    format!("{ratio:.9e}").parse().unwrap_or(ratio)
+}
+
+/// Footprint format from which KiCad 10.0.8 keeps a zero margin; in an older
+/// file, or one without a format, it reads zero as no override.
+const ZERO_MARGIN_FORMAT: f64 = 20240202.0;
+
+pub(crate) fn footprint_format(footprint: &SexpNode) -> Option<f64> {
+    footprint
+        .find("version")
+        .and_then(|version| version.get_f64(1))
+}
+
+pub(crate) fn keeps_zero_margins(format: Option<f64>) -> bool {
+    format.is_some_and(|format| format >= ZERO_MARGIN_FORMAT)
 }
 
 /// A pad's `(zone_connect N)` override. The numbers are KiCad's
@@ -517,6 +548,7 @@ impl PadSpec {
                 .and_then(|drill| drill.offset_nm)
                 .filter(|offset| *offset != (0, 0))
                 .map(|(x, y)| (nm_to_mm(x), nm_to_mm(y))),
+            margins: self.margins.to_ipc(),
             layers: self.layers.clone(),
             roundrect_ratio: round_ratio.unwrap_or(0.0),
             chamfer_ratio: chamfer.and_then(|chamfer| chamfer.ratio).unwrap_or(0.0),
@@ -529,15 +561,6 @@ impl PadSpec {
         let modelled = [
             (self.fab_property.is_some(), "property"),
             (self.remove_unused_layers, "remove_unused_layers"),
-            (self.margins.solder_mask_nm.is_some(), "solder_mask_margin"),
-            (
-                self.margins.solder_paste_nm.is_some(),
-                "solder_paste_margin",
-            ),
-            (
-                self.margins.solder_paste_ratio.is_some(),
-                "solder_paste_margin_ratio",
-            ),
             (
                 self.zone_connect != PadZoneConnect::Inherited,
                 "zone_connect",
@@ -564,12 +587,30 @@ impl PadSpec {
 
 /// The typed IPC payload of every pad of a footprint, in file order. The
 /// first pad the typed rebuild cannot carry refuses the whole footprint.
+/// A zero margin KiCad would drop from a footprint of this format is absent.
 pub(crate) fn ipc_pad_definitions(source: &str) -> anyhow::Result<Vec<IpcPadDefinition>> {
-    konnect_sexp::parse_sexp(source)?
+    let footprint = konnect_sexp::parse_sexp(source)?;
+    let keeps_zero = keeps_zero_margins(footprint_format(&footprint));
+    footprint
         .find_all("pad")
         .into_iter()
-        .map(ipc_pad_definition)
+        .map(|node| {
+            let mut pad = ipc_pad_definition(node)?;
+            if !keeps_zero {
+                pad.margins = without_zeros(pad.margins);
+            }
+            Ok(pad)
+        })
         .collect()
+}
+
+fn without_zeros(margins: IpcPadMargins) -> IpcPadMargins {
+    let nonzero = |margin: Option<f64>| margin.filter(|value| *value != 0.0);
+    IpcPadMargins {
+        solder_mask_mm: nonzero(margins.solder_mask_mm),
+        solder_paste_mm: nonzero(margins.solder_paste_mm),
+        solder_paste_ratio: nonzero(margins.solder_paste_ratio),
+    }
 }
 
 /// As [`ipc_pad_definitions`], for one pad, which a refusal names.
@@ -584,7 +625,8 @@ pub(crate) fn ipc_pad_definition(pad: &SexpNode) -> anyhow::Result<IpcPadDefinit
 
 /// A saved pad as `get_footprint_info` reports it; `null` is a clause the pad
 /// does not have. `get_component_pads` takes `geometry` alone: its live answer
-/// has the same keys, and KiCad's API cannot fill the others.
+/// has the same keys, without the fabrication property, which KiCad's API
+/// cannot supply, and without the margins.
 #[derive(Debug, serde::Serialize)]
 pub(crate) struct SavedPad {
     #[serde(flatten)]

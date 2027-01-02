@@ -267,13 +267,7 @@ pub(crate) async fn handle_update_footprints_from_library(
                 .map(|net| (net.name, net.netcode))
                 .collect::<BTreeMap<_, _>>();
             let routed_nets = snapshot_routed_nets(client, document.clone())?;
-            let copper_layer_count = client
-                .get_enabled_layers_in(document.clone())?
-                .copper_layer_count as usize;
-            anyhow::ensure!(
-                (2..=32).contains(&copper_layer_count) && copper_layer_count.is_multiple_of(2),
-                "KiCad returned an unsupported copper layer count {copper_layer_count} for the requested board"
-            );
+            let copper_layer_count = live_copper_layer_count(client, document.clone())?;
             let mut plan = plan_updates(
                 &planning_board_path,
                 &footprint_items,
@@ -330,7 +324,7 @@ pub(crate) async fn handle_update_footprints_from_library(
             let presentation = konnect_ipc::FootprintPresentation::from_items(&plan.prepared_items)?;
             let expected_layers = footprint_layer_states(&plan.prepared_items)?;
             let chamfers = konnect_ipc::FootprintChamfers::from_items(&plan.prepared_items)?;
-            let offsets = konnect_ipc::FootprintPadOffsets::from_items(&plan.prepared_items)?;
+            let pads = konnect_ipc::FootprintPads::from_items(&plan.prepared_items)?;
             // KiCad reads the published footprint while the update is staged.
             // Check the UpdateItems acknowledgement, commit once, then verify the live result.
             client.run_commit("Update footprints from libraries", |client| {
@@ -339,7 +333,7 @@ pub(crate) async fn handle_update_footprints_from_library(
             (|| {
                 let observed = client.get_items_in(document, ObjectType::KotPcbFootprint)?;
                 chamfers.verify(&observed).context("footprint chamfer readback")?;
-                offsets.verify(&observed).context("footprint pad offset readback")?;
+                pads.verify(&observed).context("footprint pad readback")?;
                 verify_footprint_layer_readback(&expected_layers, &observed)?;
                 presentation.verify(&observed).context("footprint presentation readback")
             })()
@@ -1212,18 +1206,7 @@ fn build_updated_instance(
     let is_back = current.layer == kiapi::board::types::BoardLayer::BlBCu as i32;
     let layer = if is_back { "B.Cu" } else { "F.Cu" };
     let (pads, graphics) = if is_back {
-        (
-            library
-                .pads
-                .iter()
-                .map(|item| mirror_pad(item, copper_layer_count))
-                .collect::<Result<Vec<_>>>()?,
-            library
-                .graphics
-                .iter()
-                .map(|item| mirror_graphic(item, copper_layer_count))
-                .collect::<Result<Vec<_>>>()?,
-        )
+        back_side(&library.pads, &library.graphics, copper_layer_count)?
     } else {
         (library.pads.clone(), library.graphics.clone())
     };
@@ -1511,6 +1494,39 @@ fn readable_property_angle(degrees: f64) -> f64 {
         angle -= 180.0;
     }
     angle
+}
+
+pub(crate) fn live_copper_layer_count(
+    client: &konnect_ipc::KiCadIpcClient,
+    document: kiapi::common::types::DocumentSpecifier,
+) -> Result<usize> {
+    let count = client.get_enabled_layers_in(document)?.copper_layer_count as usize;
+    anyhow::ensure!(
+        (2..=32).contains(&count) && count.is_multiple_of(2),
+        "KiCad returned an unsupported copper layer count {count} for the requested board"
+    );
+    Ok(count)
+}
+
+/// A footprint's library pads and drawings as they lie on the back of the
+/// board.
+pub(crate) fn back_side(
+    pads: &[konnect_ipc::IpcPadDefinition],
+    graphics: &[konnect_ipc::IpcGraphicDefinition],
+    copper_layer_count: usize,
+) -> Result<(
+    Vec<konnect_ipc::IpcPadDefinition>,
+    Vec<konnect_ipc::IpcGraphicDefinition>,
+)> {
+    Ok((
+        pads.iter()
+            .map(|pad| mirror_pad(pad, copper_layer_count))
+            .collect::<Result<_>>()?,
+        graphics
+            .iter()
+            .map(|graphic| mirror_graphic(graphic, copper_layer_count))
+            .collect::<Result<_>>()?,
+    ))
 }
 
 fn mirror_pad(
@@ -3826,15 +3842,12 @@ mod tests {
         let error = parse_library_footprint("Test:Socket", &unsupported_stroke).unwrap_err();
         assert!(error.to_string().contains("stroke type"), "{error:#}");
 
-        let solder_margin = LIBRARY_FOOTPRINT.replace(
+        let zone_connection = LIBRARY_FOOTPRINT.replace(
             "(roundrect_rratio 0.2))",
-            "(roundrect_rratio 0.2) (solder_mask_margin 0.05))",
+            "(roundrect_rratio 0.2) (solder_mask_margin 0.05) (zone_connect 2))",
         );
-        let error = parse_library_footprint("Test:Socket", &solder_margin).unwrap_err();
-        assert!(
-            error.to_string().contains("solder_mask_margin"),
-            "{error:#}"
-        );
+        let error = parse_library_footprint("Test:Socket", &zone_connection).unwrap_err();
+        assert!(error.to_string().contains("'zone_connect'"), "{error:#}");
     }
 
     #[test]
@@ -4702,6 +4715,8 @@ mod tests {
     enum ChamferReadback {
         Faithful,
         DropCorners,
+        DropMargins,
+        KeepOldMargins,
         Missing,
         Unreadable,
         Unavailable,
@@ -4726,6 +4741,33 @@ mod tests {
         fail_update: bool,
     ) -> PlannerMock {
         spawn_planner_mock_readback(board, footprint, fail_update, ChamferReadback::Faithful)
+    }
+
+    /// `footprint` with pad 4's mask margin set or, for `None`, all its
+    /// margins gone.
+    fn with_pad_4_margin(footprint: &prost_types::Any, mask_nm: Option<i64>) -> prost_types::Any {
+        let mut instance =
+            kiapi::board::types::FootprintInstance::decode(footprint.value.as_slice()).unwrap();
+        for child in &mut instance.definition.as_mut().unwrap().items {
+            if !builders::any_is(child, "kiapi.board.types.Pad") {
+                continue;
+            }
+            let mut pad = kiapi::board::types::Pad::decode(child.value.as_slice()).unwrap();
+            if pad.number != "4" {
+                continue;
+            }
+            let outer = mask_nm.map(|value_nm| kiapi::board::types::PadStackOuterLayer {
+                solder_mask_settings: Some(kiapi::board::types::SolderMaskOverrides {
+                    solder_mask_margin: Some(kiapi::common::types::Distance { value_nm }),
+                }),
+                ..Default::default()
+            });
+            let stack = pad.pad_stack.as_mut().unwrap();
+            stack.front_outer_layers = outer;
+            stack.back_outer_layers = outer;
+            *child = builders::pack_any(&pad, "kiapi.board.types.Pad");
+        }
+        builders::pack_any(&instance, "kiapi.board.types.FootprintInstance")
     }
 
     fn spawn_planner_mock_readback(
@@ -4988,6 +5030,15 @@ mod tests {
                         .push(update.items.len());
                     if !fail_update {
                         let mut staged = update.items[0].clone();
+                        match readback {
+                            ChamferReadback::DropMargins => {
+                                staged = with_pad_4_margin(&staged, None);
+                            }
+                            ChamferReadback::KeepOldMargins => {
+                                staged = with_pad_4_margin(&staged, Some(200_000));
+                            }
+                            _ => {}
+                        }
                         if matches!(
                             readback,
                             ChamferReadback::DropCorners | ChamferReadback::Unreadable
@@ -5351,6 +5402,79 @@ mod tests {
                 capture.commit_actions,
                 vec![kiapi::common::commands::CommitAction::CmaCommit]
             );
+        }
+    }
+
+    /// Front and back: margins arrive, a second refresh plans nothing, and a
+    /// board that lost one, or kept one the library no longer has, is uncertain.
+    #[tokio::test]
+    async fn refresh_carries_pad_margins_and_reads_them_back() {
+        use kiapi::board::types::BoardLayer;
+        for (behavior, clauses, difference) in [
+            (
+                ChamferReadback::Faithful,
+                "(solder_mask_margin 0.05) (solder_paste_margin_ratio 0)",
+                None,
+            ),
+            (
+                ChamferReadback::DropMargins,
+                "(solder_mask_margin 0.05) (solder_paste_margin_ratio 0)",
+                Some("sent solder_mask_margin 0.05, solder_paste_margin_ratio 0, read no margins"),
+            ),
+            (
+                ChamferReadback::KeepOldMargins,
+                "",
+                Some("sent no margins, read solder_mask_margin 0.2"),
+            ),
+        ] {
+            for layer in [BoardLayer::BlFCu, BoardLayer::BlBCu] {
+                let (temp, board, items) = plan_fixture();
+                let source = KICAD_LIBRARY_FOOTPRINT;
+                let end = source.rfind(')').unwrap();
+                let source = format!(
+                    "{} (pad \"4\" smd rect (at 1 2 30) (size 2 1) (layers \"F.Cu\" \"F.Mask\" \"F.Paste\") {clauses}){}",
+                    &source[..end],
+                    &source[end..]
+                );
+                std::fs::write(temp.path().join("Test.pretty/Socket.kicad_mod"), source).unwrap();
+                let mut instance =
+                    kiapi::board::types::FootprintInstance::decode(items[2].value.as_slice())
+                        .unwrap();
+                instance.layer = layer as i32;
+                let item = builders::pack_any(&instance, "kiapi.board.types.FootprintInstance");
+                let mock = spawn_planner_mock_readback(&board, item, false, behavior);
+                let context = test_context(&mock.url);
+                let plan = result_json(
+                    &handle_update_footprints_from_library(&json!({"board": board}), &context)
+                        .await
+                        .unwrap(),
+                );
+                assert_eq!(plan["status"], "ready", "{plan}");
+                let applied = handle_update_footprints_from_library(
+                    &json!({
+                        "board": board, "dry_run": false,
+                        "expected_plan_revision": plan["plan_revision"],
+                    }),
+                    &context,
+                )
+                .await
+                .unwrap();
+                let body = result_json(&applied);
+                let Some(difference) = difference else {
+                    assert_eq!(body["status"], "applied", "{body}");
+                    let again = result_json(
+                        &handle_update_footprints_from_library(&json!({"board": board}), &context)
+                            .await
+                            .unwrap(),
+                    );
+                    assert_eq!(again["status"], "noop", "{again}");
+                    continue;
+                };
+                assert_eq!(body["error"]["kind"], "ipc_outcome_unknown", "{body}");
+                assert_eq!(body["error"]["retry_safe"], false, "{body}");
+                assert!(body.to_string().contains(difference), "{body}");
+                assert_eq!(mock.capture.lock().unwrap().update_batches, vec![1]);
+            }
         }
     }
 

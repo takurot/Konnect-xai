@@ -3,6 +3,32 @@
 Konnect's tool schemas are public API. This file records intentional argument
 removals and the supported replacement workflow.
 
+## Unreleased: pad solder margins on an open board (#312)
+
+`place_component`, `place_component_array`, `duplicate_component`,
+`add_mounting_hole`, `update_pcb_from_schematic`,
+`update_footprints_from_library` and `repair_corrupted_footprints` carry a
+library pad's `solder_mask_margin`, `solder_paste_margin` and
+`solder_paste_margin_ratio` to the board open in KiCad. Before, they refused
+the footprint. Measured on KiCad 10.0.8.
+
+- A zero margin stays an override, and a pad without one follows the footprint
+  and the board. In a library file older than format 20240202 zero means no
+  override, as in KiCad.
+- The margins and drill offsets are read back after the commit. A difference is
+  `ipc_outcome_unknown` with `retry_safe: false`, naming the pad and the clause.
+- A refresh or a repair gives the pad the library's margins, as it does its size
+  and shape. A margin set by hand on that pad is replaced, or removed when the
+  library has none.
+- `repair_corrupted_footprints` mirrors the library for a part on the back of the
+  board. Before, it put that part's pads and drawings on the front layers, and
+  refused a pad with a drill offset. A corrupted part whose reference another
+  part on the board has is now refused as `ambiguous_reference`.
+- `property`, `zone_connect` and the other pad clauses the live path cannot carry
+  are still refused by name. So is a margin on the footprint itself, except in
+  `repair_corrupted_footprints`, which as before keeps what the board part has
+  and does not report the library's.
+
 ## Unreleased: `add_layer` adds inner copper to a board with a stackup (#178)
 
 `add_layer` takes an optional `stackup` object. Before, inner copper on a board that defines a
@@ -389,11 +415,10 @@ Changed results:
   rectangle.
 - `get_footprint_info include_pads` adds `fab_property`, `solder_mask_margin`,
   `solder_paste_margin` and `solder_paste_ratio` to each pad, `null` where the
-  pad has none. `get_component_pads` does not, because KiCad's API cannot
-  supply them for an open board.
+  pad has none. `get_component_pads` does not report them.
 - A live placement, sync or repair refused over a pad now names the pad:
-  `pad '39': pad clause 'property' is not supported …`. Fabrication properties,
-  margins and `zone_connect` are still refused live. Close the PCB editor and
+  `pad '39': pad clause 'property' is not supported …`. Fabrication properties
+  and `zone_connect` are still refused live. Close the PCB editor and
   place from the file to keep them.
 
 ## Unreleased: oval drills and drill offsets, written and placed live (#30)
@@ -437,7 +462,7 @@ enclosed as if it lay flat.
 Live placement (`place_component`, `duplicate_component`, `place_array`,
 `update_footprints_from_library`, `update_pcb_from_schematic`) and
 `repair_corrupted_footprints` carry a drill offset. Before, they refused the
-pad; repair still does for a part on the back side.
+pad.
 
 Placement, refresh, sync and repair read the offsets back; one that differs is
 `ipc_outcome_unknown` with `retry_safe: false`, naming the footprint, its KIID
@@ -499,8 +524,7 @@ text KiCad does not write, except where noted:
 - `repair_corrupted_footprints` reports `library_pad_parse_failed` naming the
   clause, and leaves that footprint alone, when a library pad carries a clause
   the typed rebuild cannot carry: `property` (fabrication property),
-  `zone_connect`, mask or paste margins, `clearance`, or
-  another unsupported clause. KiCad writes these. Before, the repair rebuilt
+  `zone_connect`, `clearance`, or another unsupported clause. KiCad writes these. Before, the repair rebuilt
   the pad without the clause, so the repaired pad lost it.
 - `get_component_pads` (saved-board fallback) and `get_footprint_info` with
   `include_pads` refuse a pad that the model refuses, with

@@ -9,9 +9,9 @@ use konnect_schematic_editor::types::fmt_f64;
 use konnect_sexp::writer::{apply_edits, find_balanced_block, SexpEdit};
 
 use crate::tools::pad_spec::{
-    chamfer_arg, dimension_arg, fab_property_arg, length_arg, paste_ratio_arg, read_drill,
-    round_ratio_arg, Chamfer, Drill, DrillArg, Hole, OffsetArg, PadFabProperty, PadMargins,
-    PadSpec, PadZoneConnect, AUTHORED_SHAPES, PAD_CHILD_ORDER,
+    chamfer_arg, dimension_arg, fab_property_arg, footprint_format, length_arg, paste_ratio_arg,
+    read_drill, round_ratio_arg, Chamfer, Drill, DrillArg, Hole, OffsetArg, PadFabProperty,
+    PadMargins, PadSpec, PadZoneConnect, AUTHORED_SHAPES, PAD_CHILD_ORDER,
 };
 
 pub(super) fn set_pad_zone_connect(
@@ -281,11 +281,8 @@ impl PadPatch {
         &self,
         footprint: &konnect_sexp::SexpNode,
     ) -> Result<(), CallToolResult> {
-        let format = footprint
-            .find("version")
-            .and_then(|version| version.get_f64(1));
         self.margins()
-            .refuse_dropped_zero(format, |field| field.to_string())
+            .refuse_dropped_zero(footprint_format(footprint), |field| field.to_string())
     }
 
     /// The margins the patch sets; one it removes or leaves alone is `None`.

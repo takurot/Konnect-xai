@@ -1923,9 +1923,8 @@ mod refusal_tests {
             "pad shape 'trapezoid' is not supported",
         );
         assert_refused(pad("smd"), "missing its shape");
-        assert_refused(
-            pad("smd rect (at 0 0) (size 1 1) (layers \"F.Cu\") (solder_mask_margin 0.1)"),
-            "pad clause 'solder_mask_margin' is not supported",
+        assert!(
+            pad("smd rect (at 0 0) (size 1 1) (layers \"F.Cu\") (solder_mask_margin 0.1)").is_ok()
         );
     }
 

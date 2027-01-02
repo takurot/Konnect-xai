@@ -4320,10 +4320,13 @@ impl KiCadIpcClient {
                         })
                     })
                     .transpose()?;
+                let outer = pad_outer_layer(&pad.margins)?;
                 let stack = kiapi::board::types::PadStack {
                     r#type: kiapi::board::types::PadStackType::PstNormal as i32,
                     layers,
                     drill,
+                    front_outer_layers: outer,
+                    back_outer_layers: outer,
                     unconnected_layer_removal: kiapi::board::types::UnconnectedLayerRemoval::UlrKeep
                         as i32,
                     copper_layers: vec![copper],
@@ -4476,10 +4479,10 @@ impl KiCadIpcClient {
         )?;
         let presentation = crate::FootprintPresentation::from_items([&item])?;
         let chamfers = crate::FootprintChamfers::from_items([&item])?;
-        let offsets = crate::FootprintPadOffsets::from_items([&item])?;
+        let pads = crate::FootprintPads::from_items([&item])?;
         self.create_items_in(document.clone(), vec![item])?;
         self.verify_footprint_chamfers_in(document.clone(), &chamfers)?;
-        self.verify_footprint_pad_offsets_in(document.clone(), &offsets)?;
+        self.verify_footprint_pads_in(document.clone(), &pads)?;
         self.verify_footprint_presentation_in(document.clone(), &presentation)?;
         let footprints = self.list_footprints_in(document)?;
         footprints
@@ -4521,10 +4524,10 @@ impl KiCadIpcClient {
         })
     }
 
-    pub fn verify_footprint_pad_offsets_in(
+    pub fn verify_footprint_pads_in(
         &self,
         document: kiapi::common::types::DocumentSpecifier,
-        expected: &crate::FootprintPadOffsets,
+        expected: &crate::FootprintPads,
     ) -> Result<()> {
         if expected.is_empty() {
             return Ok(());
@@ -4536,7 +4539,7 @@ impl KiCadIpcClient {
         .and_then(|items| expected.verify(&items))
         .map_err(|error| {
             anyhow::Error::new(IpcOutcomeUnknown {
-                command: "footprint pad offset readback".into(),
+                command: "footprint pad readback".into(),
                 reason: format!(
                     "{error:#}. A write already occurred; inspect the live board before retrying"
                 ),
@@ -5004,6 +5007,44 @@ fn readable_text_angle(deg: f64) -> f64 {
         angle -= 180.0;
     }
     angle
+}
+
+/// A pad's margins for one side. KiCad holds the same ones on both sides of a
+/// pad it loads from a file, and nothing where the pad has no override.
+fn pad_outer_layer(
+    margins: &IpcPadMargins,
+) -> Result<Option<kiapi::board::types::PadStackOuterLayer>> {
+    let solder_mask_settings = margins
+        .solder_mask_mm
+        .map(|mask| -> Result<_> {
+            Ok(kiapi::board::types::SolderMaskOverrides {
+                solder_mask_margin: Some(crate::builders::distance(mask)?),
+            })
+        })
+        .transpose()?;
+    let solder_paste_settings = (margins.solder_paste_mm.is_some()
+        || margins.solder_paste_ratio.is_some())
+    .then(|| -> Result<_> {
+        Ok(kiapi::board::types::SolderPasteOverrides {
+            solder_paste_margin: margins
+                .solder_paste_mm
+                .map(crate::builders::distance)
+                .transpose()?,
+            solder_paste_margin_ratio: margins
+                .solder_paste_ratio
+                .map(|value| kiapi::common::types::Ratio { value }),
+        })
+    })
+    .transpose()?;
+    Ok(
+        (solder_mask_settings.is_some() || solder_paste_settings.is_some()).then(|| {
+            kiapi::board::types::PadStackOuterLayer {
+                solder_mask_settings,
+                solder_paste_settings,
+                ..Default::default()
+            }
+        }),
+    )
 }
 
 /// Transform one footprint-local graphic into an absolute-board-space child
@@ -6760,6 +6801,7 @@ mod footprint_graphics_tests {
             drill_y: None,
             drill_oval: false,
             drill_offset: None,
+            margins: Default::default(),
             roundrect_ratio: 0.0,
             chamfer_ratio: 0.0,
             chamfered_corners: None,
@@ -6911,6 +6953,7 @@ mod footprint_graphics_tests {
             drill_y: None,
             drill_oval: false,
             drill_offset: None,
+            margins: Default::default(),
             roundrect_ratio: 0.0,
             chamfer_ratio: 0.0,
             chamfered_corners: None,
@@ -7533,6 +7576,7 @@ mod issue14_shape_tests {
             drill_y: None,
             drill_oval: false,
             drill_offset: None,
+            margins: Default::default(),
             layers: vec!["F.Cu".into()],
             roundrect_ratio: 0.0,
             chamfer_ratio: 0.0,
