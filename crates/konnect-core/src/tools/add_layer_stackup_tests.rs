@@ -427,3 +427,16 @@ async fn a_setting_between_two_entries_is_not_repeated() {
     let written = std::fs::read_to_string(&path).unwrap();
     assert_eq!(written.matches(finish).count(), 1);
 }
+
+#[tokio::test]
+async fn a_board_thicker_than_kicad_can_store_is_refused() {
+    let (_dir, path) = board_with(TWO_LAYER);
+    let mut call = request();
+    for index in 0..3 {
+        call["stackup"]["dielectrics"][index]["thickness_mm"] = json!(1000);
+    }
+    let result = add(&path, call).await;
+    assert!(result.is_error);
+    assert!(body(&result).to_string().contains("mm thick"));
+    assert!(std::fs::read_to_string(&path).unwrap() == TWO_LAYER);
+}
