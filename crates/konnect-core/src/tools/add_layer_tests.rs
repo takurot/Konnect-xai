@@ -11,14 +11,14 @@ const KICAD10_BOARD: &str = "(kicad_pcb\n\t(version 20260206)\n\t(layers\n\t\t(0
 
 const LEGACY_FOUR_LAYER: &str = "(kicad_pcb\n  (version 20221018)\n  (layers\n    (0 \"F.Cu\" signal)\n    (1 \"In1.Cu\" signal)\n    (2 \"In2.Cu\" signal)\n    (31 \"B.Cu\" signal)\n    (39 \"F.Mask\" user)\n    (44 \"Edge.Cuts\" user)\n  )\n)\n";
 
-fn board_with(content: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+pub(super) fn board_with(content: &str) -> (tempfile::TempDir, std::path::PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("board.kicad_pcb");
     std::fs::write(&path, content).unwrap();
     (dir, path)
 }
 
-async fn add(path: &Path, args: serde_json::Value) -> CallToolResult {
+pub(super) async fn add(path: &Path, args: serde_json::Value) -> CallToolResult {
     let mut call = args;
     call["board"] = json!(path);
     handle_add_layer(&call, &ctx_talking_to(String::new()))
@@ -26,14 +26,14 @@ async fn add(path: &Path, args: serde_json::Value) -> CallToolResult {
         .unwrap()
 }
 
-fn body(result: &CallToolResult) -> serde_json::Value {
+pub(super) fn body(result: &CallToolResult) -> serde_json::Value {
     let crate::mcp::protocol::ToolContent::Text { text } = &result.content[0] else {
         panic!("text response required");
     };
     serde_json::from_str(text).unwrap_or_else(|_| json!(text))
 }
 
-fn table(path: &Path) -> Vec<(i32, String, String)> {
+pub(super) fn table(path: &Path) -> Vec<(i32, String, String)> {
     let tree = parse_sexp(&std::fs::read_to_string(path).unwrap()).unwrap();
     konnect_sexp::layers::layers(&tree)
         .into_iter()
@@ -245,9 +245,9 @@ fn a_table_that_does_not_read_back_as_planned_is_refused() {
         "\t\t(25 \"Edge.Cuts\" user)\n",
         "\t\t(25 \"Edge.Cuts\" user)\n\t\t(4 \"In1.Cu\" signal)\n",
     );
-    assert!(layer_table_reads_back(KICAD10_BOARD, &planned).is_ok());
-    assert!(layer_table_reads_back(&misplaced, &planned).is_err());
-    assert!(layer_table_reads_back("(kicad_pcb (layers", &planned).is_err());
+    assert!(edit_reads_back(KICAD10_BOARD, &planned, None).is_ok());
+    assert!(edit_reads_back(&misplaced, &planned, None).is_err());
+    assert!(edit_reads_back("(kicad_pcb (layers", &planned, None).is_err());
     let four = board_with_inner(2);
     let after_back = four.replace(
         "\t\t(4 \"In1.Cu\" signal)\n\t\t(6 \"In2.Cu\" signal)\n\t\t(2 \"B.Cu\" signal)\n",
@@ -255,7 +255,7 @@ fn a_table_that_does_not_read_back_as_planned_is_refused() {
     );
     assert_ne!(after_back, four);
     let planned_four = konnect_sexp::layers::layers(&parse_sexp(&four).unwrap());
-    assert!(layer_table_reads_back(&after_back, &planned_four).is_err());
+    assert!(edit_reads_back(&after_back, &planned_four, None).is_err());
 }
 
 #[tokio::test]

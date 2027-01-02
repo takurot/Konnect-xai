@@ -1,5 +1,6 @@
 //! Tool trait definitions, ToolContext, and all toolset modules.
 
+mod add_layer_stackup;
 pub mod blocking_work;
 #[cfg(test)]
 mod board_extents_tests;
