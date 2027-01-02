@@ -24,8 +24,10 @@ the footprint. Measured on KiCad 10.0.8.
   board. Before, it put that part's pads and drawings on the front layers, and
   refused a pad with a drill offset. A corrupted part whose reference another
   part on the board has is now refused as `ambiguous_reference`.
-- A margin on the footprint itself, `property`, `zone_connect` and the other
-  clauses the live path cannot carry are still refused by name.
+- `property`, `zone_connect` and the other pad clauses the live path cannot carry
+  are still refused by name. So is a margin on the footprint itself, except in
+  `repair_corrupted_footprints`, which as before keeps what the board part has
+  and does not report the library's.
 
 ## Unreleased: edit many tracks and vias in one transaction (#37)
 

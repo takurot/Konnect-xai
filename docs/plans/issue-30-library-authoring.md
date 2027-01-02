@@ -539,6 +539,7 @@ their own worktree. Sizes count production and test lines together.
   back after the commit.
 - **Out of scope.** A margin on the footprint itself, `property`,
   `zone_connect` and every other refused clause: they keep their named refusal.
+  Repair never checked clauses on the footprint itself, and still does not.
   `get_component_pads` keeps its answer.
 - **Measured on a live KiCad 10.0.8** (a probe pad per case through
   `CreateItems`, `UpdateItems`, a save, a reload and KiCad's own flip).
@@ -588,7 +589,7 @@ their own worktree. Sizes count production and test lines together.
   uncertain and is not repeated.
 - **Acceptance.** An ignored live test places, saves and refreshes pads with
   each clause, zero and absent. `property`, `zone_connect` and a footprint-level
-  margin are still refused before any write.
+  margin (repair aside) are still refused before any write.
 - **Live result.** `pad_margins_survive_live_placement_a_save_and_a_refresh`
   passes on KiCad 10.0.8. Driven by hand on the same KiCad: schematic sync (then
   `noop`, and a value change that updates a part at 37 degrees),

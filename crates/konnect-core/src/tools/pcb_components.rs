@@ -3358,7 +3358,17 @@ async fn handle_repair_corrupted_footprints(
                         client,
                         document.clone(),
                     )?;
-                    super::pcb_footprint_update::back_side(&pads, &graphics, copper_layers)?
+                    match super::pcb_footprint_update::back_side(&pads, &graphics, copper_layers) {
+                        Ok(mirrored) => mirrored,
+                        Err(error) => {
+                            diagnostics.push(json!({
+                                "reference": reference,
+                                "code": "library_layer_unavailable",
+                                "message": format!("{error:#}")
+                            }));
+                            continue;
+                        }
+                    }
                 } else {
                     (pads, graphics)
                 };
@@ -4939,6 +4949,36 @@ mod tests {
         assert_eq!(plan["status"], "conflict", "{plan}");
         assert_eq!(
             plan["diagnostics"][0]["code"], "ambiguous_reference",
+            "{plan}"
+        );
+        assert!(state.lock().unwrap().writes.is_empty());
+    }
+
+    /// One part whose library does not fit the board's layers is named, and
+    /// does not hide the others.
+    #[tokio::test]
+    async fn repair_names_a_back_side_part_whose_library_does_not_fit_the_board() {
+        let source = SLOT_LIBRARY.replacen(
+            "(pad \"1\"",
+            "(fp_line (start 0 0) (end 1 0) (stroke (width 0.1) (type solid)) (layer \"F.Fab\"))\n(pad \"1\"",
+            1,
+        );
+        let directory = tempfile::tempdir().unwrap();
+        let on_an_inner_layer = source.replace("\"F.Fab\"", "\"In1.Cu\"");
+        let board = placement_fidelity_fixture(directory.path(), "Conn:Slots", &on_an_inner_layer);
+        let (server, state) =
+            live_components_storing(&board, vec![corrupted_slots(&source, true)], |item| item);
+        let ctx = ctx_talking_to(server.address().to_string());
+        let plan = handle_repair_corrupted_footprints(&json!({"board": board}), &ctx)
+            .await
+            .unwrap();
+        let plan = parsed(&plan);
+        assert_eq!(plan["status"], "conflict", "{plan}");
+        let diagnostic = &plan["diagnostics"][0];
+        assert_eq!(diagnostic["code"], "library_layer_unavailable", "{plan}");
+        assert!(diagnostic["reference"].is_string(), "{plan}");
+        assert!(
+            diagnostic["message"].as_str().unwrap().contains("In1.Cu"),
             "{plan}"
         );
         assert!(state.lock().unwrap().writes.is_empty());
