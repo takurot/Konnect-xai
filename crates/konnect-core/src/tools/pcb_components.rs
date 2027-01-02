@@ -4954,8 +4954,8 @@ mod tests {
         assert!(state.lock().unwrap().writes.is_empty());
     }
 
-    /// One part whose library does not fit the board's layers is named, and
-    /// does not hide the others.
+    /// A library layer the board does not have is a diagnostic for that part,
+    /// not a failure of the whole call.
     #[tokio::test]
     async fn repair_names_a_back_side_part_whose_library_does_not_fit_the_board() {
         let source = SLOT_LIBRARY.replacen(
@@ -4976,7 +4976,7 @@ mod tests {
         assert_eq!(plan["status"], "conflict", "{plan}");
         let diagnostic = &plan["diagnostics"][0];
         assert_eq!(diagnostic["code"], "library_layer_unavailable", "{plan}");
-        assert!(diagnostic["reference"].is_string(), "{plan}");
+        assert_eq!(diagnostic["reference"], "U1", "{plan}");
         assert!(
             diagnostic["message"].as_str().unwrap().contains("In1.Cu"),
             "{plan}"
